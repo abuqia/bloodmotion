@@ -34,7 +34,7 @@ Draft quality, the same type of cloud machine with 8 cores (Zen 4) and no GPU, m
     bloodmotion snapshot film/ --review   # sheets of beats and seams
     bloodmotion doctor
 
-The program runs on Ubuntu 24.04 (x86-64) with ffmpeg installed. ffmpeg reads video files and encodes everything above draft quality.
+Get the program and the launch film with sound from [the releases](https://github.com/bikinmotion/bloodmotion/releases). It runs on Ubuntu 24.04 (x86-64) with ffmpeg installed. ffmpeg reads video files and encodes everything above draft quality.
 
 ## How it is made
 
