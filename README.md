@@ -193,6 +193,8 @@ Everything is written in [Blood](https://github.com/anomalyco/blood): the HTML a
 
 </details>
 
+Found a hole? Report it privately, as [SECURITY.md](.github/SECURITY.md) says. A page can run scripts and read your files, so only render pages you trust.
+
 ## Sponsors
 
 [kenari](https://kenari.id) is an LLM gateway: one endpoint for the OpenAI and the Anthropic API, many model providers behind it, billed in Indonesian rupiah.
