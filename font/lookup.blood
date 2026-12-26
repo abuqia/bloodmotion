@@ -1,0 +1,314 @@
+namespace kilat.font
+
+// Matching: which glyphs a lookup sees, and the contextual rules that GSUB and GPOS share.
+
+/// The answer of a lookup that does not apply.
+priv const MISS: u64 = 0xFFFFFFFFFFFFFFFF
+priv const MAX_NEST: u64 = 16
+
+/// A lookup at work: the settings a nested lookup keeps from the one that called it.
+@derive(Copy)
+struct Turn {
+    side: Side
+    value: u64
+    mask: u32
+    depth: u64 = 0
+}
+
+/// Runs one lookup over the whole buffer.
+fn Font.run_lookup(f: Font, side: Side, scalars: [f32], p: Pick, mut r: Run) {
+    if p.mask & r.masks == 0 { return }
+    let l: view Lookup = if side == .Sub { f.subs[p.lookup()] } else { f.places[p.lookup()] }
+    let turn = Turn { side, value: p.value, mask: p.mask }
+    let at: u64 = 0
+    while at < r.items.len() {
+        let it = r.items[at]
+        if !l.starts.may(it.glyph.to_u64()) || it.mask & p.mask == 0 || f.skips(l, it) {
+            at += 1
+            continue
+        }
+        let next = f.apply(turn, l, scalars, mut r, at)
+        at = if next == MISS { at + 1 } else { next }
+    }
+}
+
+/// Applies a lookup at one glyph. Answers where to go on, or `MISS`.
+fn Font.apply(f: Font, turn: Turn, l: Lookup, scalars: [f32], mut r: Run, at: u64) -> u64 {
+    for s in l.subs {
+        if !s.starts.may(r.items[at].glyph.to_u64()) { continue }
+        if !r.burn() { return MISS }
+        let next = f.apply_sub(turn, l, s.at, scalars, mut r, at)
+        if next != MISS { return next }
+    }
+    MISS
+}
+
+fn Font.apply_sub(f: Font, turn: Turn, l: Lookup, sub: u64, scalars: [f32], mut r: Run, at: u64) -> u64 {
+    if turn.side == .Sub {
+        return match l.kind {
+            1 => f.single_sub(sub, mut r, at)
+            2 => f.multiple_sub(sub, mut r, at)
+            3 => f.alternate_sub(sub, turn.value, mut r, at)
+            4 => f.ligature_sub(turn, l, sub, mut r, at)
+            5 => f.context(turn, l, sub, scalars, mut r, at)
+            6 => f.chain(turn, l, sub, scalars, mut r, at)
+            _ => MISS
+        }
+    }
+    match l.kind {
+        1 => f.single_pos(sub, scalars, mut r, at)
+        2 => f.pair_pos(turn, l, sub, scalars, mut r, at)
+        4 => f.mark_to_base(sub, scalars, mut r, at)
+        5 => f.mark_to_ligature(sub, scalars, mut r, at)
+        6 => f.mark_to_mark(turn, l, sub, scalars, mut r, at)
+        7 => f.context(turn, l, sub, scalars, mut r, at)
+        8 => f.chain(turn, l, sub, scalars, mut r, at)
+        _ => MISS
+    }
+}
+
+/// Whether the lookup's flags hide this glyph from it.
+@inline
+fn Font.skips(f: Font, l: Lookup, it: Item) -> bool {
+    if l.flag == 0 { return false }
+    if it.class.to_u64() & l.flag & 14 != 0 { return true }
+    if it.class & MARK == 0 { return false }
+    if l.flag & 16 != 0 { return !f.in_mark_set(l.mark_set, it.glyph.to_u64()) }
+    l.flag >> 8 != 0 && f.mark_class(it.glyph.to_u64()) != l.flag >> 8
+}
+
+/// How a rule names glyphs: by id, by class in the ClassDef at `base`, by a coverage table at an offset from `base`.
+@derive(Copy, Eq)
+enum Naming { Any, Glyph, Class, Cover }
+
+/// A row of glyph names at `at`, `count` of them.
+@derive(Copy)
+struct Names16 {
+    by: Naming
+    base: u64
+    at: u64 = 0
+    count: u64 = 0
+}
+
+fn Names16.fits(n: Names16, d: [u8], k: u64, glyph: u64) -> bool {
+    let v = be16(d, n.at + k * 2)
+    match n.by {
+        .Any => true
+        .Glyph => v == glyph
+        .Class => v == class_of(d, n.base, glyph)
+        .Cover => v != 0 && coverage(d, n.base + v, glyph) != NOT_COVERED
+    }
+}
+
+/// The next glyph the lookup sees after `from`, or before it when `back`, if name `k` fits it. Else `MISS`.
+/// Invisible characters are stepped over unless the rule names them.
+fn Font.step(f: Font, turn: Turn, l: Lookup, mut r: Run, from: u64, back: bool, around: bool, n: Names16, k: u64) -> u64 {
+    let at = from
+    while r.burn() {
+        if back {
+            if at == 0 { return MISS }
+            at -= 1
+        } else {
+            at += 1
+            if at >= r.items.len() { return MISS }
+        }
+        let it = r.items[at]
+        if f.skips(l, it) { continue }
+        let soft = it.flags & IGNORABLE != 0 && stepped_over(turn.side, around, it.flags)
+        let seen = around || it.mask & turn.mask != 0
+        if n.by != .Any && seen && n.fits(f.data, k, it.glyph.to_u64()) { return at }
+        if n.by == .Any && !soft && seen { return at }
+        if !soft { return MISS }
+    }
+    MISS
+}
+priv fn stepped_over(side: Side, around: bool, flags: u8) -> bool {
+    if flags & IS_ZWNJ != 0 { return side == .Pos || around }
+    side == .Pos || flags & HIDDEN == 0
+}
+
+/// Pushes the positions of a rule's input glyphs, the first one included. `names` starts at the second.
+fn Font.match_input(f: Font, turn: Turn, l: Lookup, mut r: Run, at: u64, names: Names16, around: bool) -> bool {
+    r.stack.push(at)
+    let head = r.items[at]
+    let here = at
+    for k in 0..names.count {
+        here = f.step(turn, l, mut r, here, false, around, names, k)
+        if here == MISS || !same_owner(head, r.items[here]) { return false }
+        r.stack.push(here)
+    }
+    true
+}
+
+/// Marks on different parts of a ligature do not combine.
+priv fn same_owner(head: Item, it: Item) -> bool {
+    let owned = it.lig != 0 && it.comp != 0
+    if head.lig != 0 && head.comp != 0 { return head.lig == it.lig && head.comp == it.comp }
+    !owned || it.lig == head.lig
+}
+
+/// A contextual rule. Backtrack and lookahead are empty for the plain kind.
+@derive(Copy)
+struct Rule {
+    before: Names16
+    input: Names16
+    after: Names16
+    records: u64
+    actions: u64
+}
+
+fn Font.try_rule(f: Font, turn: Turn, l: Lookup, rule: Rule, scalars: [f32], mut r: Run, at: u64) -> u64 {
+    let frame = r.stack.len()
+    let hit = f.rule_fits(turn, l, rule, mut r, at, frame)
+    let next = MISS
+    if hit { next = f.act(turn, rule, scalars, mut r, frame) }
+    r.stack.truncate(frame)
+    next
+}
+
+fn Font.rule_fits(f: Font, turn: Turn, l: Lookup, rule: Rule, mut r: Run, at: u64, frame: u64) -> bool {
+    if !f.match_input(turn, l, mut r, at, rule.input, true) { return false }
+    let here = r.stack[r.stack.len() - 1]
+    for k in 0..rule.after.count {
+        here = f.step(turn, l, mut r, here, false, true, rule.after, k)
+        if here == MISS { return false }
+    }
+    here = r.stack[frame]
+    for k in 0..rule.before.count {
+        here = f.step(turn, l, mut r, here, true, true, rule.before, k)
+        if here == MISS { return false }
+    }
+    true
+}
+
+/// Runs a matched rule's nested lookups, keeping the matched positions right as glyphs come and go.
+fn Font.act(f: Font, turn: Turn, rule: Rule, scalars: [f32], mut r: Run, frame: u64) -> u64 {
+    let d: [u8] = f.data
+    let end = (r.stack[r.stack.len() - 1] + 1).to_i64()
+    if turn.depth >= MAX_NEST { return end.to_u64() }
+    for a in 0..fit(d, rule.records, rule.actions, 4) {
+        let slot = be16(d, rule.records + a * 4)
+        let count = r.stack.len() - frame
+        if slot >= count { continue }
+        let before = r.items.len().to_i64()
+        let at = r.stack[frame + slot]
+        if at >= r.items.len() || !f.nested(turn, be16(d, rule.records + a * 4 + 2), scalars, mut r, at) { continue }
+        let grown = r.items.len().to_i64() - before
+        if grown != 0 { end = r.resettle(frame, slot, grown, end) }
+    }
+    std.num.min(end.to_u64(), r.items.len())
+}
+
+fn Font.nested(f: Font, turn: Turn, index: u64, scalars: [f32], mut r: Run, at: u64) -> bool {
+    let table: view Vec<Lookup> = if turn.side == .Sub { f.subs } else { f.places }
+    if index >= table.len() { return false }
+    let inner = Turn { side: turn.side, value: 1, mask: turn.mask, depth: turn.depth + 1 }
+    let l: view Lookup = table[index]
+    if f.skips(l, r.items[at]) { return false }
+    f.apply(inner, l, scalars, mut r, at) != MISS
+}
+
+/// Moves the matched positions after `slot` when a nested lookup added or removed `grown` glyphs there.
+fn Run.resettle(mut r: Run, frame: u64, slot: u64, grown: i64, end: i64) -> i64 {
+    let delta = grown
+    let at = r.stack[frame + slot].to_i64()
+    let stop = end + delta
+    if stop < at {
+        delta += at - stop
+        stop = at
+    }
+    let count = (r.stack.len() - frame).to_i64()
+    let next = slot.to_i64() + 1
+    if delta < 0 { delta = std.num.max(delta, next - count) }
+    let kept: Vec<i64> = []
+    for k in 0..std.num.max(delta, 0) { kept.push(at + 1 + k) }
+    for k in next - std.num.min(delta, 0)..count { kept.push(r.stack[frame + k.to_u64()].to_i64() + delta) }
+    r.stack.truncate(frame + slot + 1)
+    for k in kept { r.stack.push(std.num.max(k, 0).to_u64()) }
+    stop
+}
+
+/// GSUB 5 and GPOS 7.
+fn Font.context(f: Font, turn: Turn, l: Lookup, sub: u64, scalars: [f32], mut r: Run, at: u64) -> u64 {
+    let d: [u8] = f.data
+    let none = Names16 { by: .Any, base: 0 }
+    if be16(d, sub) == 3 {
+        let count = be16(d, sub + 2)
+        if count == 0 || !f.covers(sub, be16(d, sub + 6), r.items[at]) { return MISS }
+        let input = Names16 { by: .Cover, base: sub, at: sub + 8, count: count - 1 }
+        let rule = Rule { before: none, input, after: none, records: sub + 6 + count * 2, actions: be16(d, sub + 4) }
+        return f.try_rule(turn, l, rule, scalars, mut r, at)
+    }
+    let classed = be16(d, sub) == 2
+    let defs = if classed { link16(d, sub, sub + 4) } else { 0 }
+    let set = f.rule_set(sub, if classed { 6 } else { 4 }, defs, classed, r.items[at])
+    let by: Naming = if classed { .Class } else { .Glyph }
+    for k in 0..fit(d, set + 2, be16(d, set), 2) {
+        if set == 0 || !r.burn() { return MISS }
+        let row = set + be16(d, set + 2 + k * 2)
+        let count = be16(d, row)
+        if count == 0 { continue }
+        let input = Names16 { by, base: defs, at: row + 4, count: count - 1 }
+        let rule = Rule { before: none, input, after: none, records: row + 2 + count * 2, actions: be16(d, row + 2) }
+        let next = f.try_rule(turn, l, rule, scalars, mut r, at)
+        if next != MISS { return next }
+    }
+    MISS
+}
+
+fn Font.covers(f: Font, sub: u64, offset: u64, it: Item) -> bool {
+    offset != 0 && coverage(f.data, sub + offset, it.glyph.to_u64()) != NOT_COVERED
+}
+
+/// The rule set of formats 1 and 2 for a glyph, chosen by coverage index or by class. 0 for none.
+fn Font.rule_set(f: Font, sub: u64, counts: u64, defs: u64, classed: bool, it: Item) -> u64 {
+    let d: [u8] = f.data
+    let glyph = it.glyph.to_u64()
+    let index = coverage(d, link16(d, sub, sub + 2), glyph)
+    if index == NOT_COVERED { return 0 }
+    if classed { index = class_of(d, defs, glyph) }
+    if index >= be16(d, sub + counts) { 0 } else { link16(d, sub, sub + counts + 2 + index * 2) }
+}
+
+/// GSUB 6 and GPOS 8.
+fn Font.chain(f: Font, turn: Turn, l: Lookup, sub: u64, scalars: [f32], mut r: Run, at: u64) -> u64 {
+    let d: [u8] = f.data
+    if be16(d, sub) == 3 {
+        let rule = read_chain(d, sub + 2, false, .Cover, sub, sub, sub)
+        if !f.covers(sub, be16(d, rule.input.at - 2), r.items[at]) { return MISS }
+        return f.try_rule(turn, l, rule, scalars, mut r, at)
+    }
+    let classed = be16(d, sub) == 2
+    let before = if classed { link16(d, sub, sub + 4) } else { 0 }
+    let input = if classed { link16(d, sub, sub + 6) } else { 0 }
+    let after = if classed { link16(d, sub, sub + 8) } else { 0 }
+    let set = f.rule_set(sub, if classed { 10 } else { 4 }, input, classed, r.items[at])
+    let by: Naming = if classed { .Class } else { .Glyph }
+    for k in 0..fit(d, set + 2, be16(d, set), 2) {
+        if set == 0 || !r.burn() { return MISS }
+        let rule = read_chain(d, set + be16(d, set + 2 + k * 2), true, by, before, input, after)
+        let next = f.try_rule(turn, l, rule, scalars, mut r, at)
+        if next != MISS { return next }
+    }
+    MISS
+}
+
+/// Reads a chained rule at `at`. All three formats store it alike, and always count the first input glyph,
+/// but only coverage rules also list it.
+priv fn read_chain(d: [u8], at: u64, implied: bool, by: Naming, before: u64, input: u64, after: u64) -> Rule {
+    let b = Names16 { by, base: before, at: at + 2, count: be16(d, at) }
+    let i = b.at + b.count * 2
+    let count = be16(d, i)
+    let listed = if implied { count - std.num.min(count, 1) } else { count }
+    let first = i + 2 + if implied { 0 } else { 2 }
+    let a = i + 2 + listed * 2
+    let after_names = Names16 { by, base: after, at: a + 2, count: be16(d, a) }
+    let records = after_names.at + after_names.count * 2
+    Rule {
+        before: b
+        input: Names16 { by, base: input, at: first, count: count - std.num.min(count, 1) }
+        after: after_names
+        records: records + 2
+        actions: be16(d, records)
+    }
+}

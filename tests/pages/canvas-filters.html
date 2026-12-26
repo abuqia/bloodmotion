@@ -1,0 +1,38 @@
+<html><head><meta charset="utf-8"></head><body style="margin:0"><div data-composition-id="main" data-start="0" data-duration="4" data-width="720" data-height="600" style="position:absolute;left:0;top:0;width:720px;height:600px;overflow:hidden;background:#fff">
+<style>canvas{position:absolute}</style><svg width="0" height="0" style="position:absolute"><filter id="cf"><feOffset dx="10" dy="5"/><feColorMatrix type="hueRotate" values="90"/></filter></svg><div id="g"></div>
+<script>const sh = x => { x.shadowColor = 'rgba(0,0,80,.7)'; x.shadowBlur = 12; x.shadowOffsetX = 6; x.shadowOffsetY = 8; };
+const pic = () => { const c = document.createElement('canvas'); c.width = c.height = 20; const x = c.getContext('2d'); x.fillStyle = '#093'; x.fillRect(0, 0, 20, 20); x.fillStyle = '#fe5'; x.fillRect(5, 5, 8, 12); return c; };
+const cells = [
+async (x, c, w) => { x.filter = 'blur(4px)'; x.fillStyle = '#fb3'; x.fillRect(20, 20, 50, 50); x.fillStyle = '#28c'; x.beginPath(); x.arc(75, 75, 25, 0, 7); x.fill(); },
+async (x, c, w) => { x.filter = 'brightness(1.5)'; x.fillStyle = '#fb3'; x.fillRect(20, 20, 50, 50); x.fillStyle = '#28c'; x.beginPath(); x.arc(75, 75, 25, 0, 7); x.fill(); },
+async (x, c, w) => { x.filter = 'contrast(.4)'; x.fillStyle = '#fb3'; x.fillRect(20, 20, 50, 50); x.fillStyle = '#28c'; x.beginPath(); x.arc(75, 75, 25, 0, 7); x.fill(); },
+async (x, c, w) => { x.filter = 'grayscale(1)'; x.fillStyle = '#fb3'; x.fillRect(20, 20, 50, 50); x.fillStyle = '#28c'; x.beginPath(); x.arc(75, 75, 25, 0, 7); x.fill(); },
+async (x, c, w) => { x.filter = 'hue-rotate(120deg)'; x.fillStyle = '#fb3'; x.fillRect(20, 20, 50, 50); x.fillStyle = '#28c'; x.beginPath(); x.arc(75, 75, 25, 0, 7); x.fill(); },
+async (x, c, w) => { x.filter = 'invert(1)'; x.fillStyle = '#fb3'; x.fillRect(20, 20, 50, 50); x.fillStyle = '#28c'; x.beginPath(); x.arc(75, 75, 25, 0, 7); x.fill(); },
+async (x, c, w) => { x.filter = 'opacity(.4)'; x.fillStyle = '#fb3'; x.fillRect(20, 20, 50, 50); x.fillStyle = '#28c'; x.beginPath(); x.arc(75, 75, 25, 0, 7); x.fill(); },
+async (x, c, w) => { x.filter = 'saturate(3)'; x.fillStyle = '#fb3'; x.fillRect(20, 20, 50, 50); x.fillStyle = '#28c'; x.beginPath(); x.arc(75, 75, 25, 0, 7); x.fill(); },
+async (x, c, w) => { x.filter = 'sepia(1)'; x.fillStyle = '#fb3'; x.fillRect(20, 20, 50, 50); x.fillStyle = '#28c'; x.beginPath(); x.arc(75, 75, 25, 0, 7); x.fill(); },
+async (x, c, w) => { x.filter = 'drop-shadow(6px 6px 3px #000)'; x.fillStyle = '#fb3'; x.fillRect(20, 20, 50, 50); x.fillStyle = '#28c'; x.beginPath(); x.arc(75, 75, 25, 0, 7); x.fill(); },
+async (x, c, w) => { x.filter = 'blur(2px) hue-rotate(90deg)'; x.fillStyle = '#fb3'; x.fillRect(20, 20, 50, 50); x.fillStyle = '#28c'; x.beginPath(); x.arc(75, 75, 25, 0, 7); x.fill(); },
+async (x, c, w) => { x.filter = 'drop-shadow(5px 0 0 red) drop-shadow(0 5px 0 blue)'; x.fillStyle = '#fb3'; x.fillRect(20, 20, 50, 50); x.fillStyle = '#28c'; x.beginPath(); x.arc(75, 75, 25, 0, 7); x.fill(); },
+async (x, c, w) => { x.filter = 'blur(3px)'; x.font = '700 40px serif'; x.fillText('Text', 10, 70); x.filter = 'none'; x.fillRect(10, 90, 100, 10); },
+async (x, c, w) => { x.filter = 'blur(3px)'; x.save(); x.filter = 'invert(1)'; x.fillStyle = '#fff'; x.fillRect(10, 10, 40, 40); x.restore(); x.fillRect(60, 60, 40, 40); },
+async (x, c, w) => { x.filter = 'blur(6px)'; x.drawImage(pic(), 20, 20, 80, 80); },
+async (x, c, w) => { x.filter = 'url(#cf)'; x.fillStyle = '#fb3'; x.fillRect(20, 20, 50, 50); x.fillStyle = '#28c'; x.beginPath(); x.arc(75, 75, 25, 0, 7); x.fill(); },
+async (x, c, w) => { x.shadowColor = '#000'; x.shadowBlur = 10; x.shadowOffsetX = 8; x.filter = 'sepia(1)'; x.fillStyle = '#fb3'; x.fillRect(20, 20, 50, 50); x.fillStyle = '#28c'; x.beginPath(); x.arc(75, 75, 25, 0, 7); x.fill(); },
+async (x, c, w) => { x.scale(2, 2); x.filter = 'blur(2px)'; x.fillRect(15, 15, 30, 30); },
+async (x, c, w) => { sh(x); x.fillStyle = '#fb3'; x.fillRect(20, 20, 70, 60); },
+async (x, c, w) => { sh(x); x.lineWidth = 8; x.strokeStyle = '#28c'; x.strokeRect(25, 25, 60, 60); },
+async (x, c, w) => { sh(x); x.font = '700 40px serif'; x.fillText('Ag', 20, 70); },
+async (x, c, w) => { sh(x); x.font = '700 40px serif'; x.strokeText('Ag', 20, 70); },
+async (x, c, w) => { sh(x); x.drawImage(pic(), 20, 20, 70, 70); },
+async (x, c, w) => { sh(x); const g = x.createRadialGradient(55, 55, 5, 55, 55, 40); g.addColorStop(0, 'red'); g.addColorStop(1, 'rgba(255,0,0,0)'); x.fillStyle = g; x.fillRect(10, 10, 90, 90); },
+async (x, c, w) => { sh(x); x.globalAlpha = .5; x.fillRect(20, 20, 60, 60); },
+async (x, c, w) => { sh(x); x.rotate(.3); x.scale(1.5, 1.5); x.fillRect(25, 15, 35, 35); },
+async (x, c, w) => { sh(x); x.fillStyle = x.createPattern(pic(), 'repeat'); x.beginPath(); x.arc(60, 60, 40, 0, 7); x.fill(); },
+async (x, c, w) => { x.shadowColor = 'red'; x.shadowOffsetX = 10; x.shadowOffsetY = 10; x.beginPath(); x.moveTo(20, 20); x.lineTo(90, 40); x.lineTo(40, 90); x.closePath(); x.fill(); x.lineWidth = 3; x.strokeStyle = 'blue'; x.stroke(); },
+async (x, c, w) => { sh(x); x.beginPath(); x.rect(0, 0, 60, 120); x.clip(); x.fillRect(20, 20, 70, 60); },
+async (x, c, w) => { sh(x); x.fillStyle = '#fb3'; x.fillRect(20, 20, 70, 60); x.shadowColor = 'transparent'; x.fillStyle = '#333'; x.fillRect(35, 35, 20, 20); }
+];
+cells.forEach((f, i) => { const c = document.createElement('canvas'); c.width = c.height = 120; c.style.cssText = `left:${i % 6 * 120}px;top:${Math.floor(i / 6) * 120}px`; document.getElementById('g').appendChild(c); f(c.getContext('2d'), c, 120).catch(e => console.log('cell ' + i + ' ' + e)); });
+</script></div></body></html>

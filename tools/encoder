@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""encoder <page.html or name of a judged production>... : the encoder of this program against x264, on whole drafts.
+Renders each film three times both ways (ROUNDS), in turns, with -w JOBS (4), and once without loss, which gives the pictures that went in.
+Per film and way: processor seconds for encoding and joining, as the processes book them (BM_TIME) and as a wrapper around ffmpeg sees them; processor seconds of the whole render; bytes of the pictures; mean and lowest SSIM and PSNR over all pictures. The last lines are the ratios. A film takes some hundred megabytes in /tmp."""
+import os, re, resource, shutil, subprocess, sys, tempfile, statistics
+top = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); app = os.path.abspath(os.environ.get("APP", top + "/out/bloodmotion")); ref = os.environ.get("REF", "/opt/judge/refs")
+rounds, jobs = int(os.environ.get("ROUNDS", 3)), os.environ.get("JOBS", "4")
+t = tempfile.mkdtemp(prefix="bm-", dir="/tmp")
+real = shutil.which("ffmpeg"); os.mkdir(t + "/bin")
+open(t + "/bin/ffmpeg", "w").write(f"""#!/bin/bash
+case "$*" in *"-f h264 -y"*) k=piece;; *"-f mp4 -y"*) k=join;; *) k=other;; esac
+exec python3 -I -S {t}/run.py $k {real} "$@"
+""")
+open(t + "/run.py", "w").write("""import os, sys
+p = os.fork()
+if p == 0: os.execv(sys.argv[2], ["ffmpeg"] + sys.argv[3:])
+_, st, u = os.wait4(p, 0)
+f = os.open(os.environ["FFLOG"], os.O_WRONLY | os.O_APPEND | os.O_CREAT); os.write(f, f"{sys.argv[1]} {u.ru_utime + u.ru_stime}\\n".encode()); os.close(f)
+sys.exit(os.WEXITSTATUS(st) if os.WIFEXITED(st) else 1)
+""")
+os.chmod(t + "/bin/ffmpeg", 0o755)
+def page(n):
+    if n.endswith(".html"): return n
+    return next(l.split(None, 1)[1].strip() for l in open(ref + "/list.txt") if l.split()[0] == n)
+def spent(): u = resource.getrusage(resource.RUSAGE_CHILDREN); return u.ru_utime + u.ru_stime
+def render(p, out, how, *more):
+    log = f"{t}/log"; open(log, "w").close(); a = spent()
+    e = {**os.environ, "BLOODMOTION_CACHE": "off", "BM_TIME": "1", "FFLOG": log, "PATH": f"{t}/bin:" + os.environ["PATH"], "BM_ENCODER": how}
+    r = subprocess.run([app, "render", p, "-w", jobs, "-o", out, *more], env=e, capture_output=True, text=True)
+    if r.returncode or not os.path.exists(out): sys.exit(f"{p} did not render: {r.stderr[-600:]}")
+    k = {"piece": 0.0, "join": 0.0, "other": 0.0}
+    for l in open(log): n, s = l.split(); k[n] += float(s)
+    hand, code = (sum(int(x) for x in re.findall(rf" {w} (\d+)", r.stderr)) / 1000 for w in ("hand", "code"))
+    return hand + code + k["piece"] + k["join"], spent() - a, code + k["piece"], hand
+def bytes_of(f): return sum(int(x) for x in subprocess.run([real.replace("ffmpeg", "ffprobe"), "-v", "error", "-select_streams", "v", "-show_entries", "packet=size", "-of", "csv=p=0", f], capture_output=True, text=True).stdout.replace(",", " ").split())
+def looks(f, raw):
+    subprocess.run([real, "-v", "error", "-i", f, "-i", raw, "-lavfi", f"[0:v]settb=1/30,setpts=N,split[a][b];[1:v]settb=1/30,setpts=N,split[c][d];[a][c]ssim=f={t}/s[x];[b][d]psnr=f={t}/p[y]", "-map", "[x]", "-map", "[y]", "-f", "null", "-"], check=True)
+    s = [float(m) for m in re.findall(r"All:([\d.]+)", open(t + "/s").read())]; p = [float(m) for m in re.findall(r"mse_avg:([\d.]+)", open(t + "/p").read())]
+    import math; db = lambda e: 99.0 if e <= 0 else 10 * math.log10(65025 / e)
+    return len(s), statistics.fmean(s), min(s), db(statistics.fmean(p)), db(max(p))
+rows = []
+try:
+    print(f"{'film':26} {'way':5} {'encode s':>9} {'render s':>9} {'bytes':>10} {'SSIM':>8} {'lowest':>8} {'PSNR':>6} {'lowest':>6}", flush=True)
+    for n in sys.argv[1:]:
+        p = page(n); name = os.path.basename(os.path.dirname(p)) if n.endswith(".html") else n; raw = t + "/raw.mp4"
+        render(p, raw, "x264", "-q", "standard", "--crf", "0"); got = {"x264": [], "own": []}
+        for r in range(rounds):
+            for how in ("x264", "own"): got[how].append(render(p, f"{t}/{how}.mp4", how, "-q", "draft"))
+        row = {}
+        for how in got:
+            f = f"{t}/{how}.mp4"; q = looks(f, raw); row[how] = (min(g[0] for g in got[how]), min(g[1] for g in got[how]), bytes_of(f), *q)
+            e, w, b, c, m, l, d, dl = row[how]; alone, hand = min(g[2] for g in got[how]), min(g[3] for g in got[how]); print(f"{name[:26]:26} {how:5} {e:9.2f} {w:9.2f} {b:10} {m:8.5f} {l:8.5f} {d:6.2f} {dl:6.2f}  {c} pictures, encoder alone {alone:.2f}, handing over {hand:.2f}, encode " + " ".join("%.2f" % g[0] for g in got[how]), flush=True)
+        a, b = row["x264"], row["own"]; rows.append((name, a[0] / b[0], b[2] / a[2], b[4] - a[4], a[1] / b[1], b[5] - a[5], *(min(g[2] for g in got[w]) for w in got)))
+        for f in os.listdir(t):
+            if f.endswith(".mp4"): os.remove(f"{t}/{f}")
+    print("\nown against x264: times less processor time, size, SSIM, whole render, lowest SSIM, times less for the encoder alone")
+    for r in rows: print(f"{r[0][:26]:26} {r[1]:6.2f} {r[2]:6.3f} {r[3]:+9.5f} {r[4]:6.2f} {r[5]:+9.5f} {r[6] / r[7]:6.2f}")
+finally: shutil.rmtree(t)

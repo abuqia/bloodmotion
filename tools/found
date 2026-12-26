@@ -1,0 +1,21 @@
+#!/bin/bash
+# found [name...]: runs `check --json` on the productions of tools/score (all 70, or the named ones) and prints for each what the engine says it cannot do, next to its lowest SSIM in tests/score.txt.
+# A page with a clean report and a low score, or the other way round, is a hole in the report. The full reports stay in out/found/.
+. "$(dirname "$0")/env.sh"; cd "$TOP"; mkdir -p out/found; export APP=${APP:-$TOP/out/bloodmotion}
+one() { timeout ${LIMIT:-240} nice -n 5 "$APP" check "$(grep "^$1 " "$REF/list.txt" | cut -d' ' -f2-)" --json --samples ${SAMPLES:-5} ${CHECK:-} > "out/found/$1.json" 2> "out/found/$1.log"; echo $? > "out/found/$1.code"; }
+export -f one
+if [ $# -gt 0 ]; then printf '%s\n' "$@"; else cat "$REF/names.txt"; fi > out/found/names
+slot score 1 xargs -P "${JOBS:-3}" -I{} bash -c 'one {}' < out/found/names
+python3 -I - <<'P'
+import json
+low = {w[0]: min(map(float, w[1:])) for w in map(str.split, open('tests/score.txt')) if len(w) > 1}
+clean = seen = 0
+for n in open('out/found/names').read().split():
+    try: r = json.load(open(f'out/found/{n}.json'))
+    except Exception: print(n, 'gave no report:', open(f'out/found/{n}.log').read()[-200:].strip()); continue
+    seen += 1; bad = [u for u in r.get('unsupported', []) if u['effect'] != 'harmless']
+    if not bad: clean += 1; continue
+    print(f"{n} (SSIM {low.get(n, 0):.4f})")
+    for u in bad: print(f"    {u['kind']}: {u['name']}  [{u['where']}] x{u['count']}")
+print(f'{clean} of {seen} productions are clean')
+P

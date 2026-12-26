@@ -1,0 +1,11 @@
+<!-- at 1.7 --><!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0"><div data-composition-id="main" data-start="0" data-duration="4" data-width="240" data-height="240" style="position:relative;width:240px;height:240px;overflow:hidden;background:#fff"><canvas id="anim" width="200" height="200" style="position:absolute;left:20px;top:20px;width:200px;height:200px"></canvas></div>
+<script type="module">
+import { DotLottie } from "./lib/dotlottie/index.js";
+// Chrome does not let fetch read a file next to the page, so the player gets its program from a blob.
+const bytes = await new Promise(r => { const ask = new XMLHttpRequest(); ask.open("GET", "lib/dotlottie/dotlottie-player.wasm"); ask.responseType = "arraybuffer"; ask.onload = () => r(ask.response); ask.send(); });
+DotLottie.setWasmUrl(URL.createObjectURL(new Blob([bytes], { type: "application/wasm" })));
+const player = new DotLottie({ canvas: document.getElementById("anim"), autoplay: false, useFrameInterpolation: true, data: {"v":"5.7.0","fr":30,"ip":0,"op":60,"w":200,"h":200,"nm":"a","ddd":0,"assets":[],"layers":[{"ddd":0,"ind":1,"ty":4,"nm":"s","sr":1,"ks":{"o":{"a":0,"k":100},"r":{"a":1,"k":[{"t":0,"s":[0],"i":{"x":[0.6],"y":[1]},"o":{"x":[0.4],"y":[0]}},{"t":60,"s":[180]}]},"p":{"a":0,"k":[100,100,0]},"a":{"a":0,"k":[0,0,0]},"s":{"a":0,"k":[100,100,100]}},"ao":0,"shapes":[{"ty":"gr","it":[{"ty":"rc","d":1,"s":{"a":0,"k":[90,50]},"p":{"a":0,"k":[0,0]},"r":{"a":0,"k":10},"nm":"r"},{"ty":"fl","c":{"a":0,"k":[0.9,0.3,0.1,1]},"o":{"a":0,"k":100},"r":1,"nm":"f"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100},"sk":{"a":0,"k":0},"sa":{"a":0,"k":0}}],"nm":"g"}],"ip":0,"op":60,"st":0,"bm":0}]} });
+const ready = new Promise(r => player.addEventListener("load", r));
+addEventListener("hf-seek", e => { e.detail.waitUntil(ready.then(() => player.setFrame(Math.min(player.totalFrames - 1, e.detail.time * 30)))); });
+window.__timelines = {};
+</script></body></html>

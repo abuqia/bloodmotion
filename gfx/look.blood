@@ -1,0 +1,250 @@
+/// Tells whether two frames look the same although their numbers are not quite equal. Scripts round what they read: GSAP takes an angle back out of
+/// a matrix and gets 9.3334 or 9.3335 degrees, depending on which frames it has shown before. `Raster.key` tells such frames apart, `Look.like` does not.
+namespace kilat.gfx
+
+/// What a frame shows. `form` stands for everything that has to be equal: the steps, the letters, the pictures. The rest are four sums over all places,
+/// sizes and colours in 1/65536 of a pixel, each with weights of its own between one and two. So a number that moves shows in every sum with at least
+/// what it moved by, and several of them hardly ever cancel out in all four.
+@derive(Copy, Eq) pub struct Look { pub form: u64, pub ab: u64, pub cd: u64 }
+/// Sums closer than this are the same: 1/64 of a pixel. That changes an edge between black and white by four of 255 steps at most.
+priv const SLACK: u64 = 1024
+/// A colour counts as if its whole range were this many pixels, so that a single step of 255 is too much.
+priv const HUE: f32 = 4.5
+
+pub fn Look.like(p: Look, q: Look) -> bool { p.form == q.form && alike(p.ab, q.ab) && alike(p.ab >> 32, q.ab >> 32) && alike(p.cd, q.cd) && alike(p.cd >> 32, q.cd >> 32) }
+@overflow(wrap) fn alike(a: u64, b: u64) -> bool { ((a - b + SLACK) & 0xffffffff) <= 2 * SLACK }
+/// Looks that are like this one are found under one of these numbers, if they were put under the first.
+@overflow(wrap) pub fn Look.places(p: Look) -> [u64; 3] {
+    let at = (p.ab & 0xffffffff) / (4 * SLACK)
+    [mix(p.form, at), mix(p.form, (at + 1) % (0x100000000 / (4 * SLACK))), mix(p.form, (at + 0x100000000 / (4 * SLACK) - 1) % (0x100000000 / (4 * SLACK)))]
+}
+
+/// Adds up what a scene shows. `size` says how large a unit of the current map is on the screen, as a power of two.
+@derive(Copy) struct Sum { form: u64, n: u64, a: u64, b: u64, c: u64, d: u64, mat: kilat.geom.Mat, size: f32 }
+fn Sum.of(form: u64) -> Sum { Sum { form, n: 0, a: 0, b: 0, c: 0, d: 0, mat: kilat.geom.Mat.id(), size: 1.0 } }
+fn Sum.look(q: Sum) -> Look { Look { form: mix(q.form, q.n), ab: ((q.a >> 8) & 0xffffffff) | (((q.b >> 8) & 0xffffffff) << 32), cd: ((q.c >> 8) & 0xffffffff) | (((q.d >> 8) & 0xffffffff) << 32) } }
+
+/// Something that has to be equal.
+@inline(always) fn Sum.word(mut q: Sum, v: u64) { q.form = mix(q.form, v) }
+fn Sum.flag(mut q: Sum, v: bool) { q.word(if v { 1 } else { 2 }) }
+/// A number that may be off by a little. `unit` tells how many pixels one of it stands for.
+@overflow(wrap) fn Sum.num(mut q: Sum, v: f32, unit: f32) {
+    let t = std.f64.abs(v.to_f64() * unit.to_f64() * 65536.0)
+    if !(t < 4.0e15) { q.form = mixf(q.form, v); return }
+    q.tilted((t + 0.5).to_u64(), v < 0.0)
+}
+/// Adds a number to all sums, `m` steps of 1/65536 pixel up or down.
+@inline(always) @overflow(wrap) fn Sum.tilted(mut q: Sum, m: u64, down: bool) {
+    q.n += 1
+    let r = q.n * 0x9e3779b97f4a7c15
+    r = (r ^ (r >> 29)) * 0xbf58476d1ce4e5b9
+    r = r ^ (r >> 31)
+    q.a = tilt(q.a, m, r, down)
+    q.b = tilt(q.b, m, r >> 16, down)
+    q.c = tilt(q.c, m, r >> 32, down)
+    q.d = tilt(q.d, m, r >> 48, down)
+}
+@inline(always) @overflow(wrap) fn tilt(s: u64, m: u64, r: u64, down: bool) -> u64 {
+    let w = m * (256 + (r & 255))
+    if ((r & 256) != 0) != down { s - w } else { s + w }
+}
+/// What another scene shows, as part of this one.
+@overflow(wrap) fn Sum.add(mut q: Sum, o: Sum) {
+    q.word(o.form)
+    q.word(o.n)
+    for v in [o.a, o.b, o.c, o.d] {
+        q.n += 1
+        let r = q.n * 0x9e3779b97f4a7c15
+        r = (r ^ (r >> 29)) * 0xbf58476d1ce4e5b9
+        r = r ^ (r >> 31)
+        q.a += v * factor(r)
+        q.b += v * factor(r >> 16)
+        q.c += v * factor(r >> 32)
+        q.d += v * factor(r >> 48)
+    }
+}
+/// A small factor, up or down, so that pictures that change places do not cancel out.
+@overflow(wrap) fn factor(r: u64) -> u64 { let w = (r & 1) + 1; if (r & 2) != 0 { 0 - w } else { w } }
+
+fn Sum.color(mut q: Sum, c: Color) { for v in [c.r, c.g, c.b, c.a] { q.num(v, HUE) } }
+fn Sum.place(mut q: Sum, m: kilat.geom.Mat) {
+    if m == q.mat { q.word(21); return }
+    q.word(22)
+    q.mat = m
+    q.size = q.span(m, 1.0)
+}
+/// Counts a map and tells how large a unit is behind it.
+fn Sum.span(mut q: Sum, m: kilat.geom.Mat, size: f32) -> f32 {
+    for v in [m.a, m.b, m.c, m.d] { q.num(v, 1024.0 * size) }
+    q.num(m.e, size); q.num(m.f, size)
+    if !kilat.geom.Mat.affine(m) { q.word(23); q.num(m.g, 1048576.0 * size); q.num(m.h, 1048576.0 * size); q.num(m.i, 1024.0 * size) }
+    let (x, y) = (m.a * m.a + m.b * m.b, m.c * m.c + m.d * m.d)
+    size * round_size(std.f32.sqrt(if x > y { x } else { y }))
+}
+/// The nearest power of two. Common sizes lie well inside their range, so that a rounding error does not move them into the next one.
+fn round_size(v: f32) -> f32 {
+    if !(v > 0.02) { return 0.015625 }
+    if v > 60000.0 { return 65536.0 }
+    std.f32.from_bits((std.f32.to_bits(v * 1.4) >> 23) << 23)
+}
+fn Sum.box(mut q: Sum, b: RRect) { for v in [b.x, b.y, b.w, b.h, b.tlx, b.tly, b.trx, b.try_, b.brx, b.bry, b.blx, b.bly] { q.num(v, q.size) } }
+fn Sum.path(mut q: Sum, p: kilat.geom.Path) {
+    q.word(p.verbs.len())
+    let w: u64 = 0
+    for v in p.verbs { w = mix(w, v.to_u64()) }
+    q.word(mix_floats_of(w, p.ws))
+    // Outlines with many points do not come out of a script's arithmetic.
+    if p.pts.len() > 256 { q.word(mix_floats_of(1, p.pts)) } else { q.word(p.pts.len()); for v in p.pts { q.num(v, q.size) } }
+}
+fn Sum.stops(mut q: Sum, stops: [Stop], spread: Spread, premul: bool) {
+    q.word(stops.len()); q.word(spread.num()); q.flag(premul)
+    for s in stops { q.num(s.at, 256.0); q.color(s.color) }
+}
+fn Sum.paint(mut q: Sum, p: Paint, pics: [Pic]) {
+    match p {
+        .Solid { color } => { q.word(1); q.color(color) }
+        .Linear { x0, y0, x1, y1, stops, spread, premul, mat } => {
+            q.word(2)
+            let u = q.span(mat, q.size)
+            for v in [x0, y0, x1, y1] { q.num(v, u) }
+            q.stops(stops, spread, premul)
+        }
+        .Radial { fx, fy, fr, cx, cy, r, stops, spread, premul, mat } => {
+            q.word(3)
+            let u = q.span(mat, q.size)
+            for v in [fx, fy, fr, cx, cy, r] { q.num(v, u) }
+            q.stops(stops, spread, premul)
+        }
+        .Conic { cx, cy, from, stops, spread, premul, mat } => {
+            q.word(4)
+            let u = q.span(mat, q.size)
+            for v in [cx, cy] { q.num(v, u) }
+            q.num(from, 256.0)
+            q.stops(stops, spread, premul)
+        }
+        .Pattern { image, repeat_x, repeat_y, smooth, alpha, mat, drawn } => {
+            q.word(5); q.pic(image, pics)
+            for v in [repeat_x, repeat_y, smooth, drawn] { q.flag(v) }
+            q.num(alpha, HUE)
+            let _ = q.span(mat, q.size)
+        }
+    }
+}
+fn Sum.pic(mut q: Sum, id: u32, pics: [Pic]) { if id.to_u64() < pics.len() { q.add(pics[id.to_u64()].sum) } else { q.word(0) } }
+fn Sum.filter(mut q: Sum, op: FilterOp, pics: [Pic]) {
+    let u = q.size
+    match op {
+        .Blur { sx, sy } => { q.word(1); q.num(sx, u); q.num(sy, u) }
+        .Matrix { m } => { q.word(2); q.word(m.len()); for v in m { q.num(v, HUE) } }
+        .Offset { dx, dy } => { q.word(3); q.num(dx, u); q.num(dy, u) }
+        .Flood { color } => { q.word(4); q.color(color) }
+        .DropShadow { dx, dy, sx, sy, color } => { q.word(5); for v in [dx, dy, sx, sy] { q.num(v, u) }; q.color(color) }
+        .Mix { blend } => { q.word(6); q.word(blend.num()) }
+        .Arithmetic { k1, k2, k3, k4 } => { q.word(7); for v in [k1, k2, k3, k4] { q.num(v, HUE) } }
+        .Displace { scale, x, y } => { q.word(11); q.num(scale, u); q.word(x.to_u64()); q.word(y.to_u64()) }
+        .Morph { rx, ry, dilate } => { q.word(12); q.num(rx, u); q.num(ry, u); q.flag(dilate) }
+        .Tile { x, y, w, h: tall } => { q.word(13); for v in [x, y, w, tall] { q.num(v, u) } }
+        .Image { image, x, y, w, h: tall } => { q.word(14); q.pic(image, pics); for v in [x, y, w, tall] { q.num(v, u) } }
+        .Light { from, shine, depth, k, color } => {
+            q.word(15); q.num(depth, 64.0); q.num(k, 64.0); q.color(color)
+            match shine { .Diffuse => q.word(1), .Specular { power } => { q.word(2); q.num(power, 64.0) } }
+            match from {
+                .Far { x, y, z } => { q.word(1); for v in [x, y, z] { q.num(v, 256.0) } }
+                .Point { x, y, z } => { q.word(2); for v in [x, y, z] { q.num(v, u) } }
+                .Spot { x, y, z, dx, dy, dz, fall, cone } => { q.word(3); for v in [x, y, z] { q.num(v, u) }; for v in [dx, dy, dz, fall, cone] { q.num(v, 256.0) } }
+            }
+        }
+        // Noise, tables and small matrices have to be equal.
+        other => q.word(mix_filter(9, other, pics))
+    }
+}
+fn Sum.nodes(mut q: Sum, nodes: [FilterNode], pics: [Pic]) {
+    q.word(nodes.len())
+    for n in nodes {
+        q.filter(n.op, pics)
+        q.word(n.a.to_u32().to_u64()); q.word(n.b.to_u32().to_u64()); q.flag(n.linear); q.word(n.crop.len())
+        for v in n.crop { q.num(v, q.size) }
+    }
+}
+/// Adds a drawing step.
+fn Sum.op(mut q: Sum, op: Op, s: Store) {
+    let pics = s.pics
+    match op {
+        .Fill { path, even_odd, mat, paint, blend } => { q.word(1); q.place(mat); q.path(path); q.flag(even_odd); q.paint(paint, pics); q.word(blend.num()) }
+        .Line { path, stroke, mat, paint, blend } => {
+            q.word(2); q.place(mat); q.path(path)
+            q.word(join_num(stroke.join) * 4 + cap_num(stroke.cap))
+            q.num(stroke.width, q.size); q.num(stroke.miter, 16.0); q.num(stroke.dash_offset, q.size); q.word(stroke.dash.len())
+            for v in stroke.dash { q.num(v, q.size) }
+            q.paint(paint, pics); q.word(blend.num())
+        }
+        .Box { rect, mat, paint } => { q.word(3); q.place(mat); q.box(rect); q.paint(paint, pics) }
+        .Ring { outer, inner, mat, paint } => { q.word(4); q.place(mat); q.box(outer); q.box(inner); q.paint(paint, pics) }
+        .Text { glyphs, scale, mat, paint } => {
+            q.word(5); q.place(mat); q.word(glyphs.len()); q.num(scale, 1024.0 * q.size)
+            for g in glyphs { q.word(if g.outline.to_u64() < s.outlines.len() { s.outlines[g.outline.to_u64()].key } else { 0 }); q.num(g.x, q.size); q.num(g.y, q.size) }
+            q.paint(paint, pics)
+        }
+        .Picture { image, sx, sy, sw, sh, to, smooth, alpha, mat, blend } => {
+            q.word(6); q.place(mat); q.pic(image, pics); q.box(to); q.flag(smooth); q.num(alpha, HUE); q.word(blend.num())
+            for v in [sx, sy, sw, sh] { q.num(v, q.size) }
+        }
+        .Shadow { rect, hole, sigma, inset, color, mat } => { q.word(7); q.place(mat); q.box(rect); q.box(hole); q.num(sigma, q.size); q.flag(inset); q.color(color) }
+        .Clip { path, even_odd, mat, crisp } => { q.word(8); q.place(mat); q.path(path); q.flag(even_odd); q.flag(crisp) }
+        .ClipBox { rect, mat } => { q.word(9); q.place(mat); q.box(rect) }
+        .Push { layer } => {
+            q.word(10); q.place(layer.mat); q.num(layer.opacity, HUE); q.word(layer.blend.num()); q.flag(layer.luma)
+            q.nodes(layer.filter, pics); q.nodes(layer.backdrop, pics); q.box(layer.within)
+        }
+        .Pop => q.word(11)
+    }
+}
+fn Sum.steps(mut q: Sum, ops: [Op], s: Store) { q.word(ops.len()); for op in ops { q.op(op, s) } }
+
+/// What a frame shows, to be compared with another one.
+pub fn Raster.look(r: Raster, ops: [Op], w: u32, h: u32, background: Color) -> Look {
+    let q = Sum.of(blank_key(w, h))
+    q.word(premul(background).to_u64())
+    q.steps(ops, r.store)
+    q.look()
+}
+
+fn leaning(deg: f32, x: f32, y: f32) -> kilat.geom.Mat { let (s, c) = (std.f32.sin(deg * 0.017453292), std.f32.cos(deg * 0.017453292)); kilat.geom.Mat { a: c, b: s, c: 0.0 - s, d: c, e: x, f: y } }
+fn card(m: kilat.geom.Mat, red: f32) -> Op { .Box { rect: RRect { x: 0.0, y: 0.0, w: 300.0, h: 200.0 }, mat: m, paint: .Solid { color: Color { r: red, g: 0.5, b: 0.2, a: 1.0 } } } }
+fn seen_as(r: Raster, move a: Op, move b: Op) -> Look { r.look([move a, move b], 400, 300, Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }) }
+test "rounding errors do not change a look, anything one can see does" {
+    let r = Raster.new()
+    let (p, q) = (leaning(9.3334, 100.0, 50.0), leaning(-30.0, 700.0, 80.0))
+    let was = seen_as(r, card(p, 0.8), card(q, 0.1))
+    assert was.like(was)
+    assert was.like(seen_as(r, card(leaning(9.3335, 100.00015, 49.9999), 0.8), card(leaning(-29.9999, 700.0, 80.0001), 0.1)))
+    assert was.like(seen_as(r, card(p, 0.8005), card(q, 0.1)))
+    // Moved by a twentieth of a pixel, both ways at once, by the same amount in two places, turned a little, another shade, other places, another order.
+    assert !was.like(seen_as(r, card(leaning(9.3334, 100.05, 50.0), 0.8), card(q, 0.1)))
+    assert !was.like(seen_as(r, card(leaning(9.3334, 105.0, 55.0), 0.8), card(q, 0.1)))
+    assert !was.like(seen_as(r, card(leaning(9.3334, 103.0, 50.0), 0.8), card(leaning(-30.0, 697.0, 80.0), 0.1)))
+    assert !was.like(seen_as(r, card(leaning(9.34, 100.0, 50.0), 0.8), card(q, 0.1)))
+    assert !was.like(seen_as(r, card(p, 0.804), card(q, 0.1)))
+    assert !was.like(seen_as(r, card(q, 0.8), card(p, 0.1)))
+    assert !was.like(seen_as(r, card(q, 0.1), card(p, 0.8)))
+}
+test "like looks are found under their numbers" {
+    let r = Raster.new()
+    for i in 0..400u64 {
+        let x = 100.0 + i.to_f32() * 0.0131
+        let (a, b) = (seen_as(r, card(leaning(3.0, x, 50.0), 0.8), .Pop), seen_as(r, card(leaning(3.0, x + 0.004, 50.0), 0.8), .Pop))
+        assert a.like(b)
+        let (p, q) = (a.places()[0], b.places())
+        assert p == q[0] || p == q[1] || p == q[2]
+    }
+}
+test "pictures that change places look different" {
+    let r = Raster.new()
+    let (a, b) = (r.add_blank(30, 30), r.add_blank(30, 30))
+    r.expect(a, [card(leaning(5.0, 2.0, 3.0), 0.8)], true)
+    r.expect(b, [card(leaning(5.0, 12.0, 3.0), 0.8)], true)
+    assert two_pictures(r, a, b).like(two_pictures(r, a, b))
+    assert !two_pictures(r, a, b).like(two_pictures(r, b, a))
+}
+fn two_pictures(r: Raster, x: u32, y: u32) -> Look { r.look([picture_at(x, 0.0), picture_at(y, 40.0)], 80, 40, Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }) }
+fn picture_at(id: u32, x: f32) -> Op { .Picture { image: id, sx: 0.0, sy: 0.0, sw: 30.0, sh: 30.0, to: RRect { x, y: 0.0, w: 30.0, h: 30.0 }, smooth: true, alpha: 1.0, mat: kilat.geom.Mat.id(), blend: .Over } }

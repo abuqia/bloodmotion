@@ -1,0 +1,7 @@
+<!doctype html><!-- at 0.5 --><!-- css -->
+<!-- two animations out of separate lists, some shorter than the names, over a shorthand with one -->
+<html><head><style>@keyframes go{from{transform:none}to{transform:translateX(300px)}}@keyframes dim{from{opacity:1}to{opacity:.1}}
+i{position:absolute;left:40px;width:40px;height:36px;background:#b3372c;animation:go 2s linear infinite both}
+.b{animation-name:go,dim}.c{animation-name:go,dim;animation-delay:-1s,0s}.d{animation-name:go,dim;animation-duration:2s,1s}.e{animation-name:dim,go;animation-delay:-.5s}.f{animation-delay:-1s,0s}.g{animation-name:none}</style></head><body style="margin:0"><div data-composition-id="main" data-width="640" data-height="360" data-duration="2" style="position:relative;width:640px;height:360px;background:#f6f1e4;color:#2f6f4f">
+<i style="top:10px"></i><i class="b" style="top:60px"></i><i class="c" style="top:110px"></i><i class="d" style="top:160px"></i><i class="e" style="top:210px"></i><i class="f" style="top:260px"></i><i class="g" style="top:310px"></i>
+</div></body></html>

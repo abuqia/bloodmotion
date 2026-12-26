@@ -1,0 +1,168 @@
+namespace kilat.font
+
+/// Puts another glyph in the place of item `at`.
+fn Font.put(f: Font, mut r: Run, at: u64, glyph: u64, guess: u8) {
+    r.items[at].glyph = glyph.to_u32()
+    r.items[at].class = f.glyph_class(glyph.to_u32(), if guess != 0 { guess } else { r.items[at].class })
+    // A glyph that a lookup asked for is no longer an invisible character.
+    r.items[at].flags &= ~IGNORABLE
+}
+
+fn Font.single_sub(f: Font, sub: u64, mut r: Run, at: u64) -> u64 {
+    let d: [u8] = f.data
+    let glyph = r.items[at].glyph.to_u64()
+    let index = coverage(d, link16(d, sub, sub + 2), glyph)
+    if index == NOT_COVERED { return MISS }
+    if be16(d, sub) == 1 {
+        f.put(mut r, at, (glyph + be16(d, sub + 4)) & 0xFFFF, 0)
+        return at + 1
+    }
+    if index >= be16(d, sub + 4) { return MISS }
+    f.put(mut r, at, be16(d, sub + 6 + index * 2), 0)
+    at + 1
+}
+
+/// The set a covered glyph points to in subtables of the form format, coverage, count, offsets. 0 for none.
+priv fn covered_set(d: [u8], sub: u64, glyph: u64) -> u64 {
+    let index = coverage(d, link16(d, sub, sub + 2), glyph)
+    if index >= be16(d, sub + 4) { 0 } else { link16(d, sub, sub + 6 + index * 2) }
+}
+
+priv const MAX_GROWTH: u64 = 100_000
+
+fn Font.multiple_sub(f: Font, sub: u64, mut r: Run, at: u64) -> u64 {
+    let d: [u8] = f.data
+    let row = covered_set(d, sub, r.items[at].glyph.to_u64())
+    if row == 0 { return MISS }
+    let count = fit(d, row + 2, be16(d, row), 2)
+    if count == 0 {
+        let _ = r.items.remove(at) catch { _ => return MISS }
+        return at
+    }
+    if r.items.len() + count > MAX_GROWTH { return MISS }
+    if count == 1 {
+        f.put(mut r, at, be16(d, row + 2), 0)
+        return at + 1
+    }
+    let class = if r.items[at].class == LIGATURE { BASE } else { 0 }
+    for k in 1..count { r.insert(at + k, r.items[at]) }
+    for k in 0..count {
+        f.put(mut r, at + k, be16(d, row + 2 + k * 2), class)
+        r.items[at + k].flags |= MULTIPLIED
+        if r.items[at + k].lig == 0 { r.items[at + k].comp = std.num.min(k, 15).to_u8() }
+    }
+    at + count
+}
+
+fn Font.alternate_sub(f: Font, sub: u64, value: u64, mut r: Run, at: u64) -> u64 {
+    let d: [u8] = f.data
+    let row = covered_set(d, sub, r.items[at].glyph.to_u64())
+    if row == 0 || value == 0 || value > be16(d, row) { return MISS }
+    f.put(mut r, at, be16(d, row + value * 2), 0)
+    at + 1
+}
+
+fn Font.ligature_sub(f: Font, turn: Turn, l: Lookup, sub: u64, mut r: Run, at: u64) -> u64 {
+    let d: [u8] = f.data
+    let set = covered_set(d, sub, r.items[at].glyph.to_u64())
+    if set == 0 { return MISS }
+    let frame = r.stack.len()
+    for k in 0..fit(d, set + 2, be16(d, set), 2) {
+        if !r.burn() { return MISS }
+        let row = set + be16(d, set + 2 + k * 2)
+        let count = be16(d, row + 2)
+        if count == 0 { continue }
+        let names = Names16 { by: .Glyph, base: 0, at: row + 4, count: count - 1 }
+        let hit = f.match_input(turn, l, mut r, at, names, false)
+        if hit { f.ligate(mut r, frame, be16(d, row)) }
+        r.stack.truncate(frame)
+        if hit { return at + 1 }
+    }
+    MISS
+}
+
+/// Joins the matched glyphs into one, and tells marks in and after them which part they belong to.
+fn Font.ligate(f: Font, mut r: Run, frame: u64, glyph: u64) {
+    let first = r.stack[frame]
+    let count = r.stack.len() - frame
+    if count == 1 {
+        f.put(mut r, first, glyph, 0)
+        return
+    }
+    let last = r.stack[r.stack.len() - 1]
+    r.merge_clusters(first, last)
+    let marks = true
+    let parts: u64 = 0
+    for k in 0..count {
+        let it = r.items[r.stack[frame + k]]
+        parts += it.parts.to_u64()
+        if k > 0 && it.class & MARK == 0 { marks = false }
+    }
+    // Marks joined to a base, or to a mark, leave it what it was.
+    let real = !(marks && r.items[first].class & (BASE | MARK) != 0)
+    let id: u8 = 0
+    if real {
+        r.ligs = r.ligs % 250 + 1
+        id = r.ligs
+    }
+    let old = r.items[first]
+    if real {
+        r.items[first].lig = id
+        r.items[first].comp = 0
+        r.items[first].parts = std.num.min(parts, 15).to_u8()
+    }
+    f.put(mut r, first, glyph, if real { LIGATURE } else { 0 })
+    if real { r.renumber(frame, id, old) }
+    r.drop_matched(frame)
+}
+
+/// Marks between and after the joined glyphs move to the new ligature's numbering.
+fn Run.renumber(mut r: Run, frame: u64, id: u8, old: Item) {
+    let owner = old
+    let so_far = old.parts
+    let slot = frame + 1
+    let end = r.stack[r.stack.len() - 1]
+    for k in r.stack[frame] + 1..r.items.len() {
+        let it = r.items[k]
+        if slot < r.stack.len() && k == r.stack[slot] {
+            owner = it
+            so_far = std.num.min(so_far, 100) + it.parts
+            slot += 1
+            continue
+        }
+        if k > end && (owner.lig == 0 || it.lig != owner.lig || it.comp == 0) { break }
+        let comp = if it.comp == 0 { owner.parts } else { std.num.min(it.comp, owner.parts) }
+        r.items[k].lig = id
+        r.items[k].comp = so_far - owner.parts + comp
+    }
+}
+
+/// Removes the matched glyphs but the first.
+fn Run.drop_matched(mut r: Run, frame: u64) {
+    let slot = frame + 1
+    let to = r.stack[slot]
+    for k in to..r.items.len() {
+        if slot < r.stack.len() && k == r.stack[slot] {
+            slot += 1
+            continue
+        }
+        r.items[to] = r.items[k]
+        to += 1
+    }
+    r.items.truncate(to)
+}
+
+fn Run.insert(mut r: Run, at: u64, it: Item) { r.items.insert_copy(at, it) ?? () }
+
+/// Gives a range one cluster, with everything that already shares a cluster with its ends.
+fn Run.merge_clusters(mut r: Run, first: u64, last: u64) {
+    let low = r.items[first].cluster
+    for k in first..last + 1 { low = std.num.min(low, r.items[k].cluster) }
+    let tail = r.items[last].cluster
+    let end = last + 1
+    while end < r.items.len() && r.items[end].cluster == tail { end += 1 }
+    let head = r.items[first].cluster
+    let start = first
+    while start > 0 && r.items[start - 1].cluster == head { start -= 1 }
+    for k in start..end { r.items[k].cluster = low }
+}

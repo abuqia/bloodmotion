@@ -1,0 +1,844 @@
+/// Lines with width: the outline of a stroked path, built like Skia builds it. The sides of a curve are quads,
+/// as many as Skia takes.
+namespace kilat.gfx
+
+/// A stretch of a path from `a` to `d`: a line, a quad or conic with the middle point `b`, or a cubic with `b` and `c`.
+@derive(Copy)
+struct Piece { verb: u8, a: Dot, b: Dot, c: Dot, d: Dot, w: f32 = 1.0 }
+struct Contour { start: Dot, pieces: Vec<Piece>, closed: bool }
+fn Contour.new(start: Dot) -> Contour { Contour { start, pieces: [], closed: false } }
+
+fn Dot.add(a: Dot, b: Dot, k: f32) -> Dot { Dot { x: a.x + b.x * k, y: a.y + b.y * k } }
+fn Dot.dot(a: Dot, b: Dot) -> f32 { a.x * b.x + a.y * b.y }
+fn Dot.cross(a: Dot, b: Dot) -> f32 { a.x * b.y - a.y * b.x }
+fn Dot.far(a: Dot, b: Dot) -> f32 { hypot(a.x - b.x, a.y - b.y) }
+/// The unit vector from `a` to `b`, or `None` when they meet.
+fn Dot.aim(a: Dot, b: Dot) -> Option<Dot> {
+    let l = a.far(b)
+    if l < 0.000001 { .None } else { .Some(Dot { x: (b.x - a.x) / l, y: (b.y - a.y) / l }) }
+}
+/// Points left of a direction, in a space where y grows down.
+fn Dot.side(t: Dot) -> Dot { Dot { x: t.y, y: -t.x } }
+
+
+fn Dot.plus(a: Dot, b: Dot) -> Dot { Dot { x: a.x + b.x, y: a.y + b.y } }
+fn Dot.minus(a: Dot, b: Dot) -> Dot { Dot { x: a.x - b.x, y: a.y - b.y } }
+fn Dot.times(a: Dot, k: f32) -> Dot { Dot { x: a.x * k, y: a.y * k } }
+fn Dot.flip(a: Dot) -> Dot { Dot { x: -a.x, y: -a.y } }
+fn Dot.still(a: Dot) -> bool { a.x == 0.0 && a.y == 0.0 }
+/// The squared distance.
+fn Dot.apart(a: Dot, b: Dot) -> f32 { let d = a.minus(b); d.x * d.x + d.y * d.y }
+fn Dot.close_to(a: Dot, b: Dot, by: f32) -> bool { std.f32.abs(a.x - b.x) <= by && std.f32.abs(a.y - b.y) <= by }
+/// The vector at another length. `None` for one without a direction.
+fn Dot.sized(v: Dot, length: f32) -> Option<Dot> {
+    let (x, y) = (v.x.to_f64(), v.y.to_f64())
+    let mag = std.f64.sqrt(x * x + y * y)
+    if mag == 0.0 { return .None }
+    let k = length.to_f64() / mag
+    let o = Dot { x: (x * k).to_f32(), y: (y * k).to_f32() }
+    if o.still() { .None } else { .Some(o) }
+}
+fn curl(a: Dot, b: Dot, c: Dot, t: f32) -> Dot { Dot { x: (a.x * t + b.x) * t + c.x, y: (a.y * t + b.y) * t + c.y } }
+
+fn Piece.at(p: Piece, t: f32) -> Dot {
+    if p.verb == kilat.geom.LINE { return p.a.mix(p.d, t) }
+    if p.verb == kilat.geom.QUAD { return curl(p.d.minus(p.b.plus(p.b)).plus(p.a), p.b.minus(p.a).plus(p.b.minus(p.a)), p.a, t) }
+    if p.verb == kilat.geom.CONIC {
+        let q = p.b.times(p.w)
+        let n = curl(p.d.minus(q.plus(q)).plus(p.a), q.minus(p.a).plus(q.minus(p.a)), p.a, t)
+        let k = 2.0 * (p.w - 1.0)
+        let under = (0.0 - k * t + k) * t + 1.0
+        return Dot { x: n.x / under, y: n.y / under }
+    }
+    let a = p.d.plus(p.b.minus(p.c).times(3.0)).minus(p.a)
+    let b = p.c.minus(p.b.plus(p.b)).plus(p.a).times(3.0)
+    let c = p.b.minus(p.a).times(3.0)
+    Dot { x: ((a.x * t + b.x) * t + c.x) * t + p.a.x, y: ((a.y * t + b.y) * t + c.y) * t + p.a.y }
+}
+/// The way a curve goes at `t`, of any length.
+fn Piece.pull(p: Piece, t: f32) -> Dot {
+    if p.verb == kilat.geom.CUBIC {
+        if t == 0.0 && p.a == p.b || t == 1.0 && p.c == p.d {
+            let v = if t == 0.0 { p.c.minus(p.a) } else { p.d.minus(p.b) }
+            return if v.still() { p.d.minus(p.a) } else { v }
+        }
+        let b = p.c.minus(p.b.plus(p.b)).plus(p.a)
+        let v = curl(p.d.plus(p.b.minus(p.c).times(3.0)).minus(p.a), b.plus(b), p.b.minus(p.a), t)
+        if !v.still() { return v }
+        let turn = if t < NEARLY { p.c.minus(p.a) } else if 1.0 - t < NEARLY { p.d.minus(p.b) } else {
+            let q = p.before(t)
+            let w = q.d.minus(q.c)
+            if w.still() { q.d.minus(q.b) } else { w }
+        }
+        return if turn.still() { p.d.minus(p.a) } else { turn }
+    }
+    let v = if t == 0.0 && p.a == p.b || t == 1.0 && p.b == p.d { p.d.minus(p.a) } else if p.verb == kilat.geom.CONIC {
+        let full = p.d.minus(p.a)
+        let c = p.b.minus(p.a).times(p.w)
+        curl(full.times(p.w).minus(full), full.minus(c).minus(c), c, t)
+    } else {
+        let b = p.b.minus(p.a)
+        let h = p.d.minus(p.b).minus(b).times(t).plus(b)
+        h.plus(h)
+    }
+    if v.still() { p.d.minus(p.a) } else { v }
+}
+/// The piece between two moments.
+fn Piece.part(p: Piece, from: f32, to: f32) -> Piece {
+    if p.verb == kilat.geom.LINE { return Piece { a: p.at(from), d: p.at(to), ..p } }
+    let late = if from <= 0.0 { p } else { p.after(from) }
+    if to >= 1.0 { late } else { late.before((to - from) / std.f32.max(1.0 - from, 0.000001)) }
+}
+/// The two parts of a curve.
+fn Piece.halves(p: Piece, t: f32) -> (Piece, Piece) {
+    if p.verb == kilat.geom.CUBIC {
+        let ab = p.a.mix(p.b, t)
+        let bc = p.b.mix(p.c, t)
+        let cd = p.c.mix(p.d, t)
+        let (l, r) = (ab.mix(bc, t), bc.mix(cd, t))
+        let m = l.mix(r, t)
+        return (Piece { b: ab, c: l, d: m, ..p }, Piece { a: m, b: r, c: cd, ..p })
+    }
+    let one = 1.0 - t
+    let (u, v) = (one + t * p.w, one * p.w + t)
+    let b = Dot { x: (one * p.a.x + t * p.w * p.b.x) / u, y: (one * p.a.y + t * p.w * p.b.y) / u }
+    let c = Dot { x: (one * p.w * p.b.x + t * p.d.x) / v, y: (one * p.w * p.b.y + t * p.d.y) / v }
+    let k = 1.0 / std.f32.sqrt(one * u + t * v)
+    let m = p.at(t)
+    (Piece { b, d: m, w: u * k, ..p }, Piece { a: m, b: c, w: v * k, ..p })
+}
+fn Piece.before(p: Piece, t: f32) -> Piece { p.halves(t).0 }
+fn Piece.after(p: Piece, t: f32) -> Piece { p.halves(t).1 }
+
+/// How far a curve has run at some of its moments, as finely as Skia measures it.
+struct Ruler { runs: Vec<f32>, times: Vec<f32> }
+fn Piece.ruler(p: Piece, scale: f32) -> Ruler {
+    let r = Ruler { runs: [0.0], times: [0.0] }
+    r.measure(p, 0.0, 1.0, 0.5 / scale, 0)
+    r
+}
+fn Ruler.measure(mut r: Ruler, p: Piece, from: f32, to: f32, slack: f32, depth: u32) {
+    if p.verb == kilat.geom.CONIC {
+        // The halves of a conic run at another pace, so its moments are read off the whole.
+        let mid = (from + to) * 0.5
+        let (a, b) = (p.at(from), p.at(to))
+        if depth < 10 && !p.at(mid).close_to(a.mix(b, 0.5), slack) {
+            r.measure(p, from, mid, slack, depth + 1)
+            r.measure(p, mid, to, slack, depth + 1)
+            return
+        }
+        r.runs.push(r.length() + a.far(b))
+        r.times.push(to)
+        return
+    }
+    if p.verb != kilat.geom.LINE && depth < 10 && p.bows(slack) {
+        let mid = (from + to) * 0.5
+        r.measure(p.before(0.5), from, mid, slack, depth + 1)
+        r.measure(p.after(0.5), mid, to, slack, depth + 1)
+        return
+    }
+    r.runs.push(r.length() + p.a.far(p.d))
+    r.times.push(to)
+}
+fn Piece.bows(p: Piece, slack: f32) -> bool {
+    if p.verb == kilat.geom.CUBIC { return !p.b.close_to(p.a.mix(p.d, 0.33333334), slack) || !p.c.close_to(p.a.mix(p.d, 0.6666667), slack) }
+    if p.verb == kilat.geom.CONIC { return !p.at(0.5).close_to(p.a.mix(p.d, 0.5), slack) }
+    !p.b.times(0.5).close_to(p.a.plus(p.d).times(0.25), slack)
+}
+fn Ruler.length(r: Ruler) -> f32 { r.runs[r.runs.len() - 1] }
+/// The moment a curve has run `length`.
+fn Ruler.moment(r: Ruler, length: f32) -> f32 {
+    for i in 1..r.runs.len() {
+        if length <= r.runs[i] {
+            let step = r.runs[i] - r.runs[i - 1]
+            return if step > 0.0 { mix1(r.times[i - 1], r.times[i], std.f32.max(length - r.runs[i - 1], 0.0) / step) } else { r.times[i] }
+        }
+    }
+    1.0
+}
+
+/// The length of a path, as finely as Skia measures it.
+pub fn path_length(path: kilat.geom.Path) -> f32 {
+    let sum: f32 = 0.0
+    for c in contours(path) { for p in c.pieces { sum += p.ruler(1.0).length() } }
+    sum
+}
+
+/// A path as contours of pieces.
+fn contours(path: kilat.geom.Path) -> Vec<Contour> {
+    let out: Vec<Contour> = []
+    let p: [f32] = path.pts
+    let own = Contour.new(Dot { x: 0.0, y: 0.0 })
+    let last = own.start
+    let i: u64 = 0
+    let q: u64 = 0
+    for v in path.verbs {
+        if v == kilat.geom.CLOSE {
+            if last != own.start { own.pieces.push(Piece { verb: kilat.geom.LINE, a: last, b: last, c: own.start, d: own.start }) }
+            last = own.start
+            own.closed = true
+            out.push(std.mem.replace(mut own, Contour.new(last)))
+            continue
+        }
+        let b = Dot { x: p[i], y: p[i + 1] }
+        i += 2
+        if v == kilat.geom.MOVE {
+            out.push(std.mem.replace(mut own, Contour.new(b)))
+            last = b
+        } else if v == kilat.geom.LINE {
+            own.pieces.push(Piece { verb: v, a: last, b: last, c: b, d: b })
+            last = b
+        } else {
+            let c = Dot { x: p[i], y: p[i + 1] }
+            i += 2
+            let d = c
+            if v == kilat.geom.CUBIC {
+                d = Dot { x: p[i], y: p[i + 1] }
+                i += 2
+            }
+            let w: f32 = 1.0
+            if v == kilat.geom.CONIC {
+                w = path.ws[q]
+                q += 1
+            }
+            own.pieces.push(Piece { verb: v, a: last, b, c, d, w })
+            last = d
+        }
+    }
+    out.push(move own)
+    out
+}
+/// The box a path draws, when it is one upright box and closed.
+fn Contour.box(c: Contour) -> Option<(Dot, Dot)> {
+    let n = c.pieces.len()
+    if !c.closed || n != 4 { return .None }
+    for i in 0..4 {
+        let p = c.pieces[i]
+        let next = c.pieces[(i + 1) % 4]
+        if p.verb != kilat.geom.LINE || p.a == p.d { return .None }
+        if !(p.a.x == p.d.x && next.a.y == next.d.y || p.a.y == p.d.y && next.a.x == next.d.x) { return .None }
+    }
+    let (a, b) = (c.pieces[0].a, c.pieces[2].a)
+    .Some((Dot { x: std.f32.min(a.x, b.x), y: std.f32.min(a.y, b.y) }, Dot { x: std.f32.max(a.x, b.x), y: std.f32.max(a.y, b.y) }))
+}
+
+/// One side of a stroke: lines, quads and conics in order.
+@derive(Copy)
+struct Turn { verb: u8, c: Dot, to: Dot, w: f32 = 1.0 }
+struct Side { start: Dot, turns: Vec<Turn> }
+fn Side.end(e: Side) -> Dot { if e.turns.len() == 0 { e.start } else { e.turns[e.turns.len() - 1].to } }
+fn emit(verb: u8, c: Dot, to: Dot, w: f32, mut out: kilat.geom.Path) {
+    if verb == kilat.geom.LINE { out.line_to(to.x, to.y) } else if verb == kilat.geom.QUAD { out.quad_to(c.x, c.y, to.x, to.y) } else { out.conic_to(c.x, c.y, to.x, to.y, w) }
+}
+fn Side.back(e: Side, mut out: kilat.geom.Path) {
+    let i = e.turns.len()
+    while i > 0 {
+        i -= 1
+        let t = e.turns[i]
+        emit(t.verb, t.c, if i == 0 { e.start } else { e.turns[i - 1].to }, t.w, mut out)
+    }
+}
+
+/// A stroke under way, step for step as Skia's `SkPathStroker` takes it, down to the order of its sums: whether a side
+/// is cut once more can hang on the last bit.
+/// `inv` is how far a side may be off, a quarter of a pixel. `way` is 1 on the outer side and -1 on the inner one.
+struct Pen {
+    half: f32, inv: f32, cap: Cap, join: Join, miter: f32
+    outer: Side, inner: Side
+    first_n: Dot, first_u: Dot, prev_n: Dot, prev_u: Dot
+    first: Dot, prev: Dot
+    count: u32, straight: bool
+    way: f32, depth: u32, met: bool
+}
+/// A quad for a side between two moments of a curve, with the directions at its ends.
+@derive(Copy)
+struct Try { a: Dot, b: Dot, c: Dot, ta: Dot, tc: Dot, from: f32, to: f32, back: bool }
+@derive(Copy, Eq)
+enum Fit { Split, Line, Quad }
+
+/// Nearer than this to zero is zero for Skia.
+priv const NEARLY: f32 = 0.000244140625
+priv const NIL: Dot = Dot { x: 0.0, y: 0.0 }
+
+/// The outline of a stroked path in the path's own space, to be filled nonzero.
+pub fn stroke_path(path: kilat.geom.Path, s: Stroke, scale: f32) -> kilat.geom.Path {
+    let half = s.width / 2.0
+    let join = s.join
+    let miter: f32 = 0.0
+    if join is .Miter { if s.miter <= 1.0 { join = .Bevel } else { miter = 1.0 / s.miter } }
+    let pen = Pen {
+        half, inv: 1.0 / (scale * 4.0), cap: s.cap, join, miter
+        outer: Side { start: NIL, turns: [] }, inner: Side { start: NIL, turns: [] }
+        first_n: NIL, first_u: NIL, prev_n: NIL, prev_u: NIL, first: NIL, prev: NIL
+        count: 0, straight: false, way: 1.0, depth: 0, met: false
+    }
+    let out = kilat.geom.Path.new()
+    let list = contours(path)
+    if s.dash.len() == 0 {
+        let full: u64 = 0
+        let last: u64 = 0
+        for i in 0..list.len() { if list[i].pieces.len() > 0 { full += 1; last = i } }
+        if full == 1 && list[last].box() is .Some(b) {
+            pen.frame(b.0, b.1, s.miter, mut out)
+            return out
+        }
+    }
+    for c in list {
+        if c.pieces.len() == 0 && !(c.closed && s.cap != .Butt) { continue }
+        if s.dash.len() == 0 { pen.contour(c, mut out) } else { for d in dashes(c, s.dash, s.dash_offset, scale) { pen.contour(d, mut out) } }
+    }
+    out
+}
+/// The frame around an upright box.
+fn Pen.frame(pen: Pen, a: Dot, b: Dot, miter: f32, mut out: kilat.geom.Path) {
+    let h = pen.half
+    let (l, t, r, d) = (a.x - h, a.y - h, b.x + h, b.y + h)
+    if pen.join is .Round { trace_box(RRect { x: l, y: t, w: r - l, h: d - t, tlx: h, tly: h, trx: h, try_: h, brx: h, bry: h, blx: h, bly: h }, false, mut out) } else if pen.join is .Miter && miter >= 1.4142135 { loop_of([l, t, r, t, r, d, l, d], mut out) } else { loop_of([a.x, t, b.x, t, r, a.y, r, b.y, b.x, d, a.x, d, l, b.y, l, a.y], mut out) }
+    if h * 2.0 < std.f32.min(b.x - a.x, b.y - a.y) { loop_of([a.x + h, a.y + h, a.x + h, b.y - h, b.x - h, b.y - h, b.x - h, a.y + h], mut out) }
+}
+fn loop_of(p: [f32], mut out: kilat.geom.Path) {
+    out.move_to(p[0], p[1])
+    let i: u64 = 2
+    while i < p.len() { out.line_to(p[i], p[i + 1]); i += 2 }
+    out.close()
+}
+
+/// The dashes of a contour as open contours. On a closed one the dash that crosses the start stays whole.
+fn dashes(c: Contour, dash: [f32], offset: f32, scale: f32) -> Vec<Contour> {
+    let total: f32 = 0.0
+    for d in dash { total += std.f32.max(d, 0.0) }
+    if total <= 0.0 { return [Contour { start: c.start, pieces: c.pieces.clone(), closed: c.closed }] }
+    let at = offset - std.f32.floor(offset / total) * total
+    let i: u64 = 0
+    while at >= dash[i] && at > 0.0 {
+        at -= dash[i]
+        i = (i + 1) % dash.len()
+    }
+    let left = dash[i] - at
+    let on = i % 2 == 0
+    let wraps = c.closed && on
+    let out: Vec<Contour> = []
+    let own = Contour.new(c.start)
+    for p in c.pieces {
+        let ruler = p.ruler(scale)
+        let long = ruler.length()
+        let done: f32 = 0.0
+        while long - done > left {
+            let next = done + left
+            if on {
+                own.pieces.push(p.part(ruler.moment(done), ruler.moment(next)))
+                out.push(std.mem.replace(mut own, Contour.new(c.start)))
+            }
+            done = next
+            i = (i + 1) % dash.len()
+            on = !on
+            left = dash[i]
+        }
+        left -= long - done
+        if on { own.pieces.push(p.part(ruler.moment(done), 1.0)) }
+    }
+    if own.pieces.len() > 0 {
+        if wraps && out.len() > 0 {
+            for p in out[0].pieces { own.pieces.push(p) }
+            out[0].pieces = std.mem.replace(mut own.pieces, [])
+        } else { out.push(move own) }
+    }
+    out
+}
+
+
+fn Pen.put(mut pen: Pen, way: f32, t: Turn) { if way > 0.0 { pen.outer.turns.push(t) } else { pen.inner.turns.push(t) } }
+fn Pen.line_on(mut pen: Pen, way: f32, to: Dot) { pen.put(way, Turn { verb: kilat.geom.LINE, c: to, to }) }
+/// Moves the last point of a side.
+fn Pen.shift_end(mut pen: Pen, way: f32, to: Dot) { if way > 0.0 { pen.outer.shift_end(to) } else { pen.inner.shift_end(to) } }
+fn Side.shift_end(mut e: Side, to: Dot) {
+    let n = e.turns.len()
+    if n == 0 { e.start = to } else { e.turns[n - 1].to = to }
+}
+
+fn Pen.contour(mut pen: Pen, c: Contour, mut out: kilat.geom.Path) {
+    pen.count = 0
+    pen.outer = Side { start: c.start, turns: [] }
+    pen.inner = Side { start: c.start, turns: [] }
+    pen.straight = false
+    let start = if c.pieces.len() > 0 { c.pieces[0].a } else { c.start }
+    pen.first = start
+    pen.prev = start
+    let line = true
+    let blank = true
+    for p in c.pieces { if !p.blank() { blank = false } }
+    if blank {
+        if pen.cap == .Butt { return }
+        pen.line_to(start, false)
+    } else {
+        for i in 0..c.pieces.len() {
+            let p = c.pieces[i]
+            line = p.verb == kilat.geom.LINE
+            if line {
+                let more = false
+                for q in c.pieces[i + 1..c.pieces.len()] { if !q.blank() { more = true } }
+                pen.line_to(p.d, more)
+            } else { pen.curve_to(p) }
+        }
+    }
+    if pen.count == 0 { return }
+    if c.closed && !blank {
+        pen.corner(pen.first_u, line)
+        out.move_to(pen.outer.start.x, pen.outer.start.y)
+        for t in pen.outer.turns { emit(t.verb, t.c, t.to, t.w, mut out) }
+        out.close()
+        let end = pen.inner.end()
+        out.move_to(end.x, end.y)
+        pen.inner.back(mut out)
+        out.close()
+        return
+    }
+    let first = pen.outer.start
+    pen.end_cap(pen.prev, pen.prev_n, pen.inner.end(), line)
+    let from = pen.outer.start
+    out.move_to(from.x, from.y)
+    for t in pen.outer.turns { emit(t.verb, t.c, t.to, t.w, mut out) }
+    pen.inner.back(mut out)
+    // The cap at the start may move the last point the way back has drawn.
+    pen.outer = Side { start: pen.inner.start, turns: [] }
+    pen.end_cap(pen.first, pen.first_n.flip(), first, pen.straight)
+    if pen.outer.start != pen.inner.start {
+        let n = out.pts.len()
+        out.pts[n - 2] = pen.outer.start.x
+        out.pts[n - 1] = pen.outer.start.y
+    }
+    for t in pen.outer.turns { emit(t.verb, t.c, t.to, t.w, mut out) }
+    out.close()
+}
+fn Piece.blank(p: Piece) -> bool { p.a == p.d && (p.verb == kilat.geom.LINE || p.a == p.b && (p.verb != kilat.geom.CUBIC || p.a == p.c)) }
+
+/// Goes around the end of a line at `p` to `stop`.
+fn Pen.end_cap(mut pen: Pen, p: Dot, n: Dot, stop: Dot, line: bool) {
+    let far = Dot { x: -n.y, y: n.x }
+    match pen.cap {
+        .Butt => pen.line_on(1.0, stop)
+        .Round => {
+            let m = p.plus(far)
+            pen.put(1.0, Turn { verb: kilat.geom.CONIC, c: m.plus(n), to: m, w: kilat.geom.QUARTER })
+            pen.put(1.0, Turn { verb: kilat.geom.CONIC, c: m.minus(n), to: stop, w: kilat.geom.QUARTER })
+        }
+        .Square => {
+            if line { pen.shift_end(1.0, p.plus(n).plus(far)) } else { pen.line_on(1.0, p.plus(n).plus(far)) }
+            pen.line_on(1.0, p.minus(n).plus(far))
+            if !line { pen.line_on(1.0, stop) }
+        }
+    }
+}
+
+/// Turns to a piece that leaves the last point towards `to`. Returns its unit normal.
+fn Pen.turn_to(mut pen: Pen, to: Dot, line: bool) -> Option<Dot> {
+    let scale = 1.0 / (pen.inv * 4.0)
+    let u = Dot { x: 1.0, y: 0.0 }
+    let way = Dot { x: (to.x - pen.prev.x) * scale, y: (to.y - pen.prev.y) * scale }
+    if way.sized(1.0) is .Some(v) { u = v.side() } else if pen.cap == .Butt { return .None }
+    let n = u.times(pen.half)
+    if pen.count == 0 {
+        pen.first_n = n
+        pen.first_u = u
+        pen.outer.start = pen.prev.plus(n)
+        pen.inner.start = pen.prev.minus(n)
+    } else { pen.corner(u, line) }
+    pen.straight = line
+    .Some(u)
+}
+fn Pen.leave(mut pen: Pen, to: Dot, u: Dot) {
+    pen.prev = to
+    pen.prev_u = u
+    pen.prev_n = u.times(pen.half)
+    pen.count += 1
+}
+fn Pen.line_to(mut pen: Pen, to: Dot, more: bool) {
+    let teeny = pen.prev.close_to(to, NEARLY * pen.inv)
+    if teeny && (pen.cap == .Butt || pen.count > 0 || more) { return }
+    let .Some(u) = pen.turn_to(to, true) else { return }
+    let n = u.times(pen.half)
+    pen.line_on(1.0, to.plus(n))
+    pen.line_on(-1.0, to.minus(n))
+    pen.leave(to, u)
+}
+
+/// Joins the last piece to one with the unit normal `u`.
+fn Pen.corner(mut pen: Pen, u: Dot, to_line: bool) {
+    let p = pen.prev
+    let from = pen.prev_u
+    let r = pen.half
+    let d = from.dot(u)
+    let clockwise = from.x * u.y > from.y * u.x
+    let way: f32 = if clockwise { 1.0 } else { -1.0 }
+    let (before, after) = if clockwise { (from, u) } else { (from.flip(), u.flip()) }
+    let blunt = true
+    match pen.join {
+        .Bevel => {}
+        .Round => {
+            if d >= 0.0 && std.f32.abs(1.0 - d) <= NEARLY { return }
+            if !pen.wedge(p, before, after, clockwise, way) { return }
+            blunt = false
+        }
+        .Miter => {
+            if d >= 0.0 && std.f32.abs(1.0 - d) <= NEARLY { return }
+            blunt = true
+            if d < 0.0 && std.f32.abs(1.0 + d) <= NEARLY {
+                // Turning right around keeps the sides as they are.
+                pen.line_on(1.0, p.plus(u.times(r)))
+                pen.line_on(-1.0, p)
+                pen.line_on(-1.0, p.minus(u.times(r)))
+                return
+            }
+            let mid: Option<Dot> = .None
+            if d == 0.0 && pen.miter <= kilat.geom.QUARTER { mid = .Some(before.plus(after).times(r)) } else {
+                let sine = std.f32.sqrt((1.0 + d) / 2.0)
+                if sine >= pen.miter {
+                    let m = if d < 0.0 { Dot { x: after.y - before.y, y: before.x - after.x } } else { before.plus(after) }
+                    if d < 0.0 && !clockwise { m = m.flip() }
+                    mid = m.sized(r / sine)
+                }
+            }
+            if mid is .Some(m) {
+                if pen.straight { pen.shift_end(way, p.plus(m)) } else { pen.line_on(way, p.plus(m)) }
+                blunt = !to_line
+            }
+        }
+    }
+    let a = after.times(r)
+    if blunt { pen.line_on(way, p.plus(a)) }
+    pen.line_on(-way, p)
+    pen.line_on(-way, p.minus(a))
+}
+/// A point of the unit ring, turned so that `from` is its start.
+fn Pen.on_ring(pen: Pen, p: Dot, from: Dot, flip: f32, q: Dot) -> Dot {
+    let r = pen.half
+    Dot { x: from.x * r * q.x - from.y * r * flip * q.y + p.x, y: from.y * r * q.x + from.x * r * flip * q.y + p.y }
+}
+/// The arc of a round corner, as conics of a quarter and a rest. False when there is nothing to turn.
+fn Pen.wedge(mut pen: Pen, p: Dot, from: Dot, to: Dot, clockwise: bool, way: f32) -> bool {
+    let x = from.dot(to)
+    let y = from.cross(to)
+    if std.f32.abs(y) <= NEARLY && x > 0.0 && (y >= 0.0 && clockwise || y <= 0.0 && !clockwise) { return false }
+    if !clockwise { y = -y }
+    let quarters: u64 = if y == 0.0 { 2 } else if x == 0.0 { if y > 0.0 { 1 } else { 3 } } else { (if y < 0.0 { 2 } else { 0 }) + (if (x < 0.0) != (y < 0.0) { 1 } else { 0 }) }
+    let flip: f32 = if clockwise { 1.0 } else { -1.0 }
+    let ring: [Dot; 8] = [
+        Dot { x: 1.0, y: 0.0 }, Dot { x: 1.0, y: 1.0 }, Dot { x: 0.0, y: 1.0 }, Dot { x: -1.0, y: 1.0 }
+        Dot { x: -1.0, y: 0.0 }, Dot { x: -1.0, y: -1.0 }, Dot { x: 0.0, y: -1.0 }, Dot { x: 1.0, y: -1.0 }
+    ]
+    for i in 0..quarters { pen.put(way, Turn { verb: kilat.geom.CONIC, c: pen.on_ring(p, from, flip, ring[i * 2 + 1]), to: pen.on_ring(p, from, flip, ring[(i * 2 + 2) % 8]), w: kilat.geom.QUARTER }) }
+    let q = ring[quarters * 2 % 8]
+    let d = q.x * x + q.y * y
+    if d < 1.0 {
+        let half = std.f32.sqrt((1.0 + d) / 2.0)
+        let between = Dot { x: q.x + x, y: q.y + y }
+        if between.sized(1.0 / half) is .Some(off) {
+            if !q.close_to(off, NEARLY) { pen.put(way, Turn { verb: kilat.geom.CONIC, c: pen.on_ring(p, from, flip, off), to: pen.on_ring(p, from, flip, Dot { x, y }), w: half }) }
+        }
+    }
+    true
+}
+
+/// Whether the middle point of a curve lies on the line through its ends.
+fn off_line(p: Dot, a: Dot, b: Dot) -> f32 {
+    let v = b.minus(a)
+    let t = v.dot(p.minus(a)) / v.dot(v)
+    if t >= 0.0 && t <= 1.0 { a.times(1.0 - t).plus(b.times(t)).apart(p) } else { p.apart(a) }
+}
+/// Whether all points of a curve lie on one line.
+fn Piece.flat(p: Piece) -> bool {
+    let q: [Dot; 4] = [p.a, p.b, if p.verb == kilat.geom.CUBIC { p.c } else { p.d }, p.d]
+    let n: u64 = if p.verb == kilat.geom.CUBIC { 4 } else { 3 }
+    let most: f32 = -1.0
+    let (u, v) = (0u64, 1u64)
+    for i in 0..n - 1 {
+        for j in i + 1..n {
+            let d = q[j].minus(q[i])
+            let far = std.f32.max(std.f32.abs(d.x), std.f32.abs(d.y))
+            if most < far { most = far; u = i; v = j }
+        }
+    }
+    let slop = most * most * (if n == 4 { 0.00001f32 } else { 0.000005f32 })
+    for i in 0..n { if i != u && i != v && !(off_line(q[i], q[u], q[v]) <= slop) { return false } }
+    true
+}
+/// The moments a curve on a line turns around.
+fn Piece.returns(p: Piece) -> Vec<f32> {
+    if p.verb == kilat.geom.CUBIC {
+        let out: Vec<f32> = []
+        for t in p.bends() { if t > 0.0 && t < 1.0 { let q = p.at(t); if q != p.a && q != p.d { out.push(t) } } }
+        return out
+    }
+    let a = p.b.minus(p.a)
+    let b = Dot { x: p.a.x - p.b.x - p.b.x + p.d.x, y: p.a.y - p.b.y - p.b.y + p.d.y }
+    let up = -(a.x * b.x + a.y * b.y)
+    let under = b.x * b.x + b.y * b.y
+    if up <= 0.0 || up >= under { [] } else { [up / under] }
+}
+/// Where a cubic is bent the most.
+fn Piece.bends(p: Piece) -> Vec<f32> {
+    let k: [f32; 4] = [0.0; 4]
+    for q in [(p.a.x, p.b.x, p.c.x, p.d.x), (p.a.y, p.b.y, p.c.y, p.d.y)] {
+        let a = q.1 - q.0
+        let b = q.2 - 2.0 * q.1 + q.0
+        let c = q.3 + 3.0 * (q.1 - q.2) - q.0
+        k[0] += c * c
+        k[1] += 3.0 * b * c
+        k[2] += 2.0 * b * b + c * a
+        k[3] += a * b
+    }
+    if std.f32.abs(k[0]) <= NEARLY { return roots(k[1], k[2], k[3]) }
+    let i = 1.0 / k[0]
+    let (a, b, c) = (k[1] * i, k[2] * i, k[3] * i)
+    let q = (a * a - b * 3.0) / 9.0
+    let r = (2.0 * a * a * a - 9.0 * a * b + 27.0 * c) / 54.0
+    let rest = r * r - q * q * q
+    let third = a / 3.0
+    if rest < 0.0 {
+        let theta = std.f32.acos(std.f32.max(-1.0, std.f32.min(1.0, r / std.f32.sqrt(q * q * q))))
+        let far = -2.0 * std.f32.sqrt(q)
+        let t0 = clamp01(far * std.f32.cos(theta / 3.0) - third)
+        let t1 = clamp01(far * std.f32.cos((theta + 6.2831855) / 3.0) - third)
+        let t2 = clamp01(far * std.f32.cos((theta - 6.2831855) / 3.0) - third)
+        let lo = std.f32.min(t0, std.f32.min(t1, t2))
+        let hi = std.f32.max(t0, std.f32.max(t1, t2))
+        let mid = std.f32.max(std.f32.min(t0, t1), std.f32.min(std.f32.max(t0, t1), t2))
+        let out: Vec<f32> = [lo]
+        if mid > lo { out.push(mid) }
+        if hi > mid { out.push(hi) }
+        return out
+    }
+    let s = std.f32.pow(std.f32.abs(r) + std.f32.sqrt(rest), 0.33333334)
+    if r > 0.0 { s = -s }
+    if s != 0.0 { s += q / s }
+    [clamp01(s - third)]
+}
+/// The moment a cubic comes to a stop in a sharp point.
+fn Piece.cusp(p: Piece) -> Option<f32> {
+    if p.a == p.b || p.c == p.d || same_side(p.a, p.b, p.c, p.d) || same_side(p.c, p.d, p.a, p.b) { return .None }
+    for t in p.bends() {
+        if t <= 0.0 || t >= 1.0 { continue }
+        let b = p.c.minus(p.b.plus(p.b)).plus(p.a)
+        let v = curl(p.d.plus(p.b.minus(p.c).times(3.0)).minus(p.a), b.plus(b), p.b.minus(p.a), t)
+        if v.dot(v) < (p.b.apart(p.a) + p.c.apart(p.b) + p.d.apart(p.c)) * 0.00000001 { return .Some(t) }
+    }
+    .None
+}
+fn same_side(p: Dot, q: Dot, a: Dot, b: Dot) -> bool { b.minus(a).cross(p.minus(a)) * b.minus(a).cross(q.minus(a)) >= 0.0 }
+
+fn Pen.curve_to(mut pen: Pen, p: Piece) {
+    let cubic = p.verb == kilat.geom.CUBIC
+    let ab = p.b.minus(p.a).sized(1.0) is .None
+    let bc = (if cubic { p.c } else { p.d }).minus(p.b).sized(1.0) is .None
+    let cd = cubic && p.d.minus(p.c).sized(1.0) is .None
+    let nils: u32 = (if ab { 1 } else { 0 }) + (if bc { 1 } else { 0 }) + (if cd { 1 } else { 0 })
+    if nils == (if cubic { 3 } else { 2 }) || nils == (if cubic { 2 } else { 1 }) {
+        pen.line_to(p.d, false)
+        return
+    }
+    if p.flat() {
+        let join = pen.join
+        for t in p.returns() {
+            pen.line_to(p.at(t), false)
+            pen.join = .Round
+        }
+        pen.line_to(p.d, false)
+        pen.join = join
+        return
+    }
+    let .Some(u) = pen.turn_to(if ab { p.c } else { p.b }, false) else {
+        pen.line_to(p.d, false)
+        return
+    }
+    let from: f32 = 0.0
+    let stops = p.turns()
+    stops.push(1.0)
+    for to in stops {
+        for side in 0..2u64 {
+            pen.way = if side == 0 { 1.0 } else { -1.0 }
+            pen.depth = 0
+            pen.met = !cubic
+            let (a, ta) = pen.ray(p, from)
+            let (c, tc) = pen.ray(p, to)
+            pen.follow(p, Try { a, b: a, c, ta, tc, from, to, back: false })
+        }
+        from = to
+    }
+    if cubic && p.cusp() is .Some(t) { pen.dot_at(p.at(t)) }
+    let last = if cubic && cd { p.d.minus(p.b) } else { p.d.minus(if cubic { p.c } else { p.b }) }
+    if cubic {
+        let first = if ab { p.c.minus(p.a) } else { p.b.minus(p.a) }
+        if first.sized(1.0) is .Some(_) && last.sized(1.0) is .Some(v) { pen.leave(p.d, v.side()) } else { pen.leave(p.d, u) }
+        return
+    }
+    let scale = 1.0 / (pen.inv * 4.0)
+    pen.leave(p.d, if last.times(scale).sized(1.0) is .Some(v) { v.side() } else { u })
+}
+/// A full round on a sharp point, as an own loop at the end of the side.
+fn Pen.dot_at(mut pen: Pen, p: Dot) {
+    let r = pen.half
+    let w = kilat.geom.QUARTER
+    let back = pen.outer.end()
+    pen.line_on(1.0, Dot { x: p.x + r, y: p.y })
+    pen.put(1.0, Turn { verb: kilat.geom.CONIC, c: Dot { x: p.x + r, y: p.y + r }, to: Dot { x: p.x, y: p.y + r }, w })
+    pen.put(1.0, Turn { verb: kilat.geom.CONIC, c: Dot { x: p.x - r, y: p.y + r }, to: Dot { x: p.x - r, y: p.y }, w })
+    pen.put(1.0, Turn { verb: kilat.geom.CONIC, c: Dot { x: p.x - r, y: p.y - r }, to: Dot { x: p.x, y: p.y - r }, w })
+    pen.put(1.0, Turn { verb: kilat.geom.CONIC, c: Dot { x: p.x + r, y: p.y - r }, to: Dot { x: p.x + r, y: p.y }, w })
+    pen.line_on(1.0, back)
+}
+/// The moments where a cubic turns from one side to the other, in order.
+fn Piece.turns(p: Piece) -> Vec<f32> {
+    if p.verb != kilat.geom.CUBIC { return [] }
+    let a = p.b.minus(p.a)
+    let b = Dot { x: p.c.x - 2.0 * p.b.x + p.a.x, y: p.c.y - 2.0 * p.b.y + p.a.y }
+    let c = Dot { x: p.d.x + 3.0 * (p.b.x - p.c.x) - p.a.x, y: p.d.y + 3.0 * (p.b.y - p.c.y) - p.a.y }
+    roots(b.x * c.y - b.y * c.x, a.x * c.y - a.y * c.x, a.x * b.y - a.y * b.x)
+}
+/// Where a t^2 + b t + c is zero between 0 and 1, in order.
+fn roots(a: f32, b: f32, c: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if a == 0.0 {
+        share(-c.to_f64(), b.to_f64(), mut out)
+        return out
+    }
+    let (l, m, n) = (a.to_f64(), b.to_f64(), c.to_f64())
+    let rest = m * m - 4.0 * l * n
+    if rest < 0.0 { return out }
+    let root = std.f64.sqrt(rest)
+    let q = if m < 0.0 { -(m - root) * 0.5 } else { -(m + root) * 0.5 }
+    share(q, l, mut out)
+    share(n, q, mut out)
+    if out.len() == 2 {
+        if out[0] == out[1] { out.truncate(1) } else if out[0] > out[1] { out.swap(0, 1) }
+    }
+    out
+}
+/// p / q when it lies between 0 and 1.
+fn share(p: f64, q: f64, mut out: Vec<f32>) {
+    let (p, q) = if p < 0.0 { (-p, -q) } else { (p, q) }
+    if q == 0.0 || p == 0.0 || p >= q { return }
+    let r = (p / q).to_f32()
+    if r > 0.0 && r < 1.0 { out.push(r) }
+}
+
+/// The point of a side at `t`, and the way the curve goes there, as long as half the width.
+fn Pen.ray(pen: Pen, p: Piece, t: f32) -> (Dot, Dot) {
+    let on = p.at(t)
+    let v = p.pull(t).sized(pen.half) ?? Dot { x: pen.half, y: 0.0 }
+    (Dot { x: on.x + pen.way * v.y, y: on.y - pen.way * v.x }, v)
+}
+/// Whether one quad with these ends and directions can follow the side. Finds its middle point.
+fn Pen.fit(pen: Pen, mut q: Try) -> Fit {
+    let under = q.ta.cross(q.tc)
+    q.back = false
+    if under == 0.0 {
+        q.back = q.ta.dot(q.tc) < 0.0
+        return .Line
+    }
+    let v = q.a.minus(q.c)
+    let na = q.tc.cross(v)
+    let nb = q.ta.cross(v)
+    if (na >= 0.0) == (nb >= 0.0) { return if std.f32.max(off_ray(q.a, q.c, q.tc), off_ray(q.c, q.a, q.ta)) <= pen.inv * pen.inv { .Line } else { .Split } }
+    na /= under
+    if na > na - 1.0 {
+        q.b = q.a.plus(q.ta.times(na))
+        return .Quad
+    }
+    q.back = q.ta.dot(q.tc) < 0.0
+    .Line
+}
+fn off_ray(p: Dot, a: Dot, v: Dot) -> f32 {
+    let t = v.dot(p.minus(a)) / v.dot(v)
+    if t >= 0.0 && t <= 1.0 { a.plus(v.times(t)).apart(p) } else { p.apart(a) }
+}
+/// Whether the quad passes near the side at the middle moment.
+fn Pen.near(pen: Pen, p: Piece, q: Try) -> bool {
+    let mid = (q.from + q.to) * 0.5
+    let (m, _) = pen.ray(p, mid)
+    let on = p.at(mid)
+    let own = Piece { verb: kilat.geom.QUAD, a: q.a, b: q.b, c: q.c, d: q.c }
+    if m.apart(own.at(0.5)) <= pen.inv * pen.inv { return !own.sharp() }
+    if m.x + pen.inv < std.f32.min(q.a.x, std.f32.min(q.b.x, q.c.x)) || m.x - pen.inv > std.f32.max(q.a.x, std.f32.max(q.b.x, q.c.x)) { return false }
+    if m.y + pen.inv < std.f32.min(q.a.y, std.f32.min(q.b.y, q.c.y)) || m.y - pen.inv > std.f32.max(q.a.y, std.f32.max(q.b.y, q.c.y)) { return false }
+    let v = on.minus(m)
+    let (c, b, a) = (v.cross(q.a.minus(m)), v.cross(q.b.minus(m)), v.cross(q.c.minus(m)))
+    a += c - 2.0 * b
+    b -= c
+    let hits = roots(a, 2.0 * b, c)
+    if hits.len() != 1 { return false }
+    let slack = pen.inv * (1.0 - std.f32.abs(hits[0] - 0.5) * 2.0)
+    m.apart(own.at(hits[0])) <= slack * slack && !own.sharp()
+}
+/// Whether a quad folds back on itself.
+fn Piece.sharp(p: Piece) -> bool {
+    let u = p.b.minus(p.a)
+    let v = p.b.minus(p.d)
+    let (lu, lv) = (u.x * u.x + u.y * u.y, v.x * v.x + v.y * v.y)
+    // Skia takes the longer one for the shorter one's length here.
+    let (short, long, size) = if lu > lv { (v, u, lu) } else { (u, v, lv) }
+    let .Some(s) = short.sized(size) else { return false }
+    s.dot(long) > 0.0
+}
+
+/// Adds the side between two moments.
+fn Pen.follow(mut pen: Pen, p: Piece, given: Try) {
+    let q = given
+    let cubic = p.verb == kilat.geom.CUBIC
+    let line = false
+    if !pen.met {
+        let fit = pen.fit(mut q)
+        if fit == .Quad { pen.met = true } else if fit == .Line || q.a.apart(q.c) <= pen.inv * pen.inv {
+            let (m, _) = pen.ray(p, (q.from + q.to) * 0.5)
+            line = off_line(m, q.a, q.c) < pen.inv * pen.inv
+        }
+    }
+    if pen.met && !line {
+        let fit = pen.fit(mut q)
+        if fit == .Quad && pen.near(p, q) {
+            pen.put(pen.way, Turn { verb: kilat.geom.QUAD, c: q.b, to: q.c })
+            return
+        }
+        if fit == .Line && !(cubic && q.back) { line = true }
+    }
+    if !line {
+        pen.depth += 1
+        if pen.depth > (if !cubic { 16 } else if pen.met { 24 } else { 15 }) {
+            pen.line_on(pen.way, q.c)
+            return
+        }
+    }
+    let mid = (q.from + q.to) * 0.5
+    if line || !(q.from < mid && mid < q.to) {
+        pen.line_on(pen.way, q.c)
+        return
+    }
+    let (m, tm) = pen.ray(p, mid)
+    pen.follow(p, Try { c: m, tc: tm, to: mid, ..q })
+    pen.follow(p, Try { a: m, ta: tm, from: mid, ..q })
+    pen.depth -= 1
+}
+
+fn test_covered(p: kilat.geom.Path, x: i32, y: i32) -> bool { test_at(test_cover(p, false, Area { x0: 0, y0: 0, x1: 100, y1: 100 }), x, y) == 255 }
+fn test_line(s: Stroke) -> kilat.geom.Path {
+    let p = kilat.geom.Path.new()
+    p.move_to(20.0, 20.0)
+    p.line_to(60.0, 20.0)
+    p.line_to(60.0, 60.0)
+    stroke_path(p, s, 1.0)
+}
+
+test "joins fill the corner by their kind" {
+    assert test_covered(test_line(Stroke { width: 20.0 }), 69, 10)
+    assert !test_covered(test_line(Stroke { width: 20.0, join: .Bevel }), 67, 12)
+    assert test_covered(test_line(Stroke { width: 20.0, join: .Round }), 65, 14) && !test_covered(test_line(Stroke { width: 20.0, join: .Round }), 69, 10)
+    assert !test_covered(test_line(Stroke { width: 20.0, miter: 1.0 }), 69, 10)
+}
+test "caps reach past the end by their kind" {
+    assert !test_covered(test_line(Stroke { width: 20.0 }), 18, 20)
+    assert test_covered(test_line(Stroke { width: 20.0, cap: .Square }), 10, 10)
+    assert test_covered(test_line(Stroke { width: 20.0, cap: .Round }), 11, 20) && !test_covered(test_line(Stroke { width: 20.0, cap: .Round }), 11, 11)
+}
+test "dashes start at the offset and go around corners" {
+    let p = test_line(Stroke { width: 4.0, dash: [10.0, 10.0], dash_offset: 5.0 })
+    assert test_covered(p, 22, 20) && !test_covered(p, 27, 20) && test_covered(p, 37, 20) && test_covered(p, 59, 22)
+}

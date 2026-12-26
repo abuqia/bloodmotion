@@ -1,0 +1,31 @@
+<!doctype html><html><head><!-- at 0.5 --><meta charset="utf-8"><style>
+body{margin:0} .cell{position:absolute;width:110px;height:110px;margin:5px;font:14px/1.2 serif}
+p{color:#c00;margin:0} .box{background:#eee} span{font-style:italic} h-ost{border-color:blue}
+.up{color:teal}
+</style></head><body><div data-composition-id="main" data-start="0" data-duration="4" data-width="480" data-height="360" style="position:absolute;left:0;top:0;width:480px;height:360px;overflow:hidden;background:#fff">
+<div class="cell" style="left:0;top:0"><div id="a1"><template shadowrootmode="open"><style>p{color:green;font-weight:bold}.box{background:gold;padding:8px}</style><div class="box"><p>inside</p><slot></slot></div></template><p>light p</p></div></div>
+<div class="cell" style="left:120px;top:0"><div id="a2"><template shadowrootmode="open"><style>:host{display:block;border:4px solid #a3c;padding:6px}:host(.on){background:#fdf}::slotted(p){font-size:22px;color:lime}::slotted(.n){text-decoration:underline}</style><slot name="top">spare</slot><hr><slot></slot></template><p slot="top">top</p><span class="n">rest</span></div></div>
+<div class="cell" style="left:240px;top:0"><div id="a3"><template shadowrootmode="open"><slot name="none">fallback <b>shown</b></slot></template>not shown</div></div>
+<div class="cell" style="left:360px;top:0" id="c4"></div>
+<div class="cell" style="left:0;top:120px" id="c5"></div>
+<div class="cell" style="left:120px;top:120px" id="c6"></div>
+<div class="cell" style="left:240px;top:120px" id="c7"></div>
+<div class="cell up" style="left:360px;top:120px" id="c8"></div>
+<div class="cell" style="left:0;top:240px" id="c9"></div>
+<div class="cell" style="left:120px;top:240px" id="c10"></div>
+<div class="cell" style="left:240px;top:240px" id="c11"></div>
+<div class="cell" style="left:360px;top:240px" id="c12"></div>
+<script>
+const at = id => document.getElementById(id), host = (id, html, light = '') => { const h = document.createElement('div'); h.innerHTML = light; at(id).appendChild(h); h.attachShadow({ mode: 'open' }).innerHTML = html; return h; };
+at('a2').classList.add('on');
+customElements.define('x-card', class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '<style>:host{display:block;background:#def;border-radius:12px;padding:10px}b{color:#06c}</style><b></b><slot></slot>'; } static observedAttributes = ['name']; attributeChangedCallback(n, o, v) { this.shadowRoot.querySelector('b').textContent = v; } });
+at('c4').innerHTML = '<x-card name="Card">words</x-card>';
+{ const h = host('c5', '<style>div{width:60px;height:60px;background:orange}</style><div></div>'); h.shadowRoot.querySelector('div').style.borderRadius = '50%'; h.shadowRoot.firstElementChild.nextElementSibling.style.marginLeft = '20px'; }
+{ const h = host('c6', '<slot name="a"></slot>|<slot name="b"></slot>', '<i slot="a">1</i><i slot="b">2</i>'); h.children[0].slot = 'b'; const n = document.createElement('i'); n.slot = 'a'; n.textContent = 'new'; h.appendChild(n); }
+{ const h = host('c7', '<p>same</p>', ''); const s = [document.querySelectorAll('#c7 p').length, h.shadowRoot.querySelectorAll('p').length, h.childNodes.length, h.shadowRoot.querySelector('p').getRootNode() === h.shadowRoot, h.shadowRoot.host === h, document.querySelector('#a2 > p').textContent, at('a1').children.length, at('a3').textContent, at('a2').querySelector('p').assignedSlot === undefined]; const d = document.createElement('div'); d.style.fontSize = '11px'; d.textContent = s.slice(0, 8).join(' '); at('c7').appendChild(d); }
+host('c8', '<style>.m{color:inherit}</style><span class="m">inherits</span> <em>teal</em>');
+{ const h = host('c9', '<style>.in{padding:4px;border:1px solid}</style><div class="in"><slot></slot></div>', 'outer'); host('c9', '<style>:host{display:block;margin-top:6px}.w{background:#cfc}</style><div class="w"><slot></slot></div>', '<div id="deep"></div>'); at('deep').attachShadow({ mode: 'open' }).innerHTML = '<style>:host{color:#808}</style>nested'; }
+{ const h = host('c10', '<style>@keyframes g{to{transform:translateX(40px)}}div{width:30px;height:30px;background:#e44;animation:g 1s -.5s linear both paused}</style><div></div>'); }
+{ const h = host('c11', '<div class="q">sheet</div>'); const s = new CSSStyleSheet(); s.replaceSync('.q{background:#222;color:#fff;padding:10px}'); h.shadowRoot.adoptedStyleSheets = [s]; }
+{ const h = host('c12', '<svg width="100" height="100"><defs><linearGradient id="g"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient></defs><style>rect{stroke:#000;stroke-width:4}</style><rect x="10" y="10" width="80" height="50" fill="url(#g)"/></svg>'); }
+</script></div></body></html>

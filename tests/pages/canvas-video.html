@@ -1,0 +1,20 @@
+<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0"><div data-composition-id="main" data-start="0" data-duration="2" data-width="480" data-height="320" style="position:relative;width:480px;height:320px;overflow:hidden;background:#fff"><style>canvas,video{position:absolute}</style>
+<video id="v" data-start="0" data-duration="2" muted playsinline src="lib/clip.mp4" style="left:0;top:0;width:160px;height:120px"></video>
+<canvas id="a" width="160" height="120" style="left:160px;top:0"></canvas><canvas id="b" width="160" height="120" style="left:320px;top:0"></canvas>
+<canvas id="c" width="240" height="200" style="left:0;top:120px"></canvas><canvas id="d" width="240" height="200" style="left:240px;top:120px"></canvas></div>
+<script type="importmap">{"imports":{"three":"./lib/three/three.module.min.js"}}</script><script type="module">
+import * as THREE from "three";
+const v = document.getElementById("v"), x = document.getElementById("a").getContext("2d"), y = document.getElementById("b").getContext("2d"), z = document.getElementById("c").getContext("2d");
+const R = new THREE.WebGLRenderer({ canvas: document.getElementById("d"), antialias: true, preserveDrawingBuffer: true }); R.setSize(240, 200, false);
+const s = new THREE.Scene(), cam = new THREE.PerspectiveCamera(40, 1.2, .1, 20); s.background = new THREE.Color("#dde"); cam.position.z = 4;
+const map = new THREE.VideoTexture(v); map.colorSpace = THREE.SRGBColorSpace;
+const box = new THREE.Mesh(new THREE.BoxGeometry(1.6, 1.2, 1.2), new THREE.MeshBasicMaterial({ map })); box.rotation.set(.4, .6, 0); s.add(box);
+const draw = () => { requestAnimationFrame(draw); if (v.readyState < 2) return;
+  x.drawImage(v, 0, 0, 160, 120);
+  y.filter = "grayscale(1)"; y.drawImage(v, 40, 30, 80, 60, 0, 0, 160, 120);
+  z.setTransform(1, 0, 0, 1, 0, 0); z.clearRect(0, 0, 240, 200); z.save(); z.beginPath(); z.arc(120, 100, 80, 0, 7); z.clip(); z.translate(120, 100); z.rotate(.2); z.drawImage(v, -120, -90, 240, 180); z.restore();
+  map.needsUpdate = true; R.render(s, cam); };
+draw();
+</script></body></html>
+<!-- at 1 -->
+<!-- HyperFrames takes the clip out with ffmpeg, and so does the judge. Its own render leaves drawImage of a video empty, here it shows the clip. -->

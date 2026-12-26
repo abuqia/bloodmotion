@@ -1,0 +1,1053 @@
+namespace kilat.dom
+
+// Chrome does not draw a page in one go. It sorts the drawing into layers, fills each layer on a pixel grid of its own, and lays the layers over each other.
+// A layer that sits between whole pixels, or is turned, is thus sampled twice. The rules here are those of Blink's PaintArtifactCompositor.
+
+/// A space of its own: an element with a transform, or the viewBox of a drawing. `mat` leads to the screen.
+@derive(Copy)
+pub struct Room {
+    pub up: u32, pub mat: kilat.geom.Mat, pub direct: bool, pub hint: bool
+    /// Turning and sizing down from the page, and the room further up that this one is only moved in.
+    pub lin: [f64; 4], pub still: u32
+    /// The 3D scene this is a plane of, or 0, and how its depth goes with x, y and 1.
+    pub scene: u32 = 0, pub row: [f64; 3] = [0.0, 0.0, 0.0]
+    /// The way to the screen once more, and the room around whose plane this one shares.
+    pub wide: Wide = Wide {}, pub lens: u32 = 0
+    /// Depth is part of its map although it lies flat, and it has a layer of its own only as long as that is opaque.
+    pub bent: bool = false, pub faint: bool = false
+    /// A transform inside a drawing. Chrome paints what is in there wherever it lies.
+    pub loose: bool = false
+    /// An animation of its style moves it.
+    pub roams: bool = false
+}
+
+@derive(Copy)
+pub enum Mark {
+    /// What follows is in this room.
+    Enter { room: u32 }
+    /// Chrome starts a new chunk here although nothing seems to change (an element whose opacity went into its paint).
+    Cut
+    /// A box that catches the pointer. It counts for the size of a layer although it draws nothing.
+    Hit { rect: kilat.gfx.RRect, mat: kilat.geom.Mat }
+    /// The step here is a clip or an effect of an element, and not a means to draw something.
+    Real { direct: bool }
+    /// The step here cuts the children of an HTML element, and what lies wholly beyond it is not even painted.
+    Culls
+    /// The step here is the filter of a drawing. Chrome takes what is inside as one picture, and clips in there do not count for its size.
+    Films
+    /// The step here is the group of an element that is only scaled. Chrome draws such a group at a whole scale if it holds several layers and no text.
+    Swell
+    /// The step here is an element that lies flat in a 3D scene. It always gets a surface.
+    Leaf
+    /// How far the stroke of the step here may reach from its line.
+    Reach { pad: f32 }
+    /// The step here is the picture of a canvas or a video, which always has a layer of its own.
+    Own
+    /// The step here draws letters of this size.
+    Letters { size: f32 }
+    /// The steps from here to `Spoken` draw a piece of text in this box.
+    Words { rect: kilat.gfx.RRect, mat: kilat.geom.Mat }
+    Spoken
+}
+@derive(Copy)
+pub struct Sign { pub at: u64, pub mark: Mark }
+
+/// Where things are noted for the layers while the page is painted.
+pub struct Notes { pub rooms: Vec<Room>, pub room: u32, pub signs: Vec<Sign>, pub quiet: u32 }
+pub fn Notes.new() -> Notes { Notes { rooms: [Room { up: NONE, mat: kilat.geom.Mat {}, direct: false, hint: false, lin: [1.0, 0.0, 0.0, 1.0], still: 0 }], room: 0, signs: [], quiet: 0 } }
+
+pub fn Painter.note(mut o: Painter, m: Mark) { if o.notes.quiet == 0 { o.notes.signs.push(Sign { at: o.ops.len(), mark: m }) } }
+/// Notes something about the step that was just recorded.
+pub fn Painter.note_last(mut o: Painter, m: Mark) { if o.notes.quiet == 0 && o.ops.len() > 0 { o.notes.signs.push(Sign { at: o.ops.len() - 1, mark: m }) } }
+/// Notes that the room just opened is a transform inside a drawing.
+pub fn Painter.loosen(mut o: Painter) { if o.notes.quiet == 0 { let me = o.notes.rooms.len() - 1; o.notes.rooms[me].loose = true } }
+/// What an animation has shrunk to nothing shows nowhere, and still has a layer that keeps those around it apart.
+pub fn Painter.trace_of(mut o: Painter, up: kilat.geom.Mat) {
+    let m = kilat.geom.Mat.mul(up, kilat.geom.Mat.scale(0.001, 0.001))
+    if o.notes.quiet > 0 || std.f32.abs(m.det()) < 1e-12 { return }
+    let came = o.notes.room
+    let _ = o.enter(m, [0.001, 0.0, 0.0, 0.001], true, false)
+    o.roam()
+    o.note(.Hit { rect: kilat.gfx.RRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }, mat: m })
+    o.back_to(came)
+}
+/// Notes that an animation moves the room just opened.
+pub fn Painter.roam(mut o: Painter) { if o.notes.quiet == 0 { let me = o.notes.rooms.len() - 1; o.notes.rooms[me].roams = true } }
+/// Opens the group of an element and returns how many steps that took. `apart` keeps the filter off what the group does besides. The filter gets a group of its own inside, as Chrome does it.
+pub fn Painter.group(mut o: Painter, move layer: kilat.gfx.Layer, filters: bool, apart: bool, direct: bool) -> u64 {
+    let outside = !filters || apart || layer.opacity < 1.0 || layer.blend != .Over || layer.backdrop.len() > 0
+    let mat = layer.mat
+    let filter = std.mem.replace(mut layer.filter, [])
+    if outside { o.ops.push(.Push(layer)); o.note_last(.Real { direct }) }
+    if filters { o.ops.push(.Push(kilat.gfx.Layer { filter, mat })); o.note_last(.Real { direct }) }
+    if outside && filters { 2 } else { 1 }
+}
+/// Opens a room and returns the one to go back to.
+pub fn Painter.enter(mut o: Painter, mat: kilat.geom.Mat, own: [f64; 4], direct: bool, hint: bool) -> u32 {
+    let was = o.notes.room
+    if o.notes.quiet > 0 { return was }
+    // Chrome keeps the drawing of what will change its place at full size or more, and so for all inside it.
+    let me = o.notes.rooms.len().to_u32()
+    let p = o.notes.rooms[(if was == NONE { 0u32 } else { was }).to_u64()]
+    let still = if own == [1.0, 0.0, 0.0, 1.0] { p.still } else { me }
+    o.notes.rooms.push(Room { up: was, mat, direct, hint: hint || (was != NONE && p.hint), lin: lin_mul(p.lin, own), still, wide: Wide.of(mat), lens: p.lens })
+    o.back_to((o.notes.rooms.len() - 1).to_u32())
+    was
+}
+/// Tells more of the room just opened: its map in full, and its place in a 3D scene.
+pub fn Painter.stands(mut o: Painter, m: [f64; 16], scene: u32, row: [f64; 3], bent: bool, faint: bool) {
+    if o.notes.quiet > 0 { return }
+    let me = o.notes.rooms.len() - 1
+    let wide = Wide.flat(m)
+    let p = o.notes.rooms[o.notes.rooms[me].up.to_u64()]
+    let apart = if p.wide.invert() is .Some(back) { back.mul(wide).tilts() } else { true }
+    o.notes.rooms[me].wide = wide
+    o.notes.rooms[me].lens = if apart { me.to_u32() } else { p.lens }
+    o.notes.rooms[me].scene = scene
+    o.notes.rooms[me].row = row
+    o.notes.rooms[me].bent = bent
+    o.notes.rooms[me].faint = faint
+}
+pub fn Painter.back_to(mut o: Painter, room: u32) {
+    if o.notes.quiet > 0 || o.notes.room == room { return }
+    o.notes.room = room
+    o.note(.Enter { room })
+}
+
+/// A clip or an effect. They nest, and node 0 is the page.
+struct Knot { up: u32, op: u64, effect: bool, round: bool = false, direct: bool, blend: bool, dead: bool, swell: bool, hollow: bool, looks: bool, behind: bool, leaf: bool, culls: bool, films: bool, room: u32, box: Hull, deep: u32 }
+/// A step, or a group of steps that belong together.
+@derive(Copy)
+struct Bit { from: u64, to: u64, node: u32 }
+struct Chunk { bits: Vec<u32>, room: u32, node: u32, box: Hull, draws: bool, text: bool, own: bool, flat: bool, mass: u32, solid: Hull, hue: Hue }
+/// The color of the largest box in it.
+@derive(Copy)
+pub struct Hue { pub ink: kilat.gfx.Color = kilat.gfx.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, pub size: f32 = 0.0 }
+priv fn Hue.over(a: Hue, b: Hue) -> Hue { if b.size > 0.0 && b.size >= a.size { b } else { a } }
+pub struct Lay { pub chunks: Vec<u32>, pub room: u32, pub node: u32, pub box: Hull, pub draws: bool, pub text: bool, pub own: bool, pub flat: bool, pub blended: bool
+    /// How much more there is in it than letters, and what is opaque for sure.
+    pub mass: u32, pub solid: Hull, pub hue: Hue }
+struct Sorter { nodes: Vec<Knot>, chunks: Vec<Chunk>, rooms: Vec<Room>, lays: Vec<Lay>, at: u64, seen: Vec<u32>, filters: Map<u32, Vec<kilat.gfx.FilterNode>> }
+
+priv fn Hull.of(r: kilat.gfx.RRect) -> Hull { Hull { x0: r.x, y0: r.y, x1: r.x + r.w, y1: r.y + r.h } }
+fn Hull.whole(h: Hull) -> Hull {
+    if h.empty() { return h }
+    Hull { x0: std.f32.floor(h.x0), y0: std.f32.floor(h.y0), x1: std.f32.ceil(h.x1), y1: std.f32.ceil(h.y1) }
+}
+/// The larger rectangle that both of them cover for sure.
+priv fn Hull.cover(a: Hull, b: Hull) -> Hull {
+    if a.empty() { return b }
+    if b.empty() { return a }
+    let row = a.y0 == b.y0 && a.y1 == b.y1 && a.x0 <= b.x1 && b.x0 <= a.x1
+    let col = a.x0 == b.x0 && a.x1 == b.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
+    if row || col { a.join(b) } else if a.size() >= b.size() { a } else { b }
+}
+/// Edges a hair off whole pixels are on them.
+priv fn Hull.near(h: Hull) -> Hull {
+    let w = Hull { x0: std.f32.floor(h.x0 + 0.5), y0: std.f32.floor(h.y0 + 0.5), x1: std.f32.floor(h.x1 + 0.5), y1: std.f32.floor(h.y1 + 0.5) }
+    if std.f32.abs(w.x0 - h.x0) <= 0.001 && std.f32.abs(w.y0 - h.y0) <= 0.001 && std.f32.abs(w.x1 - h.x1) <= 0.001 && std.f32.abs(w.y1 - h.y1) <= 0.001 { w } else { h }
+}
+priv fn Hull.size(h: Hull) -> f32 { if h.empty() { 0.0 } else { (h.x1 - h.x0) * (h.y1 - h.y0) } }
+fn Hull.through_map(h: Hull, m: kilat.geom.Mat) -> Hull {
+    if h.empty() || m == kilat.geom.Mat.id() { return h }
+    let o = Hull {}
+    o.rect(m, h.x0, h.y0, h.x1 - h.x0, h.y1 - h.y0)
+    o
+}
+
+priv fn Sorter.between(s: Sorter, from: u32, to: u32) -> kilat.geom.Mat {
+    if from == to { return kilat.geom.Mat {} }
+    let (p, q) = (s.rooms[from.to_u64()], s.rooms[to.to_u64()])
+    if kilat.geom.Mat.affine(p.mat) && kilat.geom.Mat.affine(q.mat) {
+        let .Some(back) = kilat.geom.Mat.invert(q.mat) else { return kilat.geom.Mat {} }
+        return kilat.geom.Mat.mul(back, p.mat)
+    }
+    let .Some(back) = q.wide.invert() else { return kilat.geom.Mat {} }
+    let r = back.mul(p.wide)
+    if p.lens == q.lens { r.level().slim() } else { r.even().slim() }
+}
+/// The map of a step in a room, as seen from that room.
+priv fn Sorter.local(s: Sorter, room: u32, mat: kilat.geom.Mat) -> kilat.geom.Mat {
+    let p = s.rooms[room.to_u64()]
+    if mat == p.mat { return kilat.geom.Mat {} }
+    if kilat.geom.Mat.affine(mat) && kilat.geom.Mat.affine(p.mat) { return kilat.geom.Mat.mul(kilat.geom.Mat.invert(p.mat) ?? kilat.geom.Mat {}, mat) }
+    let .Some(back) = p.wide.invert() else { return kilat.geom.Mat {} }
+    back.mul(Wide.of(mat)).level().slim()
+}
+
+/// A surface to draw on: the way to it from the screen, the room it lies straight in, and the way from there.
+@derive(Copy)
+struct Base { map: kilat.geom.Mat = kilat.geom.Mat {}, home: u32 = 0, own: kilat.geom.Mat = kilat.geom.Mat {} }
+/// A surface straight in room `home`. `map` is the way from the screen where no perspective is involved.
+priv fn Sorter.base(s: Sorter, home: u32, own: kilat.geom.Mat, map: kilat.geom.Mat) -> Base {
+    let p = s.rooms[home.to_u64()]
+    if kilat.geom.Mat.affine(p.mat) && kilat.geom.Mat.affine(map) { return Base { map, home, own } }
+    let back = p.wide.invert() ?? Wide {}
+    Base { map: Wide.of(own).mul(back).slim(), home, own }
+}
+/// How something with the map `mat` in `room` stands on a surface.
+priv fn Sorter.stand(s: Sorter, base: Base, room: u32, mat: kilat.geom.Mat) -> kilat.geom.Mat {
+    if kilat.geom.Mat.affine(base.map) && kilat.geom.Mat.affine(mat) { let r = kilat.geom.Mat.mul(base.map, mat); return if base.map == kilat.geom.Mat.id() { r } else { on_grain(r) } }
+    s.through(base, room, mat)
+}
+priv fn Sorter.through(s: Sorter, base: Base, room: u32, mat: kilat.geom.Mat) -> kilat.geom.Mat {
+    let p = s.rooms[room.to_u64()]
+    let q = s.rooms[base.home.to_u64()]
+    if room == base.home && mat == p.mat { return base.own }
+    let .Some(back) = q.wide.invert() else { return kilat.geom.Mat.mul(base.map, mat) }
+    let r = Wide.of(base.own).mul(back.mul(if mat == p.mat { p.wide } else { Wide.of(mat) }))
+    if p.lens == q.lens { on_grain(r.level().slim()) } else { r.even().slim() }
+}
+fn Sorter.effect_of(s: Sorter, n: u32) -> u32 { let k = n; while !s.nodes[k.to_u64()].effect { k = s.nodes[k.to_u64()].up }; k }
+/// The nearest room with a layer of its own by right, or NONE.
+priv fn Sorter.boss(s: Sorter, room: u32) -> u32 { let k = room; while k != NONE && !s.rooms[k.to_u64()].direct { k = s.rooms[k.to_u64()].up }; k }
+fn Sorter.common_node(s: Sorter, a0: u32, b0: u32) -> u32 {
+    let (a, b) = (a0, b0)
+    while a != b { if s.nodes[a.to_u64()].deep >= s.nodes[b.to_u64()].deep { a = s.nodes[a.to_u64()].up } else { b = s.nodes[b.to_u64()].up } }
+    a
+}
+// A room is always made after the one around it.
+priv fn Sorter.common_room(s: Sorter, a0: u32, b0: u32) -> u32 {
+    let (a, b) = (a0, b0)
+    while a != b { if a > b { a = s.rooms[a.to_u64()].up } else { b = s.rooms[b.to_u64()].up } }
+    a
+}
+/// A box in one place of the page as seen from another one further up, cut by the clips on the way.
+fn Sorter.seen_from(s: Sorter, box: Hull, room: u32, node: u32, to_room: u32, to_node: u32) -> Hull {
+    let h = box
+    let at = room
+    let cuts = Hull { x0: -10000000.0, y0: -10000000.0, x1: 10000000.0, y1: 10000000.0 }
+    let n = node
+    while n != to_node {
+        let q = s.nodes[n.to_u64()]
+        if !q.effect { cuts = cuts.cut(q.box.through_map(s.between(q.room, to_room))) }
+        else if s.filters.get_view(n) is .Some(f) {
+            // A filter sees what the clips inside it left over, in its own room.
+            h = h.through_map(s.between(at, to_room)).cut(cuts).through_map(s.between(to_room, q.room)).through(f, 1.0)
+            cuts = Hull { x0: -10000000.0, y0: -10000000.0, x1: 10000000.0, y1: 10000000.0 }
+            at = q.room
+        }
+        n = q.up
+    }
+    h.through_map(s.between(at, to_room)).cut(cuts)
+}
+/// Where a box may be found while its animations run. Chrome does not follow those: it takes all that the clips around them leave, and a
+/// clip that is moved as well says nothing.
+priv fn Sorter.found_from(s: Sorter, box: Hull, room: u32, node: u32, to_room: u32, to_node: u32) -> Hull {
+    if !s.strays(room, to_room) { return s.seen_from(box, room, node, to_room, to_node) }
+    let cuts = Hull { x0: -10000000.0, y0: -10000000.0, x1: 10000000.0, y1: 10000000.0 }
+    let n = node
+    while n != to_node {
+        let q = s.nodes[n.to_u64()]
+        if !q.effect && !s.strays(q.room, to_room) { cuts = cuts.cut(q.box.through_map(s.between(q.room, to_room))) }
+        n = q.up
+    }
+    cuts
+}
+/// Does Chrome take a room as on the move, seen from another one further up? Rooms that only stand beside each other keep still. For all
+/// others any animation above counts, also one that moves both.
+priv fn Sorter.strays(s: Sorter, from: u32, to: u32) -> bool {
+    if from == to || s.stay(from) == s.stay(to) { return false }
+    let r = from
+    while r != NONE { if s.rooms[r.to_u64()].roams { return true }; r = s.rooms[r.to_u64()].up }
+    false
+}
+/// The room that this one is only shifted in.
+priv fn Sorter.stay(s: Sorter, room: u32) -> u32 {
+    let r = room
+    while r != 0 && !s.rooms[r.to_u64()].roams && moves_only(s.between(r, s.rooms[r.to_u64()].up)) { r = s.rooms[r.to_u64()].up }
+    r
+}
+/// The clip a room shows through, when the clip belongs to the same room.
+priv fn Sorter.limit(s: Sorter, box: Hull, room: u32, node: u32) -> Hull {
+    let n = node
+    while s.nodes[n.to_u64()].effect && n != 0 {
+        // Under a filter that moves pixels the clips outside of it say nothing yet: Chrome opens a boundless one there.
+        if s.filters.get_view(n) is .Some(f) { if spreads(f) { return box } }
+        n = s.nodes[n.to_u64()].up
+    }
+    if s.nodes[n.to_u64()].room == room { box.cut(s.nodes[n.to_u64()].box) } else { box }
+}
+/// Does a filter do more than change colors?
+priv fn spreads(f: Vec<kilat.gfx.FilterNode>) -> bool {
+    for n in f { match n.op { .Matrix { .. } => {}, .Table { .. } => {}, _ => return true } }
+    false
+}
+/// Are all clips from `node` up to `top` moved together with `room`?
+priv fn Sorter.tied(s: Sorter, node: u32, top: u32, room: u32) -> bool {
+    let (n, who) = (node, s.boss(room))
+    while n != top { if !s.nodes[n.to_u64()].effect && s.boss(s.nodes[n.to_u64()].room) != who { return false }; n = s.nodes[n.to_u64()].up }
+    true
+}
+
+/// Do only straight clips stand between a chunk and its effect? Those take nothing from what is opaque in it.
+priv fn Sorter.square_up(s: Sorter, node: u32) -> bool { let n = node; while !s.nodes[n.to_u64()].effect { if s.nodes[n.to_u64()].round { return false }; n = s.nodes[n.to_u64()].up }; true }
+
+/// Sorts the chunks of one effect, and of the effects inside it, into layers.
+priv fn Sorter.group(mut s: Sorter, me: u32) {
+    let first = s.lays.len()
+    while s.at < s.chunks.len() {
+        let k = s.at
+        let e = s.effect_of(s.chunks[k].node)
+        if e == me {
+            let c = s.chunks[k]
+            s.lays.push(Lay { chunks: [k.to_u32()], room: c.room, node: c.node, box: s.limit(c.box, c.room, c.node), draws: c.draws, text: c.text, own: c.own, flat: c.flat, blended: false, mass: c.mass, solid: if s.square_up(c.node) { c.solid } else { Hull {} }, hue: c.hue })
+            s.at += 1
+            if s.chunks[k].own { continue }
+        } else {
+            while e != 0 && s.effect_of(s.nodes[e.to_u64()].up) != me { e = s.effect_of(s.nodes[e.to_u64()].up) }
+            if e == 0 { return }
+            let n = s.lays.len()
+            s.group(e)
+            if s.lays.len() != n + 1 { continue }
+            if !s.dissolve(first, e, n) { continue }
+        }
+        let n = s.lays.len() - 1
+        let who = s.boss(s.lays[n].room)
+        if who != NONE && !s.seen.contains(who) { s.seen.push(who); continue }
+        let k2 = n
+        while k2 > first {
+            k2 -= 1
+            if s.merge(k2, n) { s.lays.truncate(n); break }
+            if s.touches(k2, n) { break }
+        }
+    }
+}
+/// An effect with a single layer in it is drawn within the layer, when nothing forbids it.
+priv fn Sorter.dissolve(mut s: Sorter, first: u64, e: u32, n: u64) -> bool {
+    let l = s.lays[n].clone()
+    let q = s.nodes[e.to_u64()]
+    if s.effect_of(l.node) != e || l.own || q.direct { return false }
+    if s.boss(q.room) != s.boss(l.room) || !s.tied(l.node, e, l.room) { return false }
+    let room = s.common_room(q.room, l.room)
+    if q.blend && n > first {
+        if n - first > 2 || (n - first == 2 && s.lays[first].draws) { return false }
+        let p = s.lays[n - 1]
+        if p.draws && (p.own || s.boss(p.room) != s.boss(room) || s.effect_of(p.node) != s.effect_of(q.up)) { return false }
+    }
+    l.box = s.seen_from(l.box, l.room, l.node, room, q.up)
+    l.blended = l.blended || q.blend
+    l.room = room
+    l.node = q.up
+    l.flat = false
+    l.solid = Hull {}
+    s.lays[n] = l
+    true
+}
+priv fn Sorter.merge(mut s: Sorter, home: u64, guest: u64) -> bool {
+    let a = s.lays[home].clone()
+    let b = s.lays[guest].clone()
+    if a.own || b.own || s.effect_of(a.node) != s.effect_of(b.node) || s.boss(a.room) != s.boss(b.room) { return false }
+    let (room, node) = (s.common_room(a.room, b.room), s.common_node(a.node, b.node))
+    if !s.tied(a.node, node, room) || !s.tied(b.node, node, room) { return false }
+    let p = s.limit(s.seen_from(a.box, a.room, a.node, room, node), room, node)
+    let q = s.limit(s.seen_from(b.box, b.room, b.node, room, node), room, node)
+    let all = p.join(q)
+    if !b.blended && all.size() - (p.size() + q.size()) > 10000.0 { return false }
+    let flat = (a.flat && !b.draws && p.size() == all.size()) || (b.flat && !a.draws && q.size() == all.size())
+    let l = Lay { chunks: a.chunks.clone(), room, node, box: all.near(), draws: a.draws || b.draws, text: a.text || b.text, own: false, flat, blended: a.blended, mass: a.mass + b.mass, solid: s.kept(a, room, node).cover(s.kept(b, room, node)), hue: a.hue.over(b.hue) }
+    for c in b.chunks { l.chunks.push(c) }
+    s.lays[home] = l
+    true
+}
+/// What is opaque of a layer as part of a larger one.
+priv fn Sorter.kept(s: Sorter, l: Lay, room: u32, node: u32) -> Hull {
+    if l.node != node { return Hull {} }
+    let m = s.between(l.room, room)
+    if nigh(m.b, 0.0) && nigh(m.c, 0.0) && kilat.geom.Mat.affine(m) { l.solid.through_map(m) } else { Hull {} }
+}
+priv fn Sorter.touches(s: Sorter, x: u64, y: u64) -> bool {
+    let a = s.lays[x]
+    let b = s.lays[y]
+    let (room, node) = (s.common_room(a.room, b.room), s.common_node(a.node, b.node))
+    let p = s.limit(s.found_from(a.box, a.room, a.node, room, node), room, node)
+    let q = s.limit(s.found_from(b.box, b.room, b.node, room, node), room, node)
+    !p.cut(q).empty()
+}
+/// A room that only moves things is no reason for a grid of its own, unless a clip or an effect is measured in it.
+priv fn Sorter.settle(mut s: Sorter) {
+    let fixed: Vec<bool> = Vec.filled<bool>(s.rooms.len(), false)
+    for l in s.lays {
+        let r = l.room
+        let full = l.is_full()
+        while r != 0 {
+            let p = s.rooms[r.to_u64()]
+            if (p.direct && (full || !p.faint)) || !moves_only(s.between(r, p.up)) { fix(mut fixed, s.rooms, r); break }
+            r = p.up
+        }
+        let n = l.node
+        while n != 0 { fix(mut fixed, s.rooms, s.nodes[n.to_u64()].room); n = s.nodes[n.to_u64()].up }
+    }
+    for k in 0..s.lays.len() {
+        let r = s.lays[k].room
+        let box = s.lays[k].box
+        while r != 0 && !fixed[r.to_u64()] { let up = s.rooms[r.to_u64()].up; let m = s.between(r, up); box = box.slide(m.e, m.f); s.lays[k].solid = s.lays[k].solid.slide(m.e, m.f); r = up }
+        s.lays[k].room = r
+        s.lays[k].box = box.near()
+    }
+}
+priv fn fix(mut fixed: Vec<bool>, rooms: Vec<Room>, r: u32) { let k = r; while k != NONE && !fixed[k.to_u64()] { fixed[k.to_u64()] = true; k = rooms[k.to_u64()].up } }
+priv fn nigh(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.00001 }
+priv fn moves_only(m: kilat.geom.Mat) -> bool { nigh(m.a, 1.0) && nigh(m.b, 0.0) && nigh(m.c, 0.0) && nigh(m.d, 1.0) && kilat.geom.Mat.affine(m) }
+priv fn on_grid(v: f32) -> bool { std.f32.abs(v - std.f32.floor(v + 0.5)) < 0.001 }
+
+/// The scale a room is filled at. Chrome takes a whole number for one seen in perspective.
+fn spans(m: kilat.geom.Mat) -> (f32, f32) {
+    if !kilat.geom.Mat.affine(m) {
+        let h = Hull { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }.through_map(m)
+        let k = most(1.0, std.f32.floor(most(h.x1 - h.x0, h.y1 - h.y0) + 0.5))
+        return (k, k)
+    }
+    (std.f32.sqrt(m.a * m.a + m.b * m.b), std.f32.sqrt(m.c * m.c + m.d * m.d))
+}
+/// The same for a room, whose depth counts too: a card seen from the side is filled at its full size.
+priv fn Room.spans(r: Room) -> (f32, f32) {
+    let (x, y) = spans(r.mat)
+    if !kilat.geom.Mat.affine(r.mat) { return (x, y) }
+    let (u, v) = (r.row[0].to_f32(), r.row[1].to_f32())
+    if u == 0.0 && v == 0.0 { return (x, y) }
+    (std.f32.sqrt(x * x + u * u), std.f32.sqrt(y * y + v * v))
+}
+/// The same for a layer with the box `b`: Chrome measures at its corner, and takes no more than five tiles of 256 pixels along a side.
+priv fn far_span(m: kilat.geom.Mat, b: Hull) -> f32 {
+    let h = Hull { x0: b.x0, y0: b.y0, x1: b.x0 + 1.0, y1: b.y0 + 1.0 }.through_map(m)
+    let k = least(most(h.x1 - h.x0, h.y1 - h.y0), least(1280.0 / most(b.x1 - b.x0, 1.0), 1280.0 / most(b.y1 - b.y0, 1.0)))
+    most(1.0, std.f32.floor(k + 0.5))
+}
+/// The part of a layer that is drawn, in steps of 256 pixels, so that a layer on the move keeps its picture for a while.
+priv fn stretch(from: f32, to: f32, all: f32) -> (f32, f32) {
+    if all <= 512.0 { return (0.0, all) }
+    (most(std.f32.floor(from / 256.0) * 256.0, 0.0), least(std.f32.ceil(to / 256.0) * 256.0, all))
+}
+/// How many of its own pixels a lone picture has for each unit it is shown at, or 0 when the layer is not just a picture.
+priv fn Sorter.photo(s: Sorter, l: Lay, bits: Vec<Bit>, ops: Vec<kilat.gfx.Op>) -> f32 {
+    let k: f32 = 0.0
+    for c in l.chunks {
+        for i in s.chunks[c.to_u64()].bits {
+            let q = bits[i.to_u64()]
+            if k > 0.0 || q.to != q.from + 1 || q.node != l.node { return 0.0 }
+            let .Picture { sw, sh, to, mat, alpha, .. } = ops[q.from] else { return 0.0 }
+            let m = s.rooms[l.room.to_u64()].mat
+            if alpha != 1.0 || to.w <= 0.0 || to.h <= 0.0 || !nigh(mat.a, m.a) || !nigh(mat.b, m.b) || !nigh(mat.c, m.c) || !nigh(mat.d, m.d) { return 0.0 }
+            k = most(sw / to.w, sh / to.h)
+        }
+    }
+    k
+}
+priv fn part(v: f32) -> f32 { v - std.f32.floor(v) }
+/// Chrome lines a surface up with the pixels only when it is shown as large as it is drawn, and off the grid by as much.
+priv fn aligned(shown: kilat.geom.Mat, drawn: kilat.geom.Mat) -> bool {
+    nigh(shown.b, 0.0) && nigh(shown.c, 0.0) && nigh(shown.a, drawn.a) && nigh(shown.d, drawn.d) && std.f32.abs(part(shown.e) - part(drawn.e)) <= 0.001 && std.f32.abs(part(shown.f) - part(drawn.f)) <= 0.001
+}
+/// Layers and surfaces right under effect `e` among the layers `from` to `to`, and whether letters are in there.
+priv fn Sorter.held(s: Sorter, from: u64, to: u64, e: u32) -> (u32, bool) {
+    let (n, text) = (0u32, false)
+    let i = from
+    while i < to {
+        let l = s.lays[i]
+        let sub = s.effect_of(l.node)
+        if l.text { text = true }
+        if sub == e { if l.draws { n += 1 }; i += 1; continue }
+        while s.effect_of(s.nodes[sub.to_u64()].up) != e { sub = s.effect_of(s.nodes[sub.to_u64()].up) }
+        let end = i + 1
+        while end < to && s.common_node(s.lays[end].node, sub) == sub { end += 1 }
+        let (k, t) = s.held(i, end, sub)
+        text = text || t
+        let q = s.nodes[sub.to_u64()]
+        n += if q.looks || (k >= 2 && (!q.hollow || (q.swell && !t))) { 1 } else { k }
+        i = end
+    }
+    (n, text)
+}
+priv fn Sorter.swells(s: Sorter, from: u64, to: u64, e: u32) -> bool {
+    if !s.nodes[e.to_u64()].swell { return false }
+    let (n, text) = s.held(from, to, e)
+    n >= 2 && !text
+}
+
+/// Reads the steps and the notes about them into nodes and chunks.
+priv fn Painter.chop(o: Painter, ops: Vec<kilat.gfx.Op>, vw: f32, vh: f32) -> (Sorter, Vec<Bit>) {
+    let s = Sorter { nodes: [Knot { up: NONE, op: 0, effect: true, direct: true, blend: false, dead: false, swell: false, hollow: false, looks: false, behind: false, leaf: false, culls: false, films: false, room: 0, box: Hull { x0: 0.0, y0: 0.0, x1: vw, y1: vh }, deep: 0 }], chunks: [], rooms: o.notes.rooms.clone(), lays: [], at: 0, seen: [], filters: Map.new() }
+    let bits: Vec<Bit> = []
+    let signs = o.notes.signs
+    let (z, node, room, cut) = (0u64, 0u32, 0u32, true)
+    let words: Option<(kilat.gfx.RRect, kilat.geom.Mat)> = .None
+    let seen: (u32, u32, Option<Hull>) = (NONE, NONE, .None)
+    let i: u64 = 0
+    while i <= ops.len() {
+        let (real, direct, swell, leaf, culls, films, own, text, pad, size) = (false, false, false, false, false, false, false, false, -1.0f32, 0.0f32)
+        while z < signs.len() && signs[z].at <= i {
+            match signs[z].mark {
+                .Enter { room: r } => room = r
+                .Cut => cut = true
+                .Hit { rect, mat } => {
+                    if seen.0 != node || seen.1 != room { seen = (node, room, s.reach(node, room)) }
+                    if s.put(mat, rect, room, node, cut, seen.2) { cut = false }
+                }
+                .Real { direct: d } => { real = true; direct = d }
+                .Swell => swell = true
+                .Culls => culls = true
+                .Films => films = true
+                .Leaf => leaf = true
+                .Reach { pad: p } => pad = p
+                .Own => own = true
+                .Letters { size: v } => { text = true; size = v }
+                .Words { rect, mat } => words = .Some((rect, mat))
+                .Spoken => words = .None
+            }
+            z += 1
+        }
+        if i == ops.len() { break }
+        if ops[i] is .Pop { node = s.nodes[node.to_u64()].up; i += 1; continue }
+        if real {
+            let up = s.nodes[node.to_u64()]
+            let q = Knot { up: node, op: i, effect: false, direct, blend: false, dead: up.dead, swell, hollow: swell, looks: false, behind: false, leaf: false, culls: false, films: false, room, box: Hull {}, deep: up.deep + 1 }
+            q.leaf = leaf
+            q.culls = culls
+            q.films = films || up.films
+            match ops[i] {
+                .Clip { path, even_odd: _, mat, crisp: _ } => { q.box.path(s.local(room, mat), path, 0.0); q.round = true }
+                .ClipBox { rect, mat } => { q.box.rect(s.local(room, mat), rect.x, rect.y, rect.w, rect.h); q.round = !rect.square() }
+                .Push { layer } => {
+                    q.effect = true; q.blend = layer.blend != .Over; q.dead = q.dead || layer.opacity <= 0.0
+                    q.direct = q.direct || layer.backdrop.len() > 0
+                    q.behind = layer.backdrop.len() > 0
+                    q.looks = leaf || q.blend && layer.blend != .DstIn || layer.filter.len() > 0 || layer.backdrop.len() > 0
+                    if layer.filter.len() > 0 { s.filters.insert(s.nodes.len().to_u32(), layer.filter.clone()) }
+                }
+                _ => {}
+            }
+            if up.films && !q.effect && !q.box.empty() { q.box = Hull { x0: -1000000.0, y0: -1000000.0, x1: 1000000.0, y1: 1000000.0 } }
+            // The same clip opened again is still the same clip.
+            let same = NONE
+            if !q.effect {
+                let k = s.nodes.len()
+                while k > 1 { k -= 1; if s.nodes[k].up == node && !s.nodes[k].effect && s.nodes[k].room == room && ops[s.nodes[k].op] == ops[i] { same = k.to_u32(); break } }
+            }
+            if ops[i] is .Push { layer } && layer.backdrop.len() > 0 { let k = node; while k != NONE { s.nodes[k.to_u64()].swell = false; k = s.nodes[k.to_u64()].up } }
+            if same != NONE { node = same } else { s.nodes.push(q); node = (s.nodes.len() - 1).to_u32() }
+            if ops[i] is .Push { layer } && from_nothing(layer.filter) {
+                // It draws even when nothing is inside.
+                bits.push(Bit { from: i + 1, to: i + 1, node })
+                s.chunk(room, node, true)
+                let c = s.chunks.len() - 1
+                s.chunks[c].bits.push((bits.len() - 1).to_u32())
+                s.chunks[c].draws = true
+            }
+            i += 1
+            continue
+        }
+        // A group that is only a means to draw something counts as one step.
+        let from = i
+        let end = i + 1
+        if ops[i] is .Push { .. } || ops[i] is .Clip { .. } || ops[i] is .ClipBox { .. } {
+            let deep: u32 = 1
+            while end < ops.len() && deep > 0 {
+                match ops[end] { .Push { .. } => deep += 1, .Clip { .. } => deep += 1, .ClipBox { .. } => deep += 1, .Pop => deep -= 1, _ => {} }
+                end += 1
+            }
+        }
+        for k in from..end { if ops[k] is .Text { .. } { text = true } }
+        let box = Hull {}
+        if text && words is .Some(w) { let m = s.rooms[room.to_u64()].mat; if m == w.1 { box = Hull.of(w.0) } else { box.rect(s.local(room, w.1), w.0.x, w.0.y, w.0.w, w.0.h) } }
+        else { box = span_of(ops, from, end, s.rooms[room.to_u64()].mat, pad, size) }
+        if seen.0 != node || seen.1 != room { seen = (node, room, s.reach(node, room)) }
+        if seen.2 is .Some(view) && !box.empty() && box.cut(view).empty() { i = end; continue }
+        box = box.whole()
+        let flat = false
+        let solid = Hull {}
+        let hue = Hue {}
+        if end == from + 1 && ops[from] is .Box { rect, mat, paint } && opaque_ink(paint) is .Some(ink) {
+            let r = Hull.of(rect)
+            flat = ink.a > 0.0 && rect.square() && r.size() == box.size()
+            if mat == s.rooms[room.to_u64()].mat {
+                if rect.square() && (ink.a >= 1.0 || ink.a == 0.0) { solid = r }
+                if ink.a >= 1.0 { hue = Hue { ink, size: r.size() } }
+            }
+        }
+        bits.push(Bit { from, to: end, node })
+        s.chunk(room, node, cut || own)
+        cut = own
+        let c = s.chunks.len() - 1
+        s.chunks[c].flat = !s.chunks[c].draws && flat && s.chunks[c].box.join(box).size() == box.size()
+        s.chunks[c].bits.push((bits.len() - 1).to_u32())
+        s.chunks[c].box = s.chunks[c].box.join(box)
+        s.chunks[c].draws = true
+        s.chunks[c].text = s.chunks[c].text || text
+        s.chunks[c].own = own
+        if !text || end > from + 1 { s.chunks[c].mass += 1 }
+        s.chunks[c].solid = s.chunks[c].solid.cover(solid)
+        s.chunks[c].hue = s.chunks[c].hue.over(hue)
+        i = end
+    }
+    (s, bits)
+}
+/// The part of a room that Chrome paints at all, in whole units, or nothing if it paints wherever something lies. Only the clips of HTML
+/// elements count, and only up to a transform that is animated, a filter, or a transform inside a drawing.
+priv fn Sorter.reach(s: Sorter, node: u32, room: u32) -> Option<Hull> {
+    let all: Option<Hull> = .None
+    let (n, at) = (node, room)
+    while n != NONE {
+        let q = s.nodes[n.to_u64()]
+        while at != q.room && at != NONE {
+            let p = s.rooms[at.to_u64()]
+            if p.loose { return .None }
+            if p.direct || p.scene != 0 || !kilat.geom.Mat.affine(p.mat) || (p.hint && (p.up == NONE || !s.rooms[p.up.to_u64()].hint)) { return all }
+            at = p.up
+        }
+        if at == NONE { return all }
+        if q.effect && q.looks && s.filters.get_view(n) is .Some(_) { return all }
+        if q.culls && !q.box.empty() {
+            let h = q.box.through_map(s.between(q.room, room)).whole()
+            all = .Some(if all is .Some(a) { a.cut(h) } else { h })
+        }
+        n = q.up
+    }
+    all
+}
+/// Goes on with the last chunk, or starts one.
+priv fn Sorter.chunk(mut s: Sorter, room: u32, node: u32, cut: bool) {
+    if !cut && s.chunks.len() > 0 { let c = s.chunks[s.chunks.len() - 1]; if c.room == room && c.node == node { return } }
+    s.chunks.push(Chunk { bits: [], room, node, box: Hull {}, draws: false, text: false, own: false, flat: false, mass: 0, solid: Hull {}, hue: Hue {} })
+}
+priv fn Sorter.put(mut s: Sorter, mat: kilat.geom.Mat, r: kilat.gfx.RRect, room: u32, node: u32, cut: bool, view: Option<Hull>) -> bool {
+    if r.w <= 0.0 || r.h <= 0.0 { return false }
+    let h = Hull {}
+    let m = s.rooms[room.to_u64()].mat
+    if m == mat { h = Hull.of(r) } else { h.rect(s.local(room, mat), r.x, r.y, r.w, r.h) }
+    if view is .Some(v) && h.cut(v).empty() { return false }
+    s.chunk(room, node, cut)
+    let c = s.chunks.len() - 1
+    s.chunks[c].box = s.chunks[c].box.join(h.whole())
+    true
+}
+
+/// What is left of a skew between two rooms that stand alike, down to the last binary digits. Chrome finds one room in the other
+/// with one inverse and one product, and where that leaves a skew Skia takes its paths for turned things.
+priv fn Sorter.bend(s: Sorter, from: u32, to: u32) -> (f32, f32) {
+    let (p, q) = (s.rooms[from.to_u64()], s.rooms[to.to_u64()])
+    if p.still == q.still { return (0.0, 0.0) }
+    let (m, n) = (q.lin, p.lin)
+    if to == 0 { return (n[1].to_f32(), n[2].to_f32()) }
+    let k = 1.0 / (m[0] * m[3] - m[1] * m[2])
+    let r = lin_mul([m[3] * k, -m[1] * k, -m[2] * k, m[0] * k], n)
+    (r[1].to_f32(), r[2].to_f32())
+}
+/// One map after another, with that rest of a skew in place of what rounding made of it here.
+priv fn Sorter.onto(s: Sorter, base: Base, room: u32, n: kilat.geom.Mat, bend: (f32, f32)) -> kilat.geom.Mat {
+    if !kilat.geom.Mat.affine(base.map) || !kilat.geom.Mat.affine(n) { return s.through(base, room, n) }
+    if base.map == kilat.geom.Mat.id() { return onto_raw(base.map, n, bend) }
+    on_grain(onto_raw(base.map, n, bend))
+}
+/// The way from the screen back to a layer's own surface leaves a hair of rounding that differs from frame to frame. Without it a
+/// layer that only moves comes out as the same steps, and its picture is kept.
+priv fn on_grain(m: kilat.geom.Mat) -> kilat.geom.Mat {
+    if !kilat.geom.Mat.affine(m) { return m }
+    kilat.geom.Mat { a: grain(m.a, 524288.0), b: skew_grain(m.b), c: skew_grain(m.c), d: grain(m.d, 524288.0), e: grain(m.e, 512.0), f: grain(m.f, 512.0), ..m }
+}
+priv fn grain(v: f32, n: f32) -> f32 { std.f32.floor(v * n + 0.5) / n }
+/// Of the last binary digits of a skew only that they are there counts.
+priv fn skew_grain(v: f32) -> f32 {
+    if v == 0.0 { return 0.0 }
+    if std.f32.abs(v) < 0.000000000001 { return 0.00000000000000001 }
+    grain(v, 524288.0)
+}
+priv fn onto_raw(m: kilat.geom.Mat, n: kilat.geom.Mat, bend: (f32, f32)) -> kilat.geom.Mat {
+    let r = kilat.geom.Mat.mul(m, n)
+    if m.b == 0.0 && m.c == 0.0 { return r }
+    let most = std.f32.max(std.f32.abs(r.a), std.f32.abs(r.d)) * 0.000001
+    if std.f32.abs(r.b) > most || std.f32.abs(r.c) > most { return r }
+    let one = std.f32.abs(r.a - 1.0) < 0.000001 && std.f32.abs(r.d - 1.0) < 0.000001
+    kilat.geom.Mat { a: if one { 1.0 } else { r.a }, b: speck(bend.0), c: speck(bend.1), d: if one { 1.0 } else { r.d }, ..r }
+}
+priv fn speck(v: f32) -> f32 { if std.f32.abs(v) < 0.000000000001 { v } else { 0.0 } }
+/// Moves a step of a room to another grid.
+priv fn Sorter.moved(s: Sorter, q: kilat.gfx.Op, base: Base, room: u32, bend: (f32, f32)) -> kilat.gfx.Op {
+    match q {
+        .Fill { path, even_odd, mat, paint, blend } => .Fill { path: path.clone(), even_odd, mat: s.onto(base, room, mat, bend), paint: paint.clone(), blend }
+        .Line { path, stroke, mat, paint, blend } => .Line { path: path.clone(), stroke: stroke.clone(), mat: s.onto(base, room, mat, bend), paint: paint.clone(), blend }
+        .Box { rect, mat, paint } => .Box { rect, mat: s.onto(base, room, mat, bend), paint: paint.clone() }
+        .Ring { outer, inner, mat, paint } => .Ring { outer, inner, mat: s.onto(base, room, mat, bend), paint: paint.clone() }
+        .Text { glyphs, scale, mat, paint } => .Text { glyphs: glyphs.clone(), scale, mat: s.onto(base, room, mat, bend), paint: paint.clone() }
+        .Picture { image, sx, sy, sw, sh, to, smooth, alpha, mat, blend, hard } => .Picture { image, sx, sy, sw, sh, to, smooth, alpha, mat: s.onto(base, room, mat, bend), blend, hard }
+        .Shadow { rect, hole, sigma, inset, color, mat } => .Shadow { rect, hole, sigma, inset, color, mat: s.onto(base, room, mat, bend) }
+        .Clip { path, even_odd, mat, crisp } => .Clip { path: path.clone(), even_odd, mat: s.onto(base, room, mat, bend), crisp }
+        .ClipBox { rect, mat } => .ClipBox { rect, mat: s.onto(base, room, mat, bend) }
+        .Push { layer } => .Push(kilat.gfx.Layer { mat: s.onto(base, room, layer.mat, bend), ..layer.clone() })
+        .Pop => .Pop
+    }
+}
+/// Closes and opens clips and effects to get from one node to another.
+priv fn Sorter.walk(s: Sorter, from: u32, to: u32, ops: Vec<kilat.gfx.Op>, base: Base, room: u32, mut out: Vec<kilat.gfx.Op>) {
+    if from == to { return }
+    let top = s.common_node(from, to)
+    let n = from
+    while n != top { if !s.nodes[n.to_u64()].hollow { out.push(.Pop) }; n = s.nodes[n.to_u64()].up }
+    let path: Vec<u32> = []
+    n = to
+    while n != top { path.push(n); n = s.nodes[n.to_u64()].up }
+    let k = path.len()
+    while k > 0 { k -= 1; let q = s.nodes[path[k].to_u64()]; if !q.hollow { out.push(s.moved(ops[q.op], base, q.room, s.bend(q.room, room))) } }
+}
+/// The same between layers. There Chrome cuts whole pixels: an upright box without round corners reaches to the next ones.
+priv fn Sorter.walk_out(s: Sorter, from: u32, to: u32, ops: Vec<kilat.gfx.Op>, base: Base, room: u32, mut out: Vec<kilat.gfx.Op>) {
+    let first = out.len()
+    s.walk(from, to, ops, base, room, mut out)
+    for k in first..out.len() {
+        let .ClipBox { rect, mat } = out[k] else { continue }
+        let round = rect.tlx + rect.tly + rect.trx + rect.try_ + rect.brx + rect.bry + rect.blx + rect.bly > 0.0
+        if round || !kilat.geom.Mat.affine(mat) || !nigh(mat.b, 0.0) || !nigh(mat.c, 0.0) { continue }
+        let h = Hull { x0: rect.x, y0: rect.y, x1: rect.x + rect.w, y1: rect.y + rect.h }.through_map(mat)
+        if rect.w <= 0.0 || rect.h <= 0.0 || h.x1 <= h.x0 || h.y1 <= h.y0 { continue }
+        h = Hull { x0: h.x0 + 0.001, y0: h.y0 + 0.001, x1: h.x1 - 0.001, y1: h.y1 - 0.001 }.whole()
+        out[k] = .ClipBox { rect: kilat.gfx.RRect { x: h.x0, y: h.y0, w: h.x1 - h.x0, h: h.y1 - h.y0 }, mat: kilat.geom.Mat {} }
+    }
+}
+/// The steps of one layer, starting and ending at its own node.
+priv fn Sorter.fill(s: Sorter, l: Lay, bits: Vec<Bit>, ops: Vec<kilat.gfx.Op>, base: Base, mut out: Vec<kilat.gfx.Op>) {
+    let at = l.node
+    for c in l.chunks {
+        let room = s.chunks[c.to_u64()].room
+        let bend = s.bend(room, l.room)
+        for i in s.chunks[c.to_u64()].bits {
+            let q = bits[i.to_u64()]
+            if s.nodes[q.node.to_u64()].dead { continue }
+            s.walk(at, q.node, ops, base, l.room, mut out)
+            at = q.node
+            for k in q.from..q.to { out.push(s.moved(ops[k], base, room, bend)) }
+        }
+    }
+    s.walk(at, l.node, ops, base, l.room, mut out)
+}
+
+/// Sorts the recorded steps into Chrome's layers. A layer off the pixel grid becomes a picture that is laid down smoothly.
+pub fn Painter.layers(mut o: Painter, vw: f32, vh: f32) {
+    let plain = true
+    for r in o.notes.rooms { if r.direct || !moves_only(r.mat) || !on_grid(r.mat.e) || !on_grid(r.mat.f) { plain = false; break } }
+    if plain { return }
+    let ops = std.mem.replace(mut o.ops, [])
+    let (s, bits) = o.chop(ops, vw, vh)
+    s.group(0)
+    s.settle()
+    if o.tell { for l in s.lays { o.told.push(lay_name(l, s.rooms[l.room.to_u64()].mat)) } }
+    let out: Vec<kilat.gfx.Op> = []
+    let count: u64 = 0
+    o.lay_all(s, bits, ops, 0, s.lays.len(), 0, 0, Base {}, Hull { x0: 0.0, y0: 0.0, x1: vw, y1: vh }, mut count, mut out)
+    o.ops = out
+}
+/// Puts down the layers `from` to `to`, which all belong to effect `e` and to the clip `top` in it, on the surface `base`, of which `frame` is needed.
+priv fn Painter.lay_all(mut o: Painter, s: Sorter, bits: Vec<Bit>, ops: Vec<kilat.gfx.Op>, from: u64, to: u64, e: u32, top: u32, base: Base, frame: Hull, mut count: u64, mut out: Vec<kilat.gfx.Op>) {
+    o.lay_some(s, bits, ops, from, to, e, top, base, frame, true, mut count, mut out)
+}
+/// The same. `sorts` puts the planes of a 3D scene in order.
+fn Painter.lay_some(mut o: Painter, s: Sorter, bits: Vec<Bit>, ops: Vec<kilat.gfx.Op>, from: u64, to: u64, e: u32, top: u32, base: Base, frame: Hull, sorts: bool, mut count: u64, mut out: Vec<kilat.gfx.Op>) {
+    let at = top
+    let i = from
+    while i < to {
+        let l = s.lays[i]
+        let sub = s.effect_of(l.node)
+        let tilted = s.tilted(i, e, top, base.home)
+        if tilted != NONE {
+            // A box that cuts while it stands askew gets a surface that is straight for it, with everything it cuts.
+            let end = i + 1
+            while end < to && s.common_node(s.lays[end].node, tilted) == tilted && s.tilted(end, e, top, base.home) == tilted { end += 1 }
+            let q = s.nodes[tilted.to_u64()]
+            let first = i
+            i = end
+            s.walk_out(at, q.up, ops, base, base.home, mut out)
+            at = q.up
+            o.lay_apart(s, bits, ops, first, end, e, tilted, kilat.gfx.Layer { mat: kilat.geom.Mat.mul(base.map, s.rooms[q.room.to_u64()].mat) }, base, frame, mut count, mut out)
+            continue
+        }
+        let scene = if sorts { s.scene_of(i, e) } else { 0u32 }
+        if scene != 0 {
+            let parts: Vec<(u64, u64)> = []
+            let around = NONE
+            while i < to && s.scene_of(i, e) == scene && s.tilted(i, e, top, base.home) == NONE {
+                let (node, _, held) = s.stage(i, e)
+                let end = i + 1
+                if held != e { while end < to && s.common_node(s.lays[end].node, held) == held { end += 1 } }
+                if held != e || (s.lays[i].draws && !s.nodes[node.to_u64()].dead) {
+                    parts.push((i, end))
+                    around = if around == NONE { node } else { s.common_node(around, node) }
+                }
+                i = end
+            }
+            if around == NONE { continue }
+            s.walk_out(at, around, ops, base, base.home, mut out)
+            at = around
+            o.lay_scene(s, bits, ops, parts, e, around, base, frame, mut count, mut out)
+            continue
+        }
+        if sub == e {
+            i += 1
+            if !l.draws || s.nodes[l.node.to_u64()].dead { continue }
+            s.walk_out(at, l.node, ops, base, base.home, mut out)
+            at = l.node
+            o.lay_one(s, bits, ops, l, base, frame, e == 0, mut count, mut out)
+            continue
+        }
+        while s.effect_of(s.nodes[sub.to_u64()].up) != e { sub = s.effect_of(s.nodes[sub.to_u64()].up) }
+        let end = i + 1
+        while end < to && s.common_node(s.lays[end].node, sub) == sub { end += 1 }
+        let q = s.nodes[sub.to_u64()]
+        let first = i
+        i = end
+        if q.dead { continue }
+        s.walk_out(at, q.up, ops, base, base.home, mut out)
+        at = q.up
+        let t = s.stand(base, q.room, s.rooms[q.room.to_u64()].mat)
+        let .Push { layer } = ops[q.op] else { continue }
+        let steps = layer.filter.clone()
+        let looks = steps.len() > 0 || q.leaf
+        let shown = s.rooms[q.room.to_u64()].mat
+        if q.hollow && !(kilat.geom.Mat.affine(t) && s.swells(first, end, sub)) {
+            o.lay_all(s, bits, ops, first, end, sub, sub, base, frame, mut count, mut out)
+            continue
+        }
+        if (nigh(t.b, 0.0) && nigh(t.c, 0.0) && !q.hollow && (!looks || (aligned(shown, t) && !q.leaf))) || layer.backdrop.len() > 0 {
+            // The surface of the effect keeps to whole pixels, and its filter is measured from there.
+            let m = s.stand(base, q.room, layer.mat)
+            if looks && kilat.geom.Mat.affine(m) { m.e = std.f32.floor(m.e + 0.0001); m.f = std.f32.floor(m.f + 0.0001) }
+            out.push(.Push(kilat.gfx.Layer { mat: m, ..layer.clone() }))
+            o.lay_all(s, bits, ops, first, end, sub, sub, base, frame, mut count, mut out)
+            out.push(.Pop)
+            continue
+        }
+        o.lay_apart(s, bits, ops, first, end, sub, sub, kilat.gfx.Layer { mat: t, ..layer.clone() }, base, frame, mut count, mut out)
+    }
+    s.walk_out(at, top, ops, base, base.home, mut out)
+}
+/// The outermost clip around layer or surface `i` that stands askew on a surface straight in `home`, between it and `top`, or NONE.
+priv fn Sorter.tilted(s: Sorter, i: u64, e: u32, top: u32, home: u32) -> u32 {
+    let n = s.lays[i].node
+    let sub = s.effect_of(n)
+    if sub != e {
+        while s.effect_of(s.nodes[sub.to_u64()].up) != e { sub = s.effect_of(s.nodes[sub.to_u64()].up) }
+        // What blends has to see the surface it blends with.
+        if s.nodes[sub.to_u64()].blend || s.nodes[sub.to_u64()].behind { return NONE }
+        n = s.nodes[sub.to_u64()].up
+    } else if !s.lays[i].draws { return NONE }
+    let found = NONE
+    while n != top && n != e {
+        let q = s.nodes[n.to_u64()]
+        let m = s.between(q.room, home)
+        if kilat.geom.Mat.affine(m) && kilat.geom.Mat.affine(s.rooms[q.room.to_u64()].mat) && !(nigh(m.b, 0.0) && nigh(m.c, 0.0)) && !(nigh(m.a, 0.0) && nigh(m.d, 0.0)) { found = n }
+        n = q.up
+    }
+    found
+}
+/// Draws layers on a surface of their own, straight from the corner of `node`'s room, and lays that down moved and turned. `node` is an effect or a clip.
+priv fn Painter.lay_apart(mut o: Painter, s: Sorter, bits: Vec<Bit>, ops: Vec<kilat.gfx.Op>, first: u64, end: u64, e: u32, node: u32, layer: kilat.gfx.Layer, base: Base, frame: Hull, mut count: u64, mut out: Vec<kilat.gfx.Op>) {
+    let q = s.nodes[node.to_u64()]
+    let t = layer.mat
+    let steps = layer.filter.clone()
+    let looks = steps.len() > 0
+    let (kx, ky) = spans(s.rooms[q.room.to_u64()].mat)
+    if !kilat.geom.Mat.affine(s.rooms[q.room.to_u64()].mat) { kx = 1.0; ky = 1.0 }
+    if q.hollow { kx = std.f32.ceil(kx); ky = std.f32.ceil(ky) }
+    let place = kilat.geom.Mat.mul(t, kilat.geom.Mat.scale(1.0 / kx, 1.0 / ky))
+    let .Some(back) = kilat.geom.Mat.invert(place) else { return }
+    let whole = Hull {}
+    for k in first..end { let v = s.lays[k]; if v.draws { whole = whole.join(s.seen_from(v.box, v.room, v.node, q.room, if q.effect { node } else { q.up })) } }
+    let after = if looks { whole.through(steps, 1.0) } else { whole }
+    if whole.empty() { whole = after }
+    if whole.empty() { return }
+    let spill = most(most(whole.x0 - after.x0, after.x1 - whole.x1), most(whole.y0 - after.y0, after.y1 - whole.y1)) * most(kx, ky)
+    if !(spill >= 0.0 && spill < 2000.0) { spill = 100.0 }
+    let all = whole.join(after)
+    let f = frame.through_map(back).grow(spill + 2.0, spill + 2.0).cut(Hull { x0: all.x0 * kx - 2.0, y0: all.y0 * ky - 2.0, x1: all.x1 * kx + 2.0, y1: all.y1 * ky + 2.0 }).whole()
+    if f.empty() { return }
+    let (w, h) = (f.x1 - f.x0, f.y1 - f.y0)
+    let origin = kilat.geom.Mat.shift(-f.x0, -f.y0)
+    let inner: Vec<kilat.gfx.Op> = []
+    if looks { inner.push(.Push(kilat.gfx.Layer { filter: steps, mat: kilat.geom.Mat.mul(origin, kilat.geom.Mat.scale(kx, ky)) })) }
+    // `back` starts at the surface drawn on, and the layers know the way to the screen.
+    let own = kilat.geom.Mat.mul(origin, kilat.geom.Mat.scale(kx, ky))
+    o.lay_all(s, bits, ops, first, end, e, if q.effect { node } else { q.up }, s.base(q.room, own, kilat.geom.Mat.mul(kilat.geom.Mat.mul(origin, back), base.map)), Hull { x0: 0.0, y0: 0.0, x1: w, y1: h }, mut count, mut inner)
+    if looks { inner.push(.Pop) }
+    let id = o.sheet(count, move inner, w.to_u32(), h.to_u32())
+    count += 1
+    out.push(.Push(kilat.gfx.Layer { opacity: layer.opacity, blend: layer.blend, luma: layer.luma, mat: t }))
+    out.push(.Picture { image: id, sx: 0.0, sy: 0.0, sw: w, sh: h, to: kilat.gfx.RRect { x: f.x0, y: f.y0, w, h }, smooth: true, alpha: 1.0, mat: place, blend: .Over })
+    out.push(.Pop)
+}
+priv fn Painter.lay_one(mut o: Painter, s: Sorter, bits: Vec<Bit>, ops: Vec<kilat.gfx.Op>, l: Lay, base: Base, frame: Hull, top: bool, mut count: u64, mut out: Vec<kilat.gfx.Op>) {
+    let t = s.stand(base, l.room, s.rooms[l.room.to_u64()].mat)
+    let (kx, ky) = s.rooms[l.room.to_u64()].spans()
+    if !kilat.geom.Mat.affine(s.rooms[l.room.to_u64()].mat) && !l.box.empty() { kx = far_span(s.rooms[l.room.to_u64()].mat, l.box.whole()); ky = kx }
+    let photo = if l.own { 0.0 } else { s.photo(l, bits, ops) }
+    let other = false
+    if photo > 0.0 && kilat.geom.Mat.affine(t) {
+        // A layer that is one picture is kept at the size of the picture, or half of it, and so on.
+        let want = most(kx, ky)
+        let k = photo
+        while k >= 2.0 * want { k /= 2.0 }
+        let (w, h) = (l.box.x1 - l.box.x0, l.box.y1 - l.box.y0)
+        if k < 0.1 || (std.f32.abs(std.f32.ceil(w * k) / k - w) < 1.0 && std.f32.abs(std.f32.ceil(h * k) / k - h) < 1.0) { other = !nigh(k, kx) || !nigh(k, ky); kx = k; ky = k }
+    } else if s.rooms[l.room.to_u64()].hint && most(kx, ky) >= 0.25 && (kx < 1.0 || ky < 1.0) {
+        other = true
+        kx = most(kx, 1.0)
+        ky = most(ky, 1.0)
+    }
+    // A surface in perspective has the scale 1, and its layers are filled at their own and then sampled.
+    if !kilat.geom.Mat.affine(s.rooms[l.room.to_u64()].mat) && kilat.geom.Mat.affine(t) { let (ax, ay) = spans(t); if ax < kx || ay < ky { other = true } }
+    let straight = nigh(t.b, 0.0) && nigh(t.c, 0.0) && moves_only(base.map) && !s.rooms[l.room.to_u64()].bent
+    let still = moves_only(t) && on_grid(t.e) && on_grid(t.f)
+    let upright = nigh(t.b, 0.0) && nigh(t.c, 0.0) || nigh(t.a, 0.0) && nigh(t.d, 0.0)
+    if (still && !other) || (l.own && upright) || l.flat || (l.text && straight && !other) {
+        // Chrome fills a layer on its own and rounds it to 8 bits before it goes on top.
+        let alone = !l.own && !l.flat && out.len() > 0
+        let rim: Option<Brink> = if l.text && l.mass > 0 && !l.own && !l.flat { rim_of(l, t, kx, ky, frame, top, s.torn(l, kx, ky)) } else { .None }
+        if rim is .Some(r) { out.push(.ClipBox { rect: r.cut, mat: kilat.geom.Mat {} }); if r.fill is .Some(_) { alone = true } }
+        if alone { out.push(.Push(kilat.gfx.Layer { mat: t, sheet: true })) }
+        let from = out.len()
+        if rim is .Some(r) { if r.fill is .Some(rect) { out.push(.Box { rect, mat: kilat.geom.Mat {}, paint: .Solid(l.hue.ink) }) } }
+        s.fill(l, bits, ops, base, mut out)
+        if alone && out.len() == from { out.truncate(from - 1) } else if alone { out.push(.Pop) }
+        if rim is .Some(_) { if out[out.len() - 1] is .ClipBox { .. } { out.truncate(out.len() - 1) } else { out.push(.Pop) } }
+        return
+    }
+    if l.box.empty() { return }
+    // The layer's own grid: whole units of its room, at the scale it is shown with.
+    let b = l.box.whole()
+    let place = kilat.geom.Mat.mul(kilat.geom.Mat.mul(t, kilat.geom.Mat.shift(b.x0, b.y0)), kilat.geom.Mat.scale(1.0 / kx, 1.0 / ky))
+    let .Some(back) = kilat.geom.Mat.invert(place) else { return }
+    // Only the part that shows is drawn, with a pixel to spare for the smoothing.
+    let all = Hull { x0: 0.0, y0: 0.0, x1: std.f32.ceil((b.x1 - b.x0) * kx), y1: std.f32.ceil((b.y1 - b.y0) * ky) }
+    let show = frame.through_map(back).cut(all)
+    if show.empty() { return }
+    let torn = s.torn(l, kx, ky)
+    if torn { show = show.grow(2.0, 2.0).cut(all) }
+    let (left, right) = stretch(show.x0, show.x1, all.x1)
+    let (head, foot) = stretch(show.y0, show.y1, all.y1)
+    show = Hull { x0: left, y0: head, x1: right, y1: foot }
+    let f = if torn { show.whole() } else { Hull { x0: show.x0 - 2.0, y0: show.y0 - 2.0, x1: show.x1 + 2.0, y1: show.y1 + 2.0 }.whole() }
+    let (w, h) = (f.x1 - f.x0, f.y1 - f.y0)
+    if w > 8192.0 || h > 8192.0 { s.fill(l, bits, ops, base, mut out); return }
+    let inner: Vec<kilat.gfx.Op> = []
+    let origin = kilat.geom.Mat.shift(-f.x0, -f.y0)
+    let own = kilat.geom.Mat.mul(kilat.geom.Mat.mul(origin, kilat.geom.Mat.scale(kx, ky)), kilat.geom.Mat.shift(-b.x0, -b.y0))
+    // An opaque layer starts out in its color, which shows where its last pixels are only partly covered.
+    let under = l.is_full() && l.hue.size > 0.0 && !(on_grid((b.x1 - b.x0) * kx) && on_grid((b.y1 - b.y0) * ky) && all.x1 - (b.x1 - b.x0) * kx < 0.5 && all.y1 - (b.y1 - b.y0) * ky < 0.5)
+    if under { inner.push(.Box { rect: kilat.gfx.RRect { x: -f.x0, y: -f.y0, w: all.x1, h: all.y1 }, mat: kilat.geom.Mat {}, paint: .Solid(l.hue.ink) }) }
+    let none = inner.len()
+    s.fill(l, bits, ops, s.base(l.room, own, kilat.geom.Mat.mul(kilat.geom.Mat.mul(origin, back), base.map)), mut inner)
+    if inner.len() == none { return }
+    let id = o.sheet(count, move inner, w.to_u32(), h.to_u32())
+    count += 1
+    out.push(.Picture { image: id, sx: 0.0, sy: 0.0, sw: w, sh: h, to: kilat.gfx.RRect { x: f.x0, y: f.y0, w, h }, smooth: true, alpha: 1.0, mat: place, blend: .Over, hard: torn })
+}
+/// Does the edge of a layer fall on whole pixels? Chrome smooths it only when it puts the layer down as one piece: one that is less than 512
+/// of its own pixels wide and high, and has no part beyond the screen or a clip. A layer of one color is always a single piece.
+priv fn Sorter.torn(s: Sorter, l: Lay, kx: f32, ky: f32) -> bool {
+    if l.box.empty() || (l.mass == 1 && l.is_full() && l.hue.size > 0.0) { return false }
+    let b = l.box.whole()
+    if std.f32.ceil((b.x1 - b.x0) * kx) >= 512.0 || std.f32.ceil((b.y1 - b.y0) * ky) >= 512.0 { return true }
+    let screen = s.nodes[0]
+    let q = s.seen_from(b, l.room, l.node, l.room, 0).cut(screen.box.through_map(s.between(screen.room, l.room)))
+    let near = Hull { x0: q.x0 + 0.001, y0: q.y0 + 0.001, x1: q.x1 - 0.001, y1: q.y1 - 0.001 }.whole()
+    near.x0 > b.x0 || near.y0 > b.y0 || near.x1 < b.x1 || near.y1 < b.y1
+}
+/// What the edge of a layer cuts, and the pixels that hold its color before anything is drawn.
+@derive(Copy)
+struct Brink { cut: kilat.gfx.RRect, fill: Option<kilat.gfx.RRect> }
+/// A layer with letters is drawn right on the pixels it shows on, but its own edge still falls between them and thins what it cuts once more.
+/// It ends with the last pixel of its drawing, which reaches further than the layer when that is scaled.
+/// An opaque layer starts out in its color, all but the last pixels of one that keeps its size. On the page itself (`top`) it is laid down without a look at how much shines through, which thins those by more.
+priv fn rim_of(l: Lay, t: kilat.geom.Mat, kx: f32, ky: f32, frame: Hull, top: bool, torn: bool) -> Option<Brink> {
+    if t.a <= 0.0 || t.d <= 0.0 || l.box.empty() { return .None }
+    let b = l.box.whole()
+    let r = b.through_map(t)
+    r.x1 = r.x0 + std.f32.ceil((b.x1 - b.x0) * kx)
+    r.y1 = r.y0 + std.f32.ceil((b.y1 - b.y0) * ky)
+    if (on_grid(r.x0) || r.x0 <= frame.x0) && (on_grid(r.y0) || r.y0 <= frame.y0) && (on_grid(r.x1) || r.x1 >= frame.x1) && (on_grid(r.y1) || r.y1 >= frame.y1) { return .None }
+    if torn { r = Hull { x0: std.f32.floor(r.x0 + 0.5), y0: std.f32.floor(r.y0 + 0.5), x1: std.f32.floor(r.x1 + 0.5), y1: std.f32.floor(r.y1 + 0.5) } }
+    let fill: Option<kilat.gfx.RRect> = .None
+    if l.is_full() && l.hue.size > 0.0 {
+        let w = r.whole()
+        if kx == 1.0 && ky == 1.0 {
+            // A single box in the layer's color comes out the same without filling first.
+            if l.mass == 1 { r.x0 = w.x0; r.y0 = w.y0 } else {
+                fill = .Some(kilat.gfx.RRect { x: w.x0, y: w.y0, w: std.f32.floor(r.x1 + 0.001) - w.x0, h: std.f32.floor(r.y1 + 0.001) - w.y0 })
+            }
+            if top { r.x1 = thinned(r.x1); r.y1 = thinned(r.y1) }
+        } else { fill = .Some(kilat.gfx.RRect { x: w.x0, y: w.y0, w: w.x1 - w.x0, h: w.y1 - w.y0 }) }
+    }
+    .Some(Brink { cut: kilat.gfx.RRect { x: r.x0, y: r.y0, w: r.x1 - r.x0, h: r.y1 - r.y0 }, fill })
+}
+/// The color of a paint, and none (but not nothing) for a mix of opaque colors.
+priv fn opaque_ink(p: kilat.gfx.Paint) -> Option<kilat.gfx.Color> {
+    match p {
+        .Solid { color } => .Some(color)
+        .Linear { stops, .. } => if all_opaque(stops) { .Some(rgba(0.0, 0.0, 0.0, 0.0)) } else { .None }
+        .Radial { stops, .. } => if all_opaque(stops) { .Some(rgba(0.0, 0.0, 0.0, 0.0)) } else { .None }
+        .Conic { stops, .. } => if all_opaque(stops) { .Some(rgba(0.0, 0.0, 0.0, 0.0)) } else { .None }
+        _ => .None
+    }
+}
+priv fn all_opaque(v: Vec<kilat.gfx.Stop>) -> bool { for s in v { if s.color.a < 1.0 { return false } }; v.len() > 0 }
+/// Is all of it opaque?
+priv fn Lay.is_full(l: Lay) -> bool {
+    let b = l.box.whole()
+    l.solid.x0 <= b.x0 && l.solid.y0 <= b.y0 && l.solid.x1 >= b.x1 && l.solid.y1 >= b.y1
+}
+priv fn thinned(v: f32) -> f32 { if on_grid(v) { v } else { let f = part(v); std.f32.floor(v) + f / (1.0 - f + f * f) } }
+@overflow(wrap) priv fn mixed_in(a: u64, b: u64) -> u64 { (a ^ b) * 1099511628211 + (a >> 31) }
+/// The picture of layer number `k`, drawn anew unless it would come out as it is.
+priv fn Painter.sheet(mut o: Painter, k: u64, move ops: Vec<kilat.gfx.Op>, w: u32, h: u32) -> u32 {
+    let key: str = "layer $k"
+    // Pictures may have changed behind their number.
+    let (w0, h0) = o.sizes.lookup(key) ?? (0u32, 0u32)
+    let same = w0 == w && h0 == h
+    let look: u64 = 0
+    for q in ops {
+        match q {
+            .Picture { image, .. } => look = mixed_in(look, o.raster.version_of(image))
+            .Fill { paint, .. } => if paint is .Pattern { image, .. } { look = mixed_in(look, o.raster.version_of(image)) }
+            .Line { paint, .. } => if paint is .Pattern { image, .. } { look = mixed_in(look, o.raster.version_of(image)) }
+            .Box { paint, .. } => if paint is .Pattern { image, .. } { look = mixed_in(look, o.raster.version_of(image)) }
+            .Ring { paint, .. } => if paint is .Pattern { image, .. } { look = mixed_in(look, o.raster.version_of(image)) }
+            .Text { paint, .. } => if paint is .Pattern { image, .. } { look = mixed_in(look, o.raster.version_of(image)) }
+            .Push { layer } => for n in layer.filter { if n.op is .Image { .. } { same = false } }
+            _ => {}
+        }
+    }
+    if (o.looks.lookup(key) ?? 0u64) != look { same = false }
+    let had = o.images.tiles.lookup(key) ?? NONE
+    if !same && had != NONE { let _ = o.drawn.remove(had) }
+    if o.tell {
+        let why = if had == NONE { "new" } else if o.drawn.get_view(had) is .Some(old) { if old == ops { "kept" } else { first_change(old, ops) } } else if w0 != w || h0 != h { "size $w0 $h0" } else { "pictures" }
+        o.told.push("sheet $k ${w}x$h ${ops.len()} steps $why")
+    }
+    o.looks.insert(key.clone(), look)
+    o.sizes.insert(key.clone(), (w, h))
+    let id = o.fresh_tile(key, move ops, w, h)
+    o.raster.as_sheet(id)
+    id
+}
+priv fn first_change(a: Vec<kilat.gfx.Op>, b: Vec<kilat.gfx.Op>) -> str {
+    if a.len() != b.len() { return "${a.len()} steps before" }
+    for i in 0..a.len() { if a[i] != b[i] { return "step $i ${mat_of(a[i])} -> ${mat_of(b[i])}" } }
+    "kept"
+}
+priv fn mat_of(q: kilat.gfx.Op) -> str {
+    let m = match q {
+        .Fill { mat, .. } => mat
+        .Line { mat, .. } => mat
+        .Box { mat, .. } => mat
+        .Ring { mat, .. } => mat
+        .Text { mat, .. } => mat
+        .Picture { mat, .. } => mat
+        .Shadow { mat, .. } => mat
+        .Clip { mat, .. } => mat
+        .ClipBox { mat, .. } => mat
+        .Push { layer } => layer.mat
+        .Pop => kilat.geom.Mat {}
+    }
+    "${m.a} ${m.b} ${m.c} ${m.d} ${m.e} ${m.f}"
+}
+priv fn lay_name(l: Lay, t: kilat.geom.Mat) -> str {
+    let b = l.box.whole()
+    "${if l.draws { "D" } else { "-" }} ${b.x1 - b.x0}x${b.y1 - b.y0} at ${b.x0},${b.y0} m[${t.a},${t.b},${t.c},${t.d},${t.e},${t.f}] chunks ${l.chunks.len()}${if l.text { " text" } else { "" }}${if l.own { " own" } else { "" }}${if l.flat { " flat" } else { "" }}"
+}

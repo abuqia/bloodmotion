@@ -1,0 +1,118 @@
+namespace kilat.dom
+
+/// Where a page's files come from. Long `data:` addresses are taken out of the text when it is read and kept here.
+/// `made` holds what scripts put behind a `blob:` address. `pack` is the folder of the font pack; a page reaches it as `kilat-fonts:`.
+pub struct Files { pub base: str, pub blobs: Vec<str>, pub pack: str = "", pub made: Map<str, Vec<u8>> }
+
+pub const PACK: str = "kilat-fonts:"
+
+pub const BLOB: str = "kilat-blob:"
+
+/// Moves every long base64 `data:` address into `blobs` and leaves a short name behind.
+pub fn Files.take_blobs(mut f: Files, s: str) -> str {
+    let out: str = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    loop {
+        let a = std.text.find_from(s, "data:", i) ?? s.len()
+        if a >= s.len() { break }
+        let k = a + 5
+        while k < s.len() && k < a + 80 && s.byte(k) != ',' && s.byte(k) != '"' && s.byte(k) != ')' { k += 1 }
+        if k < s.len() && s.byte(k) == ',' && s[a..k].ends_with(";base64") {
+            let e = k + 1
+            while e < s.len() && is_base64(s.byte(e)) { e += 1 }
+            if e - k > 100 {
+                out.push(s[from..a])
+                out.push("$BLOB${f.blobs.len()}")
+                f.blobs.push(s[k + 1..e].clone())
+                from = e
+                i = e
+                continue
+            }
+        }
+        i = a + 5
+    }
+    out.push(s[from..])
+    out
+}
+priv fn is_base64(b: u8) -> bool { is_alpha(b) || is_digit(b) || b == '+' || b == '/' || b == '=' }
+
+priv fn base64_value(b: u8) -> u32 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_u32() }
+    if b >= 'a' && b <= 'z' { return (b - 'a').to_u32() + 26 }
+    if is_digit(b) { return (b - '0').to_u32() + 52 }
+    if b == '+' || b == '-' { 62 } else { 63 }
+}
+pub fn from_base64(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len() / 4 * 3 + 3)
+    let hold: u32 = 0
+    let bits: u32 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '=' || is_space(b) { continue }
+        hold = ((hold << 6) | base64_value(b)) & 0xffffff
+        bits += 6
+        if bits >= 8 { bits -= 8; out.push(((hold >> bits) & 255).to_u8()) }
+    }
+    out
+}
+
+pub fn unescape_url(s: str) -> str {
+    if !s.contains("%") { return s.clone() }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() + 0 { out.push((hex_digit(s.byte(i + 1)) * 16 + hex_digit(s.byte(i + 2))).to_u8()); i += 3 } else { out.push(s.byte(i)); i += 1 }
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+/// The path of an address on disk.
+pub fn Files.path(f: Files, url: str) -> str needs { std.sys.Fs } {
+    if url.starts_with(PACK) { return "${f.pack}/${url[PACK.len()..]}" }
+    let u = url.clone()
+    if u.starts_with("file://") { u = u[7..].clone() }
+    let cut = std.text.find(u, "?") ?? u.len()
+    let hash = std.text.find(u, "#") ?? u.len()
+    let name = unescape_url(u[0..std.num.min(cut, hash)].clone())
+    // Scripts see the page in a folder of its own, so addresses they build lead back here.
+    if name.starts_with("/@page/") { return "${f.base}/${name[7..]}" }
+    // The page is the top of its site: `../` cannot lead out of it, as on a server.
+    while name.starts_with("../") && !((try std.sys.Fs.exists("${f.base}/$name")).ok() ?? false) { name = name[3..].clone() }
+    if name.starts_with("/") { name } else { "${f.base}/$name" }
+}
+
+/// The project's own copy of a script from a CDN: `assets/<name>` next to the page or in a folder above it, for a composition opened on its own.
+pub fn Files.nearby(f: Files, url: str) -> str needs { std.sys.Fs } {
+    let from: u64 = 0
+    let to = std.text.find(url, "?") ?? url.len()
+    for i in 0..to { if url.byte(i) == '/' { from = i + 1 } }
+    let name = url[from..to].clone()
+    if name == "" || name == "gsap" || name == "gsap.js" || name.starts_with("gsap@") { name = "gsap.min.js" }
+    let up: str = "assets/$name"
+    for _ in 0..6 {
+        if (try std.sys.Fs.exists("${f.base}/$up")).ok() ?? false { return "${f.base}/$up" }
+        up = "../$up"
+    }
+    "assets/$name"
+}
+
+pub fn Files.read(f: Files, url: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if url.starts_with(BLOB) {
+        let n = std.text.parse_u64(url[BLOB.len()..]) ?? 0
+        return if n < f.blobs.len() { .Some(from_base64(f.blobs[n])) } else { .None }
+    }
+    if url.starts_with("blob:") { return f.made.lookup(url) }
+    if url.starts_with("data:") {
+        let comma = std.text.find(url, ",") ?? url.len()
+        if comma == url.len() { return .None }
+        let body = url[comma + 1..].clone()
+        if url[0..comma].contains("base64") { return .Some(from_base64(body)) }
+        let text = unescape_url(body)
+        let bytes: Vec<u8> = Vec.with_capacity<u8>(text.len())
+        for i in 0..text.len() { bytes.push(text.byte(i)) }
+        return .Some(bytes)
+    }
+    if url.starts_with("http:") || url.starts_with("https:") { return .None }
+    (try std.sys.Fs.read(f.path(url))).ok()
+}

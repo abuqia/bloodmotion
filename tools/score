@@ -1,0 +1,33 @@
+#!/bin/bash
+# score [name...]: renders the productions (all 70, or the named ones) at the four moments Chrome was asked for and gives SSIM per picture.
+# With SAME=1 it checks instead that two frames in a row at each moment are the same with and without --full, which draws from nothing.
+# --read score|same: only tells about out/score.txt or out/same.txt, if another run already filled it.
+# Writes out/score.txt and says what moved against tests/score.txt. One run at a time on this machine. APP= tries another program.
+. "$(dirname "$0")/env.sh"; cd "${AT:-$TOP}"; mkdir -p out
+if [ "$1" = --read ]; then read=$2; [ $2 = score ] || SAME=1; else read=score; fi
+export APP=${APP:-$TOP/out/bloodmotion}
+one() {
+  local n=$1 d t o k s; d=$(mktemp -d /tmp/bm-score-XXXXXX); o=$n
+  t=$(sed 's/.*"times":\[\([^]]*\)\].*/\1/' "$REF/sx/$n.json")
+  if [ -n "$SAME" ]; then t=$(echo "$t" | awk -F, '{for(i=1;i<=NF;i++) printf "%s%.9f,%.9f", (i>1?",":""), $i, $i+1/30}')
+    for k in f g; do timeout 280 nice -n 5 "$APP" "$(grep "^$n " "$REF/list.txt" | cut -d' ' -f2-)" --at "$t" $([ $k = f ] || echo --full) --out "$d/$k" > "$d/log" 2>&1 || echo "$n ended badly" >&2; done
+    for k in 0 1 2 3 4 5 6 7; do cmp -s "$d/f-$k.ppm" "$d/g-$k.ppm" && o="$o 1" || o="$o 0"; done; rm -rf "$d"; echo "$o"; return
+  fi
+  timeout 280 nice -n 5 "$APP" "$(grep "^$n " "$REF/list.txt" | cut -d' ' -f2-)" --at "$t" --out "$d/f" > "$d/log" 2>&1 || echo "$n ended badly: $(tail -1 "$d/log" | cut -c1-200)" >&2
+  for k in $(seq 0 $(echo "$t" | tr -cd , | wc -c)); do
+    s=$(ffmpeg -v error -i "$d/f-$k.ppm" -i "$REF/sx/$n-r$k.png" -lavfi "[0]format=rgb24[a];[1]format=rgb24[b];[a][b]ssim=f=-" -f null - 2>/dev/null | grep -o 'All:[0-9.]*' | cut -c5-); o="$o ${s:-0}"
+  done; rm -rf "$d"; echo "$o"
+}
+export -f one
+[ "$1" = --read ] || if [ $# -gt 0 ]; then printf '%s\n' "$@"; else cat "$REF/names.txt"; fi | slot score 1 xargs -P "${JOBS:-3}" -I{} bash -c 'one {}' | sort > out/score.txt
+python3 -I - out/$read.txt "$([ -n "$SAME" ] && echo /dev/null || echo tests/score.txt)" <<'P'
+import sys
+def read(p):
+    try: return {w[0]: [float(x) for x in w[1:]] for w in map(str.split, open(p)) if len(w) > 1}
+    except FileNotFoundError: return {}
+now, was = read(sys.argv[1]), read(sys.argv[2]); every = [(v, n, k) for n, r in now.items() for k, v in enumerate(r)]
+for n in sorted(now):
+    a, b = was.get(n), now[n]
+    if a and max(abs(x - y) for x, y in zip(a, b)) >= .0003: print(n[:32].ljust(32), ' '.join('%.4f' % x for x in a), '->', ' '.join('%.4f' % x for x in b))
+if every: print(len(now), 'productions,', sum(v >= .99 for v, *_ in every), 'of', len(every), 'pictures at 0.99 or more, mean %.6f, lowest %.4f %s f%d' % (sum(v for v, *_ in every) / len(every), *min(every)))
+P

@@ -1,0 +1,29 @@
+namespace kilat.dom
+
+/// Answers what gl/webgl.js asks for canvas `n`: 0 the list of calls, 1 make or resize, 2 run a buffer, 3 show the picture, 4 drop.
+pub fn Page.webgl(mut p: Page, n: u32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, kilat.js.Vm, kilat.media.Pipe, kilat.gl.Gl } {
+    let what = kilat.js.num(2)
+    if what == 0.0 { kilat.js.Vm.reply_str(kilat.gl.calls()); return }
+    if what == 1.0 { kilat.js.Vm.reply_num(if kilat.gl.make(n, kilat.js.num(3).to_u32(), kilat.js.num(4).to_u32(), kilat.js.num(5).to_u32()) { 1.0 } else { 0.0 }); return }
+    if what == 2.0 {
+        let calls = kilat.js.bytes(3)
+        let from = kilat.js.num(4).to_u32()
+        let id = if from == 0 { NONE } else { p.picture_of(from) }
+        if from != 0 && p.canvases.get_view(from) is .Some(c) { id = c.image }
+        let out: Vec<u8> = if id == NONE { kilat.gl.run(n, calls, [], 0, 0) } else { let img = p.paint.raster.image(id); kilat.gl.run(n, calls, img.px, img.w, img.h) }
+        kilat.js.Vm.reply_bytes(out)
+        return
+    }
+    if what == 4.0 { kilat.gl.drop(n); return }
+    if kilat.gl.fresh(n) {
+        let (id, w, h) = (NONE, 0u32, 0u32)
+        if p.canvases.get_view(n) is .Some(c) { id = c.image; w = c.w; h = c.h }
+        if id != NONE {
+            let px: Vec<u8> = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0)
+            kilat.gl.read(n, mut px)
+            p.paint.redo(id, true)
+            p.paint.raster.set_image(id, kilat.gfx.Image { w, h, px })
+        }
+    }
+    if kilat.js.num(3) == 1.0 { kilat.gl.end(n) }
+}

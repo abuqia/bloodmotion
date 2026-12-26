@@ -1,0 +1,215 @@
+/// 64 bit keys of drawing content: equal keys mean equal pixels.
+namespace kilat.gfx
+
+@inline(always) @overflow(wrap) fn mix(h: u64, v: u64) -> u64 { ((h ^ (v * 0x9e3779b97f4a7c15)).rotate_left(29)) * 0xbf58476d1ce4e5b9 }
+@inline(always) fn mixf(h: u64, v: f32) -> u64 { mix(h, std.f32.to_bits(v).to_u64()) }
+@inline(always) fn mix2(h: u64, a: f32, b: f32) -> u64 { mix(h, std.f32.to_bits(a).to_u64() | (std.f32.to_bits(b).to_u64() << 32)) }
+fn mixb(h: u64, v: bool) -> u64 { mix(h, if v { 1 } else { 2 }) }
+fn mix_floats_of(h: u64, v: [f32]) -> u64 {
+    let k = mix(h, v.len())
+    let i: u64 = 0
+    while i + 2 <= v.len() {
+        k = mix2(k, v[i], v[i + 1])
+        i += 2
+    }
+    if i < v.len() { mixf(k, v[i]) } else { k }
+}
+fn mix_mat(h: u64, m: kilat.geom.Mat) -> u64 { mixf(mix2(mix2(mix2(mix2(h, m.a, m.b), m.c, m.d), m.e, m.f), m.g, m.h), m.i) }
+/// The map of a shape to the last bit: a picture that moves by a five thousandth of a pixel can still show in one row. Zeros count as equal.
+fn mix_place(h: u64, m: kilat.geom.Mat) -> u64 { mixf(mix2(mix2(mix2(mix2(h, m.a + 0.0, m.b + 0.0), m.c + 0.0, m.d + 0.0), m.e + 0.0, m.f + 0.0), m.g + 0.0, m.h + 0.0), m.i) }
+/// A map behind a lens comes out of a product with its inverse. It is rounded, and drawn as rounded, so that content which only moved keeps its key.
+fn coarse_mat(m: kilat.geom.Mat) -> kilat.geom.Mat {
+    if !kilat.geom.Mat.affine(m) { return m }
+    kilat.geom.Mat { a: rough(m.a, 1048576.0), b: rough(m.b, 1048576.0), c: rough(m.c, 1048576.0), d: rough(m.d, 1048576.0), e: rough(m.e, 1024.0), f: rough(m.f, 1024.0), ..m }
+}
+/// `v` on a grid of 1 / `steps`, never negative zero.
+fn rough(v: f32, steps: f32) -> f32 { std.f32.floor(v * steps + 0.5) / steps + 0.0 }
+fn mix_box(h: u64, b: RRect) -> u64 { mix2(mix2(mix2(mix2(mix2(mix2(h, b.x, b.y), b.w, b.h), b.tlx, b.tly), b.trx, b.try_), b.brx, b.bry), b.blx, b.bly) }
+fn mix_color(h: u64, c: Color) -> u64 { mix2(mix2(h, c.r, c.g), c.b, c.a) }
+fn mix_path(h: u64, p: kilat.geom.Path) -> u64 {
+    let k = mix(h, p.verbs.len())
+    for v in p.verbs { k = mix(k, v.to_u64()) }
+    mix_floats_of(mix_floats_of(k, p.pts), p.ws)
+}
+fn mix_area(h: u64, a: Area) -> u64 { mix(mix(h, a.x0.to_u32().to_u64() | (a.y0.to_u32().to_u64() << 32)), a.x1.to_u32().to_u64() | (a.y1.to_u32().to_u64() << 32)) }
+
+fn Spread.num(s: Spread) -> u64 {
+    match s {
+        .Pad => 0
+        .Repeat => 1
+        .Reflect => 2
+    }
+}
+fn Blend.num(b: Blend) -> u64 {
+    match b {
+        .Over => 0
+        .Multiply => 1
+        .Screen => 2
+        .Overlay => 3
+        .Darken => 4
+        .Lighten => 5
+        .ColorDodge => 6
+        .ColorBurn => 7
+        .HardLight => 8
+        .SoftLight => 9
+        .Difference => 10
+        .Exclusion => 11
+        .Hue => 12
+        .Saturation => 13
+        .Color => 14
+        .Luminosity => 15
+        .Plus => 16
+        .Copy => 17
+        .DstIn => 18
+        .DstOut => 19
+        .DstOver => 20
+        .DstAtop => 21
+        .SrcIn => 22
+        .SrcOut => 23
+        .SrcAtop => 24
+        .Xor => 25
+    }
+}
+fn mix_stops(h: u64, stops: [Stop], spread: Spread, premul: bool) -> u64 {
+    let k = mixb(mix(mix(h, stops.len()), spread.num()), premul)
+    for s in stops { k = mix_color(mixf(k, s.at), s.color) }
+    k
+}
+fn mix_paint(h: u64, p: Paint, pics: [Pic]) -> u64 {
+    match p {
+        .Solid { color } => mix_color(mix(h, 1), color)
+        .Linear { x0, y0, x1, y1, stops, spread, premul, mat } => mix_mat(mix_stops(mix2(mix2(mix(h, 2), x0, y0), x1, y1), stops, spread, premul), mat)
+        .Radial { fx, fy, fr, cx, cy, r, stops, spread, premul, mat } => mix_mat(mix_stops(mix2(mix2(mix2(mix(h, 3), fx, fy), fr, cx), cy, r), stops, spread, premul), mat)
+        .Conic { cx, cy, from, stops, spread, premul, mat } => mix_mat(mix_stops(mixf(mix2(mix(h, 4), cx, cy), from), stops, spread, premul), mat)
+        .Pattern { image, repeat_x, repeat_y, smooth, alpha, mat, drawn } => mix_mat(mixf(mixb(mixb(mixb(mixb(mix_pic(mix(h, 5), image, pics), repeat_x), repeat_y), smooth), drawn), alpha), mat)
+    }
+}
+fn mix_pic(h: u64, id: u32, pics: [Pic]) -> u64 { mix(h, if id.to_u64() < pics.len() { pics[id.to_u64()].version } else { 0 }) }
+/// One number for bytes. Each of 32 lanes goes through steps that can be undone, so a single changed word never gets lost.
+@overflow(wrap) fn mix_bytes(h: u64, v: [u8]) -> u64 {
+    let (a, b, c, d) = (w32(1), w32(2), w32(3), w32(4))
+    let by = w32(0x9e3779b1)
+    let i: u64 = 0
+    while i + 128 <= v.len() {
+        a = (a ^ std.simd.u32x8.load(v, i)) * by
+        b = (b ^ std.simd.u32x8.load(v, i + 32)) * by
+        c = (c ^ std.simd.u32x8.load(v, i + 64)) * by
+        d = (d ^ std.simd.u32x8.load(v, i + 96)) * by
+        a = a ^ (a >> w32(15)); b = b ^ (b >> w32(15)); c = c ^ (c >> w32(15)); d = d ^ (d >> w32(15))
+        i += 128
+    }
+    let k = mix(h, v.len())
+    for q in [a, b, c, d] { let l = std.simd.u32x8.to_array(q); for n in 0..4u64 { k = mix(k, l[n * 2].to_u64() | (l[n * 2 + 1].to_u64() << 32)) } }
+    while i + 4 <= v.len() { k = mix(k, std.bytes.load_u32_le(v, i).to_u64()); i += 4 }
+    while i < v.len() { k = mix(k, v[i].to_u64()); i += 1 }
+    k
+}
+/// Stands for finished pixels.
+pub fn sum_of(px: [u8]) -> u64 { mix_bytes(7, px) }
+/// What an empty picture shows.
+fn blank_key(w: u32, h: u32) -> u64 { mix(mix(18, w.to_u64()), h.to_u64()) }
+
+fn mix_filter(h: u64, op: FilterOp, pics: [Pic]) -> u64 {
+    match op {
+        .Blur { sx, sy } => mix2(mix(h, 1), sx, sy)
+        .Matrix { m } => mix_floats_of(mix(h, 2), m)
+        .Offset { dx, dy } => mix2(mix(h, 3), dx, dy)
+        .Flood { color } => mix_color(mix(h, 4), color)
+        .DropShadow { dx, dy, sx, sy, color } => mix_color(mix2(mix2(mix(h, 5), dx, dy), sx, sy), color)
+        .Mix { blend } => mix(mix(h, 6), blend.num())
+        .Arithmetic { k1, k2, k3, k4 } => mix2(mix2(mix(h, 7), k1, k2), k3, k4)
+        .Merge { more } => {
+            let k = mix(h, 8)
+            for i in more { k = mix(k, i.to_u32().to_u64()) }
+            k
+        }
+        .Table { lut } => mix(mix(h, 9), std.hash.fnv1a(lut))
+        .Turbulence { fx, fy, octaves, seed, fractal, stitch } => mixb(mixb(mix(mixf(mix2(mix(h, 10), fx, fy), seed), octaves.to_u64()), fractal), stitch)
+        .Displace { scale, x, y } => mix(mix(mixf(mix(h, 11), scale), x.to_u64()), y.to_u64())
+        .Morph { rx, ry, dilate } => mixb(mix2(mix(h, 12), rx, ry), dilate)
+        .Convolve { w, h: tall, k, bias, tx, ty, edge, keep } => mixb(mix(mix(mix(mixf(mix_floats_of(mix(mix(mix(h, 16), w.to_u64()), tall.to_u64()), k), bias), tx.to_u32().to_u64()), ty.to_u32().to_u64()), edge.to_u64()), keep)
+        .Tile { x, y, w, h: tall } => mix2(mix2(mix(h, 13), x, y), w, tall)
+        .Light { from, shine, depth, k, color } => {
+            let q = mix_color(mix2(mix(h, 15), depth, k), color)
+            q = match shine { .Diffuse => mix(q, 1), .Specular { power } => mixf(mix(q, 2), power) }
+            match from {
+                .Far { x, y, z } => mixf(mix2(mix(q, 1), x, y), z)
+                .Point { x, y, z } => mixf(mix2(mix(q, 2), x, y), z)
+                .Spot { x, y, z, dx, dy, dz, fall, cone } => mix2(mix2(mix2(mix2(mix(q, 3), x, y), z, dx), dy, dz), fall, cone)
+            }
+        }
+        .Image { image, x, y, w, h: tall } => mix2(mix2(mix_pic(mix(h, 14), image, pics), x, y), w, tall)
+    }
+}
+fn mix_nodes(h: u64, nodes: [FilterNode], pics: [Pic]) -> u64 {
+    let k = mix(h, nodes.len())
+    for n in nodes {
+        k = mix(mix(mix_filter(k, n.op, pics), n.a.to_u32().to_u64()), n.b.to_u32().to_u64())
+        k = mix_floats_of(mixb(k, n.linear), n.crop)
+    }
+    k
+}
+
+/// A map put before every map of a scene. `same` when it changes nothing.
+@derive(Copy)
+struct Lens { mat: kilat.geom.Mat, same: bool }
+fn Lens.none() -> Lens { Lens { mat: kilat.geom.Mat.id(), same: true } }
+fn Lens.of(l: Lens, m: kilat.geom.Mat) -> kilat.geom.Mat { if l.same { m } else { coarse_mat(kilat.geom.Mat.mul(l.mat, m)) } }
+
+/// The content of one drawing step.
+fn op_key(op: Op, lens: Lens, s: Store) -> u64 {
+    let pics = s.pics
+    match op {
+        .Fill { path, even_odd, mat, paint, blend } => mix(mix_paint(mix_place(mixb(mix_path(1, path), even_odd), lens.of(mat)), paint, pics), blend.num())
+        .Line { path, stroke, mat, paint, blend } => {
+            let s = mix_floats_of(mixf(mix2(mix(mix_path(2, path), join_num(stroke.join) * 4 + cap_num(stroke.cap)), stroke.width, stroke.miter), stroke.dash_offset), stroke.dash)
+            mix(mix_paint(mix_place(s, lens.of(mat)), paint, pics), blend.num())
+        }
+        .Box { rect, mat, paint } => mix_paint(mix_place(mix_box(3, rect), lens.of(mat)), paint, pics)
+        .Ring { outer, inner, mat, paint } => mix_paint(mix_place(mix_box(mix_box(4, outer), inner), lens.of(mat)), paint, pics)
+        .Text { glyphs, scale, mat, paint } => {
+            let k = mixf(mix(5, glyphs.len()), scale)
+            for g in glyphs { k = mix2(mix(k, if g.outline.to_u64() < s.outlines.len() { s.outlines[g.outline.to_u64()].key } else { 0 }), g.x, g.y) }
+            mix_paint(mix_place(k, lens.of(mat)), paint, pics)
+        }
+        .Picture { image, sx, sy, sw, sh, to, smooth, alpha, mat, blend, hard } => {
+            let k = mix_box(mix2(mix2(mix_pic(6, image, pics), sx, sy), sw, sh), to)
+            mix(mix_place(mixf(mixb(mixb(k, smooth), hard), alpha), lens.of(mat)), blend.num())
+        }
+        .Shadow { rect, hole, sigma, inset, color, mat } => mix_place(mix_color(mixb(mixf(mix_box(mix_box(7, rect), hole), sigma), inset), color), lens.of(mat))
+        .Clip { path, even_odd, mat, crisp } => mix_place(mixb(mixb(mix_path(8, path), even_odd), crisp), lens.of(mat))
+        .ClipBox { rect, mat } => mix_place(mix_box(9, rect), lens.of(mat))
+        .Push { layer } => {
+            let k = mixb(mix_place(mix(mixf(10, layer.opacity), layer.blend.num()), lens.of(layer.mat)), layer.luma != layer.sheet)
+            mix_box(mix_nodes(mix_nodes(k, layer.filter, pics), layer.backdrop, pics), layer.within)
+        }
+        .Pop => 11
+    }
+}
+fn cap_num(c: Cap) -> u64 {
+    match c {
+        .Butt => 0
+        .Round => 1
+        .Square => 2
+    }
+}
+fn join_num(j: Join) -> u64 {
+    match j {
+        .Miter => 0
+        .Round => 1
+        .Bevel => 2
+    }
+}
+fn mix_keys(h: u64, keys: [u64]) -> u64 {
+    let k = mix(h, keys.len())
+    for v in keys { k = mix(k, v) }
+    k
+}
+test "a picture that moves by less than anybody sees still gets another key" {
+    let s = Store.new()
+    let at = test_card(539.5202)
+    assert op_key(at, Lens.none(), s) != op_key(test_card(539.52), Lens.none(), s)
+    let (a, b) = (kilat.geom.Mat { e: -100.0, f: -200.3 }, kilat.geom.Mat { e: -100.0, f: -200.30001 })
+    assert op_key(test_card(539.52), Lens { mat: a, same: false }, s) == op_key(test_card(539.52), Lens { mat: b, same: false }, s)
+}
+fn test_card(y: f32) -> Op { .Box { rect: RRect { x: 0.0, y: 0.0, w: 210.0, h: 540.0 }, mat: kilat.geom.Mat { a: 1.04, d: 1.04, e: 737.6, f: y }, paint: .Solid { color: Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } } } }

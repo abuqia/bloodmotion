@@ -1,0 +1,207 @@
+namespace kilat.font
+
+/// A position on a design axis in user units, for example `wght` 700.
+pub struct Coord {
+    pub tag: str
+    pub value: f32
+}
+
+/// A variation position, with the advances, shaping plans and scratch space that belong to it.
+pub struct Inst {
+    /// One 2.14 value per axis. Empty at the default position.
+    coords: Vec<i32>
+    /// How much each region of the HVAR and GDEF stores counts here.
+    hvar: Vec<f32>
+    gdef: Vec<f32>
+    mvar: Vec<f32>
+    /// Font units by glyph, `UNKNOWN` until asked for.
+    advances: Vec<i32>
+    plans: Vec<Plan>
+    run: Run
+}
+priv const UNKNOWN: i32 = -2147483648
+
+priv fn read_axes(d: [u8], t: Span) -> Vec<Axis> {
+    let out: Vec<Axis> = []
+    let first = t.at + be16(d, t.at + 4)
+    let size = be16(d, t.at + 10)
+    if !t.has() || size < 20 { return out }
+    for i in 0..fit(d, first, be16(d, t.at + 8), size) {
+        let row = first + i * size
+        let min = fixed(d, row + 4)
+        let def = std.f32.max(fixed(d, row + 8), min)
+        out.push(Axis { tag: tag_name(be32(d, row)), min, def, max: std.f32.max(fixed(d, row + 12), def) })
+    }
+    out
+}
+
+priv fn fixed(d: [u8], at: u64) -> f32 { (si32(d, at).to_f64() / 65536.0).to_f32() }
+
+/// The face at the given axis values. Values are clamped to their axes, and axes left out stay at their default.
+pub fn Font.at(f: Font, coords: [Coord]) -> Inst {
+    let pos: Vec<i32> = []
+    let moved = false
+    for k in 0..f.axes.len() {
+        let v = f.axis_position(k, coords)
+        if v != 0 { moved = true }
+        pos.push(v)
+    }
+    if !moved { pos.clear() }
+    let d: [u8] = f.data
+    let hvar = region_scalars(d, link32(d, f.t.hvar.at, f.t.hvar.at + 4), pos)
+    let mvar = region_scalars(d, link16(d, f.t.mvar.at, f.t.mvar.at + 10), pos)
+    let gdef = region_scalars(d, f.gdef_store(), pos)
+    let advances = Vec.filled<i32>(f.glyphs, UNKNOWN)
+    Inst { coords: pos, hvar, gdef, mvar, advances, plans: [], run: Run.new() }
+}
+
+/// The normalised 2.14 position on axis `k`, `avar` applied.
+fn Font.axis_position(f: Font, k: u64, coords: [Coord]) -> i32 {
+    let a: view Axis = f.axes[k]
+    let v = a.def
+    for c in coords {
+        if c.tag == a.tag { v = std.f32.clamp(c.value, a.min, a.max) }
+    }
+    let n: f64 = 0.0
+    if v < a.def { n = (v.to_f64() - a.def.to_f64()) / (a.def.to_f64() - a.min.to_f64()) }
+    if v > a.def { n = (v.to_f64() - a.def.to_f64()) / (a.max.to_f64() - a.def.to_f64()) }
+    let fine = round_half_up(n * 65536.0) / 4.0
+    round_half_up(f.avar_map(k, round_half_up(fine))).to_i32()
+}
+
+priv fn round_half_up(x: f64) -> f64 { std.f64.floor(x + 0.5) }
+
+fn Font.avar_map(f: Font, k: u64, v: f64) -> f64 {
+    let d: [u8] = f.data
+    let t = f.t.avar
+    if !t.has() || k >= be16(d, t.at + 6) { return v }
+    let at = t.at + 8
+    for _ in 0..k { at += 2 + be16(d, at) * 4 }
+    let count = fit(d, at + 2, be16(d, at), 4)
+    for i in 1..count {
+        let row = at + 2 + i * 4
+        let from = si16(d, row).to_f64()
+        if v > from { continue }
+        let from0 = si16(d, row - 4).to_f64()
+        let to0 = si16(d, row - 2).to_f64()
+        if from <= from0 { return to0 }
+        return to0 + (si16(d, row + 2).to_f64() - to0) * (v - from0) / (from - from0)
+    }
+    v
+}
+
+/// How far one axis lets a region count, from 0 to 1.
+@inline
+priv fn axis_scalar(v: i32, start: i32, peak: i32, end: i32) -> f32 {
+    if peak == 0 || v == peak { return 1.0 }
+    if start > peak || peak > end || (start < 0 && end > 0) { return 1.0 }
+    if v <= start || v >= end { return 0.0 }
+    if v < peak { (v - start).to_f32() / (peak - start).to_f32() } else { (end - v).to_f32() / (end - peak).to_f32() }
+}
+
+/// The scalar of every region of the ItemVariationStore at `store`. Empty at the default position.
+priv fn region_scalars(d: [u8], store: u64, coords: [i32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if store == 0 || coords.len() == 0 { return out }
+    let list = link32(d, store, store + 2)
+    let axes = be16(d, list)
+    if list == 0 || axes == 0 { return out }
+    for r in 0..fit(d, list + 4, be16(d, list + 2), axes * 6) {
+        let k: f32 = 1.0
+        for a in 0..std.num.min(axes, coords.len()) {
+            let at = list + 4 + (r * axes + a) * 6
+            k *= axis_scalar(coords[a], si16(d, at), si16(d, at + 2), si16(d, at + 4))
+            if k == 0.0 { break }
+        }
+        out.push(k)
+    }
+    out
+}
+
+/// One value's delta from an ItemVariationStore, given its regions' `scalars`.
+priv fn store_delta(d: [u8], store: u64, scalars: [f32], outer: u64, inner: u64) -> f32 {
+    if scalars.len() == 0 || outer >= be16(d, store + 6) { return 0.0 }
+    let sub = link32(d, store, store + 8 + outer * 4)
+    if sub == 0 || inner >= be16(d, sub) { return 0.0 }
+    let words = be16(d, sub + 2)
+    let long = words & 0x8000 != 0
+    let wide = words & 0x7FFF
+    let regions = fit(d, sub + 6, be16(d, sub + 4), 2)
+    let small: u64 = if long { 2 } else { 1 }
+    if wide > regions { return 0.0 }
+    let row = sub + 6 + regions * 2 + inner * (regions + wide) * small
+    let sum: f32 = 0.0
+    for r in 0..regions {
+        let area = be16(d, sub + 6 + r * 2)
+        if area >= scalars.len() || scalars[area] == 0.0 { continue }
+        let at = row + (r + std.num.min(r, wide)) * small
+        sum += scalars[area] * store_value(d, at, long, r < wide).to_f32()
+    }
+    sum
+}
+@inline
+priv fn store_value(d: [u8], at: u64, long: bool, wide: bool) -> i32 {
+    if long && wide { return si32(d, at) }
+    if long || wide { si16(d, at) } else { si8(d, at) }
+}
+
+fn Font.metric_delta(f: Font, i: Inst, name: str) -> f32 {
+    let d: [u8] = f.data
+    let t = f.t.mvar
+    if i.mvar.len() == 0 { return 0.0 }
+    let size = be16(d, t.at + 6)
+    let want = tag(name)
+    for r in 0..fit(d, t.at + 12, be16(d, t.at + 8), std.num.max(size, 8)) {
+        let row = t.at + 12 + r * size
+        if be32(d, row) == want {
+            return store_delta(d, link16(d, t.at, t.at + 10), i.mvar, be16(d, row + 4), be16(d, row + 6))
+        }
+    }
+    0.0
+}
+
+/// A glyph's advance in ems.
+pub fn Font.advance(f: Font, mut i: Inst, glyph: u32) -> f32 { f.advance_units(mut i.advances, i.coords, i.hvar, glyph) / f.units }
+
+/// A glyph's advance in whole font units, which is how both Skia and HarfBuzz round a varied advance.
+fn Font.advance_units(f: Font, mut cache: Vec<i32>, coords: [i32], hvar: [f32], glyph: u32) -> f32 {
+    if glyph >= cache.len() { return 0.0 }
+    if cache[glyph] == UNKNOWN {
+        let delta = f.advance_delta(coords, hvar, glyph.to_u64())
+        cache[glyph] = f.plain_advance(glyph.to_u64()) + round_half_up(delta.to_f64()).to_i32()
+    }
+    cache[glyph].to_f32()
+}
+
+fn Font.plain_advance(f: Font, glyph: u64) -> i32 {
+    if f.hmetrics == 0 { return 0 }
+    be16(f.data, f.t.hmtx.at + std.num.min(glyph, f.hmetrics - 1) * 4).to_i32()
+}
+fn Font.side_bearing(f: Font, glyph: u64) -> i32 {
+    if glyph < f.hmetrics { return si16(f.data, f.t.hmtx.at + glyph * 4 + 2) }
+    si16(f.data, f.t.hmtx.at + f.hmetrics * 4 + (glyph - f.hmetrics) * 2)
+}
+
+fn Font.advance_delta(f: Font, coords: [i32], hvar: [f32], glyph: u64) -> f32 {
+    if coords.len() == 0 { return 0.0 }
+    let d: [u8] = f.data
+    let t = f.t.hvar.at
+    if !f.t.hvar.has() { return f.gvar_advance_delta(coords, glyph) }
+    let (outer, inner) = store_index(d, link32(d, t, t + 8), glyph)
+    store_delta(d, link32(d, t, t + 4), hvar, outer, inner)
+}
+
+/// Looks a glyph up in a DeltaSetIndexMap. Without a map the glyph id is the inner index.
+priv fn store_index(d: [u8], map: u64, glyph: u64) -> (u64, u64) {
+    if map == 0 { return (0, glyph) }
+    let entry = be8(d, map + 1)
+    let wide = be8(d, map) == 1
+    let count = if wide { be32(d, map + 2) } else { be16(d, map + 2) }
+    if count == 0 { return (0, glyph) }
+    let size = ((entry >> 4) & 3) + 1
+    let at = map + if wide { 6 } else { 4 } + std.num.min(glyph, count - 1) * size
+    let v: u64 = 0
+    for k in 0..size { v = (v << 8) | be8(d, at + k) }
+    let bits = (entry & 15) + 1
+    (v >> bits, v & ((1u64 << bits) - 1))
+}

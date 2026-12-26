@@ -1,0 +1,421 @@
+/// Exact-area coverage of filled shapes, one region at a time.
+namespace kilat.gfx
+
+/// Part of a row with one coverage, or with its own coverage per pixel in `Cover.mask` when `v` is `MASK`.
+@derive(Copy, Eq)
+struct Run { x0: i32, x1: i32, v: u32 }
+priv const MASK: u32 = 256
+
+/// The coverage of a shape over the pixels of `at`: runs row by row, gaps are empty.
+struct Cover { at: Area, stride: u64, rows: Vec<u32>, runs: Vec<Run>, mask: Vec<u8> }
+
+fn Cover.new() -> Cover { Cover { at: NOWHERE, stride: 0, rows: [], runs: [], mask: [] } }
+/// Starts over for a region. Mask bytes stay stale because only runs give them meaning.
+fn Cover.reset(mut c: Cover, at: Area) {
+    c.at = at
+    c.stride = (at.w() + 7) / 8 * 8
+    c.rows.clear()
+    c.runs.clear()
+    let need = c.stride * at.h() + PAD
+    if c.mask.len() < need { c.mask.resize_u8(need, 0) }
+}
+fn Cover.start_row(mut c: Cover) { c.rows.push(c.runs.len().to_u32()) }
+fn Cover.add(mut c: Cover, x0: i32, x1: i32, v: u32) {
+    if v == 0 || x0 >= x1 { return }
+    let n = c.runs.len()
+    if n > c.rows[c.rows.len() - 1].to_u64() {
+        let last = c.runs[n - 1]
+        if last.x1 == x0 && last.v == v {
+            c.runs[n - 1] = Run { x0: last.x0, x1, v }
+            return
+        }
+    }
+    c.runs.push(Run { x0, x1, v })
+}
+/// The runs of row `y` as a range of `runs`.
+fn Cover.row(c: Cover, y: i32) -> (u64, u64) {
+    let i = (y - c.at.y0).to_u64()
+    let to = if i + 1 < c.rows.len() { c.rows[i + 1].to_u64() } else { c.runs.len() }
+    (c.rows[i].to_u64(), to)
+}
+/// Where the mask byte of a pixel is.
+@inline fn Cover.byte(c: Cover, x: i32, y: i32) -> u64 { (y - c.at.y0).to_u64() * c.stride + (x - c.at.x0).to_u64() }
+/// Whether every pixel of `part` is covered in full.
+fn Cover.whole(c: Cover, part: Area) -> bool {
+    for y in part.y0..part.y1 {
+        let (i, e) = c.row(y)
+        let held = false
+        for k in i..e { if c.runs[k].v == 255 && c.runs[k].x0 <= part.x0 && c.runs[k].x1 >= part.x1 { held = true } }
+        if !held { return false }
+    }
+    true
+}
+
+/// The same, but counts pixel by pixel.
+fn Cover.full(c: Cover, part: Area) -> bool {
+    for y in part.y0..part.y1 {
+        let (i, e) = c.row(y)
+        let x = part.x0
+        for k in i..e {
+            let q = c.runs[k]
+            if q.x1 <= x || q.x0 > x { continue }
+            let to = std.num.min(q.x1, part.x1)
+            if q.v == MASK { for j in x..to { if c.mask[c.byte(j, y)] != 255 { return false } } } else if q.v != 255 { return false }
+            x = to
+        }
+        if x < part.x1 { return false }
+    }
+    true
+}
+
+/// Signed area per pixel, with a bit per block of 8 pixels that holds any. All zero between uses.
+struct Accum { stride: u64, words: u64, area: Vec<f32>, touched: Vec<u64>, walk: Rower }
+fn Accum.new() -> Accum { Accum { stride: 0, words: 0, area: [], touched: [], walk: Rower.new() } }
+fn Accum.reset(mut a: Accum, w: u64, h: u64) {
+    a.stride = (w + 7) / 8 * 8 + 8
+    a.words = a.stride / 512 + 1
+    if a.area.len() < a.stride * h { a.area = Vec.filled<f32>(a.stride * h, 0.0) }
+    if a.touched.len() < a.words * h { a.touched = Vec.filled<u64>(a.words * h, 0) }
+}
+@inline(always) fn Accum.put(mut a: Accum, row: u64, x: u64, v: f32) { a.area[row * a.stride + x] += v }
+@inline(always) fn Accum.touch(mut a: Accum, row: u64, x0: u64, x1: u64) {
+    for b in x0 / 8..=x1 / 8 { a.touched[row * a.words + b / 64] |= 1 << (b % 64) }
+}
+
+/// Adds the edge piece from (x0, _) to (x1, _) that spans `d` of row `row`, with 0 <= x <= width.
+@inline fn Accum.piece(mut a: Accum, row: u64, x0: f32, x1: f32, d: f32) {
+    let l = std.f32.min(x0, x1)
+    let r = std.f32.max(x0, x1)
+    let i = l.to_u64()
+    let lf = i.to_f32()
+    let j = std.f32.ceil(r).to_u64()
+    a.touch(row, i, std.num.max(i + 1, j))
+    if j <= i + 1 {
+        let m = d * ((l + r) * 0.5 - lf)
+        a.put(row, i, d - m)
+        a.put(row, i + 1, m)
+        return
+    }
+    let s = 1.0 / (r - l)
+    let f = l - lf
+    let g = 1.0 - f
+    let a0 = 0.5 * s * g * g
+    let e = r - j.to_f32() + 1.0
+    let am = 0.5 * s * e * e
+    a.put(row, i, d * a0)
+    if j == i + 2 { a.put(row, i + 1, d * (1.0 - a0 - am)) } else {
+        let a1 = s * (1.5 - f)
+        a.put(row, i + 1, d * (a1 - a0))
+        for x in i + 2..j - 1 { a.put(row, x, d * s) }
+        a.put(row, j - 1, d * (1.0 - a1 - (j - i - 3).to_f32() * s - am))
+    }
+    a.put(row, j, d * am)
+}
+
+/// One row of an edge. Parts left of the region count in full at its first column, parts right of it not at all.
+@inline fn Accum.slab(mut a: Accum, row: u64, x0: f32, x1: f32, d: f32, w: f32) {
+    if x0 >= 0.0 && x1 >= 0.0 && x0 <= w && x1 <= w {
+        a.piece(row, x0, x1, d)
+        return
+    }
+    if x0 >= w && x1 >= w { return }
+    if x0 <= 0.0 && x1 <= 0.0 {
+        a.piece(row, 0.0, 0.0, d)
+        return
+    }
+    let k = d / (x1 - x0)
+    let l = std.f32.max(0.0, std.f32.min(x0, x1))
+    let r = std.f32.min(w, std.f32.max(x0, x1))
+    a.piece(row, l, r, std.f32.abs(k) * (r - l) * sign(d))
+    let out = l - std.f32.min(x0, x1)
+    if out > 0.0 { a.piece(row, 0.0, 0.0, std.f32.abs(k) * out * sign(d)) }
+}
+@inline fn sign(x: f32) -> f32 { if x < 0.0 { -1.0 } else { 1.0 } }
+
+fn Accum.edge(mut a: Accum, s: Seg, at: Area) {
+    let down = s.y1 > s.y0
+    let dir: f32 = if down { 1.0 } else { -1.0 }
+    let ox = at.x0.to_f32()
+    let oy = at.y0.to_f32()
+    let tx = (if down { s.x0 } else { s.x1 }) - ox
+    let ty = (if down { s.y0 } else { s.y1 }) - oy
+    let bx = (if down { s.x1 } else { s.x0 }) - ox
+    let by = (if down { s.y1 } else { s.y0 }) - oy
+    let h = (at.y1 - at.y0).to_f32()
+    if ty >= h || by <= 0.0 { return }
+    let w = (at.x1 - at.x0).to_f32()
+    let slope = (bx - tx) / (by - ty)
+    let y = std.f32.max(ty, 0.0)
+    let end = std.f32.min(by, h)
+    let x = if y > ty { tx + (y - ty) * slope } else { tx }
+    let row = y.to_u64()
+    while y < end {
+        let next = std.f32.min(end, (row + 1).to_f32())
+        let nx = if next == by { bx } else { tx + (next - ty) * slope }
+        a.slab(row, x, nx, (next - y) * dir, w)
+        x = nx
+        y = next
+        row += 1
+    }
+}
+
+/// Coverage of a winding sum, 0 to 255.
+@inline(always) fn wind8(s: simd<f32, 8>, even_odd: bool) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0)
+    let a = std.simd.f32x8.abs(s)
+    if !even_odd { return std.simd.f32x8.min(a, one) * std.simd.f32x8.splat(255.0) }
+    let v: [f32; 8] = std.simd.f32x8.to_array(a * std.simd.f32x8.splat(0.5))
+    let half = std.simd.f32x8.from_array([floor1(v[0]), floor1(v[1]), floor1(v[2]), floor1(v[3]), floor1(v[4]), floor1(v[5]), floor1(v[6]), floor1(v[7])])
+    let m = a - (half + half)
+    (one - std.simd.f32x8.abs(m - one)) * std.simd.f32x8.splat(255.0)
+}
+@inline(always) fn floor1(x: f32) -> f32 { std.f32.floor(x) }
+
+/// Running sum of 8 areas on top of `base`.
+@inline(always) fn sum8(v: simd<f32, 8>, base: f32) -> simd<f32, 8> {
+    let a = std.simd.f32x8.to_array(v)
+    let s = v + std.simd.f32x8.from_array([0.0, a[0], a[1], a[2], a[3], a[4], a[5], a[6]])
+    let b = std.simd.f32x8.to_array(s)
+    let t = s + std.simd.f32x8.from_array([0.0, 0.0, b[0], b[1], b[2], b[3], b[4], b[5]])
+    let c = std.simd.f32x8.to_array(t)
+    t + std.simd.f32x8.from_array([0.0, 0.0, 0.0, 0.0, c[0], c[1], c[2], c[3]]) + std.simd.f32x8.splat(base)
+}
+fn level(sum: f32, even_odd: bool) -> u32 { std.simd.u32x8.lane(round8(wind8(std.simd.f32x8.splat(sum), even_odd)), 0) }
+
+@inline(always) fn put_mask(mut c: Cover, at: u64, v: simd<u32, 8>) {
+    let m = c.mask.view_of_mut()
+    bytes8(v, mut m, at)
+}
+
+fn Accum.sweep_row(mut a: Accum, row: u64, even_odd: bool, mut c: Cover) {
+    c.start_row()
+    let w = c.at.w()
+    let left = c.at.x0
+    let area = a.area.view_of_mut()
+    let from = row * a.stride
+    let to = row * c.stride
+    let sum: f32 = 0.0
+    let x: u64 = 0
+    for i in 0..a.words {
+        let bits = a.touched[row * a.words + i]
+        a.touched[row * a.words + i] = 0
+        while bits != 0 {
+            let at = (i * 64 + bits.trailing_zeros()) * 8
+            bits &= bits - 1
+            if at > x { c.add(left + x.to_i32(), left + std.num.min(at, w).to_i32(), level(sum, even_odd)) }
+            let s = sum8(std.simd.f32x8.load_slice(area, from + at), sum)
+            std.simd.f32x8.store_slice(std.simd.f32x8.splat(0.0), mut area, from + at)
+            sum = std.simd.f32x8.lane(s, 7)
+            x = at + 8
+            if at < w {
+                put_mask(mut c, to + at, round8(wind8(s, even_odd)))
+                let all = std.bytes.load_u64_le(c.mask, to + at)
+                c.add(left + at.to_i32(), left + std.num.min(x, w).to_i32(), if all == 0 { 0 } else if all == std.u64.MAX { 255 } else { MASK })
+            }
+        }
+    }
+    if x < w { c.add(left + x.to_i32(), c.at.x1, level(sum, even_odd)) }
+}
+
+/// Fills `c` with the coverage of a shape over `at`.
+fn scan(segs: [Seg], even_odd: bool, at: Area, mut a: Accum, mut c: Cover) {
+    a.reset(at.w(), at.h())
+    c.reset(at)
+    for s in segs { a.edge(s, at) }
+    for y in 0..at.h() { a.sweep_row(y, even_odd, mut c) }
+}
+
+/// How much of the pixel [i, i + 1) lies in [l, r).
+fn overlap(i: i32, l: f32, r: f32) -> f32 { clamp01(std.f32.min(r, (i + 1).to_f32()) - std.f32.max(l, i.to_f32())) }
+
+/// The pixels whose centers lie inside the outline, whole.
+fn scan_crisp(segs: [Seg], at: Area, mut c: Cover) {
+    c.reset(at)
+    let hits: Vec<(f32, i32)> = []
+    for y in at.y0..at.y1 {
+        c.start_row()
+        hits.clear()
+        let v = y.to_f32() + 0.5
+        for s in segs {
+            if (s.y0 <= v) == (s.y1 <= v) { continue }
+            let x = s.x0 + (v - s.y0) * (s.x1 - s.x0) / (s.y1 - s.y0)
+            let hit: (f32, i32) = (x, if s.y1 > s.y0 { 1 } else { -1 })
+            let k = hits.len()
+            hits.push(hit)
+            while k > 0 && hits[k - 1].0 > x { hits[k] = hits[k - 1]; k -= 1 }
+            hits[k] = hit
+        }
+        let turns: i32 = 0
+        for k in 0..hits.len() {
+            turns += hits[k].1
+            if turns == 0 || k + 1 == hits.len() { continue }
+            c.add(std.num.max(at.x0, ceil_px(hits[k].0 - 0.5)), std.num.min(at.x1, ceil_px(hits[k + 1].0 - 0.5)), 255)
+        }
+    }
+}
+/// Fills `c` with the coverage of an upright box over `at`.
+fn scan_box(x0: f32, y0: f32, x1: f32, y1: f32, at: Area, mut c: Cover) {
+    c.reset(at)
+    let l = std.num.max(at.x0, floor_px(x0))
+    let r = std.num.min(at.x1, ceil_px(x1))
+    let il = std.num.max(at.x0, ceil_px(x0))
+    let ir = std.num.min(at.x1, floor_px(x1))
+    for y in at.y0..at.y1 {
+        c.start_row()
+        let v = overlap(y, y0, y1)
+        if v <= 0.0 || l >= r { continue }
+        if il > ir {
+            c.add(l, r, byte_of(v * (x1 - x0)))
+            continue
+        }
+        if l < il { c.add(l, il, byte_of(v * overlap(l, x0, x1))) }
+        c.add(il, ir, byte_of(v))
+        if ir < r { c.add(ir, r, byte_of(v * overlap(ir, x0, x1))) }
+    }
+}
+
+@inline(always) @overflow(wrap) fn mul255(a: u32, b: u32) -> u32 {
+    let v = a * b + 128
+    (v + (v >> 8)) >> 8
+}
+@inline(always) @overflow(wrap) fn mul255x8(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> {
+    let v = a * b + w16(128)
+    (v + (v >> w16(8))) >> w16(8)
+}
+
+/// The product of two coverages over `at`, which both of them hold.
+fn cross(a: Cover, b: Cover, at: Area, mut c: Cover) {
+    c.reset(at)
+    for y in at.y0..at.y1 {
+        c.start_row()
+        let (i, ie) = a.row(y)
+        let (j, je) = b.row(y)
+        while i < ie && j < je {
+            let p = a.runs[i]
+            let q = b.runs[j]
+            let from = std.num.max(at.x0, std.num.max(p.x0, q.x0))
+            let to = std.num.min(at.x1, std.num.min(p.x1, q.x1))
+            if from < to { cross_run(a, b, p.v, q.v, y, from, to, mut c) }
+            if p.x1 <= q.x1 { i += 1 }
+            if q.x1 <= p.x1 { j += 1 }
+        }
+    }
+}
+fn Cover.lanes(c: Cover, v: u32, at: u64) -> simd<u16, 16> { if v == MASK { cov8(c.mask, at) } else { w16(v.to_u16()) } }
+fn cross_run(a: Cover, b: Cover, p: u32, q: u32, y: i32, from: i32, to: i32, mut c: Cover) {
+    if p != MASK && q != MASK {
+        c.add(from, to, mul255(p, q))
+        return
+    }
+    let n = (to - from).to_u64()
+    let pa = if p == MASK { a.byte(from, y) } else { 0 }
+    let qa = if q == MASK { b.byte(from, y) } else { 0 }
+    let o = c.byte(from, y)
+    let i: u64 = 0
+    while i + 8 <= n {
+        put_mask(mut c, o + i, as32(mul255x8(a.lanes(p, pa + i), b.lanes(q, qa + i))) & w32(255))
+        i += 8
+    }
+    while i < n {
+        let s = if p == MASK { a.mask[pa + i].to_u32() } else { p }
+        let t = if q == MASK { b.mask[qa + i].to_u32() } else { q }
+        c.mask[o + i] = mul255(s, t).to_u8()
+        i += 1
+    }
+    c.add(from, to, MASK)
+}
+
+/// What `a` leaves open over its own region.
+fn invert(a: Cover, mut c: Cover) {
+    c.reset(a.at)
+    for y in a.at.y0..a.at.y1 {
+        c.start_row()
+        let (i, e) = a.row(y)
+        let x = a.at.x0
+        for k in i..e {
+            let r = a.runs[k]
+            c.add(x, r.x0, 255)
+            if r.v == MASK {
+                let from = a.byte(r.x0, y)
+                for j in 0..(r.x1 - r.x0).to_u64() { c.mask[from + j] = 255 - a.mask[from + j] }
+                c.add(r.x0, r.x1, MASK)
+            } else { c.add(r.x0, r.x1, 255 - r.v) }
+            x = r.x1
+        }
+        c.add(x, a.at.x1, 255)
+    }
+}
+
+fn test_cover(p: kilat.geom.Path, even_odd: bool, at: Area) -> Cover {
+    let segs: Vec<Seg> = []
+    let list: Vec<Mono> = []
+    flatten(p, kilat.geom.Mat.id(), mut list)
+    cut_lines(list, mut segs)
+    let c = Cover.new()
+    let a = Accum.new()
+    scan(segs, even_odd, at, mut a, mut c)
+    c
+}
+fn test_at(c: Cover, x: i32, y: i32) -> u32 {
+    let (i, e) = c.row(y)
+    for k in i..e {
+        let r = c.runs[k]
+        if x >= r.x0 && x < r.x1 { return if r.v == MASK { c.mask[c.byte(x, y)].to_u32() } else { r.v } }
+    }
+    0
+}
+
+test "a box off the pixel grid covers its edge pixels in part" {
+    let p = kilat.geom.Path.new()
+    trace_box(RRect { x: 2.25, y: 1.5, w: 40.0, h: 3.0 }, false, mut p)
+    let at = Area { x0: 0, y0: 0, x1: 60, y1: 8 }
+    let c = test_cover(p, false, at)
+    let d = Cover.new()
+    scan_box(2.25, 1.5, 42.25, 4.5, at, mut d)
+    for y in 0i32..8 { for x in 0i32..60 { assert test_at(c, x, y) == test_at(d, x, y) } }
+    assert test_at(c, 2, 2) == 191 && test_at(c, 20, 2) == 255 && test_at(c, 20, 1) == 128 && test_at(c, 42, 3) == 64
+}
+
+test "the winding rules differ on a box inside a box" {
+    let p = kilat.geom.Path.new()
+    trace_box(RRect { x: 0.0, y: 0.0, w: 30.0, h: 30.0 }, false, mut p)
+    trace_box(RRect { x: 10.0, y: 10.0, w: 10.0, h: 10.0 }, false, mut p)
+    let at = Area { x0: 0, y0: 0, x1: 30, y1: 30 }
+    assert test_at(test_cover(p, false, at), 15, 15) == 255
+    assert test_at(test_cover(p, true, at), 15, 15) == 0
+    assert test_at(test_cover(p, true, at), 5, 15) == 255
+}
+
+test "a region sees the same coverage as the whole shape" {
+    let p = kilat.geom.Path.new()
+    p.move_to(3.0, 2.0)
+    p.line_to(90.0, 11.0)
+    p.line_to(20.0, 29.0)
+    p.close()
+    let whole = test_cover(p, false, Area { x0: 0, y0: 0, x1: 100, y1: 32 })
+    let part = test_cover(p, false, Area { x0: 24, y0: 8, x1: 56, y1: 24 })
+    for y in 0i32..16 { for x in 0i32..32 {
+        let a = test_at(part, x + 24, y + 8).to_i32() - test_at(whole, x + 24, y + 8).to_i32()
+        assert a >= -1 && a <= 1
+    } }
+}
+
+test "crossing two coverages multiplies them" {
+    let at = Area { x0: 0, y0: 0, x1: 16, y1: 2 }
+    let a = Cover.new()
+    let b = Cover.new()
+    let c = Cover.new()
+    scan_box(2.0, 0.0, 10.5, 1.5, at, mut a)
+    scan_box(4.5, 0.0, 20.0, 2.0, at, mut b)
+    cross(a, b, at, mut c)
+    assert test_at(c, 3, 0) == 0 && test_at(c, 4, 0) == 128 && test_at(c, 6, 0) == 255 && test_at(c, 6, 1) == 128 && test_at(c, 4, 1) == 64
+}
+
+test "an inverted coverage fills the gaps" {
+    let a = Cover.new()
+    let c = Cover.new()
+    scan_box(2.25, 0.0, 6.0, 1.0, Area { x0: 0, y0: 0, x1: 16, y1: 2 }, mut a)
+    invert(a, mut c)
+    assert test_at(c, 0, 0) == 255 && test_at(c, 2, 0) == 64 && test_at(c, 3, 0) == 0 && test_at(c, 9, 0) == 255 && test_at(c, 3, 1) == 255
+    assert c.whole(Area { x0: 6, y0: 0, x1: 16, y1: 2 }) && !c.whole(Area { x0: 5, y0: 0, x1: 16, y1: 2 })
+}

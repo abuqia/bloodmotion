@@ -1,0 +1,36 @@
+/// Coverage masks made before a frame is drawn, all at once on every core.
+namespace kilat.gfx
+
+/// A mask to make for a kept slot.
+struct Job { slot: u32, make: Make }
+@derive(Copy)
+enum Make {
+    /// An outline through a map, with the contrast table of its color.
+    Glyph { outline: u32, mat: kilat.geom.Mat, tone: u32 }
+    /// A blurred box over `at` and as far as the blur reaches.
+    Shade { box: RRect, mat: kilat.geom.Mat, sigma: f32, at: Area }
+    /// A blurred box without round corners, `w` by `h` with the blur.
+    Veil { w: i32, h: i32, sigma: f32 }
+}
+struct Made { x: i32, y: i32, w: u32, h: u32, px: Vec<u8> }
+
+fn run_jobs(jobs: [Job], mut s: Store) needs { std.tasks.Tasks } {
+    if jobs.len() == 0 { return }
+    let made = make_all(jobs, s)
+    let i: u64 = 0
+    for m in move made {
+        let Made { x, y, w, h, px } = move m
+        s.keep.fill(jobs[i].slot, x, y, w, h, move px)
+        i += 1
+    }
+}
+fn make_all(jobs: [Job], s: Store) -> Vec<Made> needs { std.tasks.Tasks } {
+    std.tasks.par_map(jobs, |j: Job| make(j, s))
+}
+fn make(j: Job, s: Store) -> Made from {} {
+    match j.make {
+        .Glyph { outline, mat, tone } => glyph_mask(s.outlines[outline.to_u64()].path, mat, s.tones[tone.to_u64() * 256..tone.to_u64() * 256 + 256])
+        .Shade { box, mat, sigma, at } => shade_mask(box, mat, sigma, at)
+        .Veil { w, h, sigma } => veil_mask(w, h, sigma)
+    }
+}

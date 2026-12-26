@@ -1,0 +1,12 @@
+<!doctype html><html><!-- at 0.6 --><head><meta charset="utf-8"><title>Keyframes that move the d of a path</title><style>
+body{margin:0;background:#fff}svg{display:block;fill:none;stroke:#06c;stroke-width:4}
+@keyframes a{from{d:path("M10 20 L70 60 L130 20")}to{d:path("M10 60 L70 20 L130 60")}}
+@keyframes b{from{d:path('M10.0 40.00 40.0 40.00 70 40 130 40')}to{d:path('M10.0 20.00 40.0 60.00 70 20 130 60')}}
+@keyframes c{from{d:path("M10-0Q70-1.5 130 0")}50%{d:path("M10 60Q70 .5.5 60")}to{d:path("M10-0Q70-1.5 130 0")}}
+@keyframes d{from{d:path("M10,20h120v40h-120z")}to{d:path("M40,40h60v10h-60z")}}
+@keyframes e{from{d:path("M10 20L130 20")}to{d:path("M10 60C40 20 100 20 130 60")}}
+@keyframes f{50%{d:path("M10 60C40 20 100 20 130 60")}}
+</style></head><body><div data-composition-id="main" data-width="480" data-height="180" data-duration="2"><svg width="480" height="180">
+<path style="animation:a 2s linear infinite" d="M0 0"/><g transform="translate(160 0)"><path style="animation:b 2s linear infinite" d="M10.0 40.00 40.0 40.00 70 40 130 40"/></g>
+<g transform="translate(320 0)"><path style="animation:c 2s linear infinite" d="M10 0Q70 0 130 0"/></g><g transform="translate(0 90)"><path style="animation:d 2s linear infinite" d="M0 0"/></g>
+<g transform="translate(160 90)"><path style="animation:e 2s linear infinite" d="M0 0"/></g><g transform="translate(320 90)"><path style="animation:f 2s linear infinite" d="M10 20C40 60 100 60 130 20"/></g></svg></div></body></html>

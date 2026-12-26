@@ -1,0 +1,4 @@
+#!/bin/bash
+# check [lines]: types and ownership only, no program. Much quicker than a build.
+. "$(dirname "$0")/env.sh"; cd "$TOP"; sh dom/build.sh
+nice -n 5 timeout 300 blood check 2>&1 | grep -E '^\[|error|warning|^ok|hint' | sort -u | cut -c1-500 | head -"${1:-40}"

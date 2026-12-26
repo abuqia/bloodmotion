@@ -1,0 +1,30 @@
+<html><head><style>
+.c{position:absolute;width:200px;height:150px;background:#e8ecf4;overflow:hidden}
+.p{position:absolute;inset:0;perspective:500px}
+.s{position:absolute;inset:0;transform-style:preserve-3d}
+.a,.b,.d{position:absolute;width:90px;height:80px;left:30px;top:20px;background:#e4572e}
+.b{left:70px;top:45px;background:#2e86ab}
+.d{left:50px;top:32px;background:#f2c14e}
+</style></head><body style="margin:0"><div id="root" data-composition-id="main" data-start="0" data-duration="2" data-width="800" data-height="600" style="position:relative;width:800px;height:600px;overflow:hidden;background:#fff">
+<!-- the near one is painted first: it shows on top only while the scene keeps its depth -->
+<div class="c" style="left:0;top:0"><div class="p"><div class="s" style="isolation:isolate"><div class="a" style="transform:translateZ(80px)"></div><div class="b" style="transform:translateZ(-80px)"></div></div></div></div>
+<div class="c" style="left:200px;top:0"><div class="p"><div class="s" style="will-change:opacity"><div class="a" style="transform:translateZ(80px)"></div><div class="b" style="transform:translateZ(-80px)"></div></div></div></div>
+<div class="c" style="left:400px;top:0"><div class="p"><div class="s" style="will-change:transform"><div class="a" style="transform:translateZ(80px)"></div><div class="b" style="transform:translateZ(-80px)"></div></div></div></div>
+<div class="c" style="left:600px;top:0"><div class="p"><div class="s" style="backdrop-filter:blur(2px)"><div class="a" style="transform:translateZ(80px)"></div><div class="b" style="transform:translateZ(-80px)"></div></div></div></div>
+<div class="c" style="left:0;top:150px"><div class="p"><div class="s" style="contain:paint"><div class="a" style="transform:translateZ(80px)"></div><div class="b" style="transform:translateZ(-80px)"></div></div></div></div>
+<div class="c" style="left:200px;top:150px"><div class="p"><div class="s" style="overflow:clip"><div class="a" style="transform:translateZ(80px)"></div><div class="b" style="transform:translateZ(-80px)"></div></div></div></div>
+<div class="c" style="left:400px;top:150px"><div class="p"><div class="s" style="clip-path:inset(0)"><div class="a" style="transform:translateZ(80px)"></div><div class="b" style="transform:translateZ(-80px)"></div></div></div></div>
+<div class="c" style="left:600px;top:150px"><div class="p"><div class="s" style="mix-blend-mode:multiply"><div class="a" style="transform:translateZ(80px)"></div><div class="b" style="transform:translateZ(-80px)"></div></div></div></div>
+<!-- perspective and scene on one element -->
+<div class="c" style="left:0;top:300px"><div class="s" style="perspective:500px"><div class="a" style="transform:translateZ(80px)"></div><div class="b" style="transform:translateZ(-80px)"></div></div></div>
+<!-- backs that show or not, judged by the own turn outside a scene -->
+<div class="c" style="left:200px;top:300px"><div class="p" style="perspective:120px"><div class="a" style="left:0;backface-visibility:hidden;transform:rotateY(70deg)"></div><div class="b" style="left:110px;top:20px;backface-visibility:hidden;transform:rotateY(70deg)"></div></div></div>
+<div class="c" style="left:400px;top:300px"><div class="p" style="perspective:120px"><div class="s"><div class="a" style="left:0;backface-visibility:hidden;transform:rotateY(70deg)"></div><div class="b" style="left:110px;top:20px;backface-visibility:hidden;transform:rotateY(70deg)"></div></div></div></div>
+<!-- a scene edge-on, whose children stand to the eye -->
+<div class="c" style="left:600px;top:300px"><div class="p"><div class="s" style="background:#7fb069;transform:rotateY(90deg)"><div class="a" style="transform:rotateY(90deg)"></div><div class="b" style="transform:rotateY(-90deg) translateZ(30px)"></div></div></div></div>
+<!-- through the eye: floors and walls that go on behind it -->
+<div class="c" style="left:0;top:450px"><div class="p" style="perspective:200px"><div class="a" style="left:0;top:70px;width:200px;height:700px;transform-origin:50% 0;transform:rotateX(80deg);background:repeating-linear-gradient(#e4572e 0 20px,#f2c14e 20px 40px)"></div></div></div>
+<div class="c" style="left:200px;top:450px"><div class="p" style="perspective:160px"><div class="s"><div class="a" style="left:0;top:20px;width:600px;height:110px;transform-origin:0 50%;transform:rotateY(-85deg);background:repeating-linear-gradient(90deg,#2e86ab 0 20px,#fff 20px 40px)"></div><div class="d"></div></div></div></div>
+<div class="c" style="left:400px;top:450px"><div class="p" style="perspective:200px;perspective-origin:50% 20%"><div class="s" style="transform:rotateX(70deg)"><div class="a" style="left:-100px;top:-200px;width:400px;height:900px;background:linear-gradient(90deg,#123,#7fb069)"></div><div class="b" style="transform:rotateX(-90deg)"></div></div></div></div>
+<div class="c" style="left:600px;top:450px"><div class="p" style="perspective:200px"><div class="a" style="transform:translateZ(260px)"></div><div class="b" style="transform:translateZ(150px)"></div></div></div>
+</div><script>window.__timelines={}</script></body></html>

@@ -1,0 +1,39 @@
+#!/bin/bash
+# again: rendering a film once more after a change draws only what changed, and gives the same film as rendering it from nothing.
+. "$(dirname "$0")/env.sh"; cd "$TOP"; export APP=${APP:-$TOP/out/bloodmotion}; T=$(mktemp -d /tmp/bm-XXXXXX); trap 'rm -rf "$T"' EXIT; export T
+ffmpeg -v error -f lavfi -i testsrc=size=300x80:rate=30:duration=2 -pix_fmt yuv420p "$T/clip.mp4"; ffmpeg -v error -f lavfi -i sine=frequency=330:duration=12 "$T/tone.wav"
+# page <folder> [word of scene two] [its seconds] [volume]
+page() { mkdir -p "$T/$1"; cp -p "$T/clip.mp4" "$T/tone.wav" "$TOP/tests/export/page/gsap.min.js" "$T/$1/"; local long=${3:-2}
+  python3 -I -c "import sys; s=open('$TOP/tests/again/page.html').read(); a=2.5+float('$long'); [s:=s.replace('@'+k+'@',v) for k,v in dict(WORD='${2:-Scene two}',LONG='$long',THREE='%g'%a,FOUR='%g'%(a+2),ALL='%g'%(a+3.5),LOUD='${4:-0.5}').items()]; open('$T/$1/index.html','w').write(s)"; }
+# film <shelf or off> <folder> <name> [words]: renders, and keeps how many frames were new
+film() { local c=$1 p=$2 n=$3; shift 3; [ "$c" = off ] || c="$T/$c"; BLOODMOTION_CACHE=$c "$APP" render "$T/$p" -q draft -o "$T/$n" "$@" > "$T/$n.log" 2>&1 || { echo "BAD  $n did not render: $(tail -2 "$T/$n.log" | tr '\n' ' ')"; return 1; }
+  sed -n 's/^\([0-9]*\) frames, \([0-9]*\) of them new.*/\2/p; s/^\([0-9]*\) frames, page.*/\1/p' "$T/$n.log" > "$T/$n.new"; }
+new() { local n=$(cat "$T/$1.new"); [ "$n" "$2" "$3" ] && echo "ok   $1: $n new" || echo "BAD  $1 has $n new frames, wanted $2 $3"; }
+same() { cmp -s "$T/$1" "$T/$2" && echo "ok   $1 is $2" || echo "BAD  $1 is not the same as $2: $(ffmpeg -nostdin -v info -i "$T/$1" -i "$T/$2" -lavfi '[0:v][1:v]psnr' -f null - 2>&1 | grep -o 'average:[0-9.inf]* min:[0-9.inf]*')"; }
+near() { local v=$(ffmpeg -nostdin -v info -i "$T/$1" -i "$T/$2" -lavfi '[0:v][1:v]psnr' -f null - 2>&1 | grep -o 'min:[0-9.inf]*' | cut -d: -f2); awk -v v="${v:-0}" 'BEGIN { exit !(v == "inf" || v + 0 >= 36) }' && echo "ok   $1 is close to $2: $v dB" || echo "BAD  $1 is not close to $2: $v dB"; }
+export -f page film new same near; export TOP
+# The film as it is, with another volume, after a new word, with a longer scene, and as it was.
+chain() { page s; film s s one.mp4 && new one.mp4 = 240
+  film s s two.mp4 && new two.mp4 = 0 && same two.mp4 one.mp4
+  page s "Scene two" 2 0.2; film s s loud.mp4 && new loud.mp4 = 0; cmp -s "$T/loud.mp4" "$T/one.mp4" && echo "BAD  the sound did not change"
+  page s "Scene 2!"; film s s word.mp4 && new word.mp4 = 120
+  page s "Scene two" 2.5; film s s long.mp4 && new long.mp4 -le 150
+  page s; film s s back.mp4 && new back.mp4 = 0 && same back.mp4 one.mp4; }
+fresh() { page f; film off f one-worker.mp4 -w 1; film off f many.mp4 -w 7; page f "Scene 2!"; film off f word-new.mp4; page f "Scene two" 2.5; film off f long-new.mp4; page f "Scene two" 2 0.2; film off f loud-new.mp4; }
+other() { page a; film o a w1.webm --format webm && new w1.webm = 240; film o a w2.webm --format webm && new w2.webm = 0 && near w2.webm w1.webm
+  film o a r.mp4 --start 1 --end 5 && new r.mp4 = 120; film o a r2.mp4 --start 1 --end 5 && new r2.mp4 = 0 && same r2.mp4 r.mp4
+  # A shelf with files gone and nonsense in its list, and a clip that was written again.
+  film b a b1.mp4; for f in $(ls "$T"/b/*/*.264 | head -2); do rm "$f"; done; for f in "$T"/b/*/index; do head -c 1001 /dev/zero | tr '\0' x >> "$f"; done
+  film b a b2.mp4 && new b2.mp4 = 120 && same b2.mp4 b1.mp4; touch "$T/a/clip.mp4"; film b a b3.mp4 && new b3.mp4 = 120 && same b3.mp4 b1.mp4
+  # What the engine cannot do is told every time, also when nothing is drawn.
+  cp -r "$TOP/tests/export/faults" "$T/faults"; for i in 1 2; do film f faults/unsupported.html f$i.mp4; grep "^not supported" "$T/f$i.mp4.log" > "$T/f$i.txt"; done; new f2.mp4 = 0 && [ -s "$T/f1.txt" ] && same f1.txt f2.txt; }
+# As many processes as there are cores: one opens the page and splits. They compile shaders of their own, and nothing is left from an earlier film. When one of them dies, the render ends and says so.
+split() { mkdir -p "$T/g"; cp "$TOP/tests/again/gl.html" "$T/g/index.html"; cp "$TOP/tests/export/page/gsap.min.js" "$T/g/"; local n=$(nproc) k=0
+  MESA_SHADER_CACHE_DIR=$T/shaders film off g gl-many.mp4 -w "$n"; film off g gl-one.mp4 -w 1; same gl-many.mp4 gl-one.mp4
+  page d "Scene two" 60; BLOODMOTION_CACHE=off "$APP" render "$T/d" -q delivery -w "$n" -o "$T/dead.mp4" > "$T/dead.log" 2>&1 & local p=$!
+  while kill -0 $p 2>/dev/null && [ "$(pgrep -f "piece $T/d " | wc -l)" -le $((n / 2)) ] && [ $k -lt 400 ]; do sleep 0.02; k=$((k + 1)); done
+  kill -9 "$(pgrep -f "piece $T/d " | tail -1)" && wait $p && echo "BAD  a render went on without one of its processes" || { [ -e "$T/dead.mp4" ] && echo "BAD  a render without one of its processes left a film" || echo "ok   dead.mp4: $(tail -1 "$T/dead.log")"; }; }
+export -f page chain fresh other split
+printf '%s\n' chain fresh | xargs -P 2 -I{} bash -c '{}' > "$T/said"; other >> "$T/said"; timeout 200 bash -c split >> "$T/said" || echo "BAD  a render never ended" >> "$T/said"
+{ same one-worker.mp4 one.mp4; same many.mp4 one.mp4; same word.mp4 word-new.mp4; same loud.mp4 loud-new.mp4; near long.mp4 long-new.mp4; } >> "$T/said"
+grep -v '^ok' "$T/said"; [ -z "$LOUD" ] || grep '^ok' "$T/said"; echo "$(grep -c '^ok' "$T/said") of $(grep -c . "$T/said") are right"; ! grep -q '^BAD' "$T/said"

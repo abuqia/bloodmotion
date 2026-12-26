@@ -1,0 +1,49 @@
+namespace kilat.gfx
+
+/// Where the time of drawing goes, for a closer look at a film: how often each kind of work was done, on how many pixels, and how long it took.
+struct Costs { on: bool, last: u64, list: Map<str, (u64, u64, u64)> }
+
+/// Time counts from here on.
+fn Costs.begin(mut c: Costs) { if c.on { c.last = std.perf.now_ns() } }
+/// What was done since `begin` or the last `note`, on this many pixels.
+fn Costs.note(mut c: Costs, what: str, at: Area) {
+    if !c.on { return }
+    let now = std.perf.now_ns()
+    let (n, px, ns) = c.list.lookup(what) ?? (0, 0, 0)
+    c.list.insert(what.clone(), (n + 1, px + if at.empty() { 0 } else { at.w() * at.h() }, ns + now - c.last))
+    c.last = now
+}
+/// The filters of a layer in a few words.
+fn Costs.name(c: Costs, first: str, nodes: [FilterNode], room: Room, at: Area) -> str {
+    if !c.on { return "" }
+    let s: str = "$first ${size_word(at)}:"
+    for n in nodes { match n.op {
+        .Blur { sx, sy } => s.push(" blur${std.f32.round(std.f32.max(sx * room.sx, sy * room.sy))}")
+        .DropShadow { sx, .. } => s.push(" shadow${std.f32.round(sx * room.sx)}")
+        .Matrix { .. } => s.push(" matrix")
+        .Offset { .. } => s.push(" offset")
+        .Flood { .. } => s.push(" flood")
+        .Mix { .. } => s.push(" mix")
+        .Arithmetic { .. } => s.push(" arithmetic")
+        .Merge { .. } => s.push(" merge")
+        .Table { .. } => s.push(" table")
+        .Turbulence { .. } => s.push(" noise")
+        .Displace { .. } => s.push(" displace")
+        .Morph { .. } => s.push(" morph")
+        .Convolve { .. } => s.push(" convolve")
+        .Tile { .. } => s.push(" tile")
+        .Image { .. } => s.push(" image")
+        .Light { .. } => s.push(" light")
+    } }
+    s
+}
+fn size_word(at: Area) -> str { let n = if at.empty() { 0 } else { at.w() * at.h() }; if n > 1500000 { "full" } else if n > 400000 { "large" } else if n > 60000 { "middle" } else if n > 4000 { "small" } else { "tiny" } }
+
+/// Starts keeping account of the time that drawing takes.
+pub fn Raster.count_costs(mut r: Raster) { r.store.costs.on = true }
+/// One line for each kind of work: how often, how many thousand pixels, how many microseconds, and what it was.
+pub fn Raster.costs(r: Raster) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in r.store.costs.list.keys() { let (n, px, ns) = r.store.costs.list.lookup(k) ?? (0, 0, 0); out.push("$n ${px / 1000} ${ns / 1000} $k") }
+    out
+}

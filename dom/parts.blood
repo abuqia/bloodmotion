@@ -1,0 +1,114 @@
+namespace kilat.dom
+
+/// The first letter of a block, with the punctuation around it, moves into a box of its own when a `::first-letter` rule names it.
+pub fn Layout.first_letter(mut l: Layout, d: Doc, mut c: Cascade, n: u32, b: u32) {
+    if !c.sheet.parts || c.sheet.hits(d, n, FIRST_LETTER).len() == 0 { return }
+    let at = l.first_text(c.pool, b)
+    if at == NONE { return }
+    let t = l.boxes[at.to_u64()].text.clone()
+    let (from, to) = letter_span(t)
+    if to == from { return }
+    let .Some(st) = c.part_style(d, n, FIRST_LETTER, l.boxes[at.to_u64()].style) else { return }
+    // Only a float leaves the line. Chrome ignores `display` and `position` here.
+    st.place = .Static
+    let grand = st.initial > 0.0 && st.float == 0
+    if grand { st.float = if st.inh.rtl { 2 } else { 1 }; st.inner = .Root; st.inline = false }
+    if st.float == 0 { st.inline = true; st.inner = .Flow }
+    let kind: Bk = if st.float == 0 { .Inline } else { .Block }
+    let sid = c.own(st, l.boxes[at.to_u64()].style)
+    let (node, which) = (l.boxes[at.to_u64()].node, l.boxes[at.to_u64()].which)
+    let first = l.add(NONE, Bx { node: NONE, style: sid, kind })
+    let _ = l.add(first, Bx { node, which, style: sid, kind: .Text, text: t[from..to].clone() })
+    if grand { l.initials.push((b, first)) }
+    l.boxes[at.to_u64()].text = t[to..].clone()
+    // It stands just before what is left of the text.
+    let up = l.boxes[at.to_u64()].parent
+    l.boxes[first.to_u64()].parent = up
+    l.boxes[first.to_u64()].next = at
+    if l.boxes[up.to_u64()].first == at { l.boxes[up.to_u64()].first = first; return }
+    let k = l.boxes[up.to_u64()].first
+    while l.boxes[k.to_u64()].next != at { k = l.boxes[k.to_u64()].next }
+    l.boxes[k.to_u64()].next = first
+}
+/// Text that stands in the block itself gets a second look for its first line when a `::first-line` rule names it.
+pub fn Layout.first_line(mut l: Layout, d: Doc, mut c: Cascade, n: u32, b: u32) {
+    if !c.sheet.parts || c.sheet.hits(d, n, FIRST_LINE).len() == 0 { return }
+    // Tables, grids and flex boxes have no first line of their own.
+    match c.pool[l.boxes[b.to_u64()].style.to_u64()].inner { .Flow | .Root => (), _ => return }
+    let .Some(st) = c.part_style(d, n, FIRST_LINE, l.boxes[b.to_u64()].style) else { return }
+    let sid = c.own(Style { inh: st.inh.clone(), vars: st.vars }, l.boxes[b.to_u64()].style)
+    let k = l.boxes[b.to_u64()].first
+    while k != NONE {
+        let x = l.boxes[k.to_u64()]
+        let next = x.next
+        if x.kind == .Text { let q = l.add(NONE, Bx { node: x.node, which: x.which, style: sid, kind: .Text }); l.boxes[k.to_u64()].dressed = q }
+        k = next
+    }
+}
+/// The items of a block as its first line sees them, or none when no text looks different there.
+pub fn Layout.dressed_items(mut l: Layout, items: Vec<Item>) -> Option<Vec<Item>> {
+    let some = false
+    for it in items { if it.kind == 0 && l.boxes[it.box.to_u64()].dressed != NONE { some = true } }
+    if !some { return .None }
+    let out: Vec<Item> = []
+    for it in items {
+        let q = if it.kind == 0 { l.boxes[it.box.to_u64()].dressed } else { NONE }
+        if q == NONE { out.push(it); continue }
+        l.boxes[q.to_u64()].parent = l.boxes[it.box.to_u64()].parent
+        out.push(Item { kind: 0, box: q, brk: it.brk })
+    }
+    .Some(out)
+}
+/// The glyph of the plain text at which the text of a first line stopped.
+pub fn Layout.undress(l: Layout, f: Fonts, plain: Item, worn: Item, glyph: u64) -> u64 {
+    if glyph == 0 || plain.kind != 0 || plain.box == worn.box { return glyph }
+    let (a, z) = (l.boxes[worn.box.to_u64()].shaped, l.boxes[plain.box.to_u64()].shaped)
+    if a == NONE || z == NONE { return glyph }
+    let from: view Vec<G> = f.shaped[a.to_u64()].list
+    let to: view Vec<G> = f.shaped[z.to_u64()].list
+    if glyph >= from.len() { return to.len() }
+    let at = from[glyph].at
+    let k: u64 = 0
+    while k < to.len() && to[k].at < at { k += 1 }
+    k
+}
+/// The first piece of text in the first line of a block, or NONE when something else comes before it.
+priv fn Layout.first_text(l: Layout, s: Vec<Style>, b: u32) -> u32 {
+    let k = l.boxes[b.to_u64()].first
+    while k != NONE {
+        let x = l.boxes[k.to_u64()]
+        let st = s[x.style.to_u64()]
+        if x.kind == .Text { if words(x.text).len() > 0 { return k } }
+        else if !x.out && st.float == 0 && st.bullet == 0 {
+            if x.kind == .Break || x.kind == .Picture || (st.inner != .Flow && !(x.kind == .Block && !st.inline && st.inner == .Root)) { return NONE }
+            let q = l.first_text(s, k)
+            if q != NONE { return q }
+        }
+        k = x.next
+    }
+    NONE
+}
+/// Where the first letter stands: space is skipped, punctuation before and after it belongs to it.
+priv fn letter_span(t: str) -> (u64, u64) {
+    let i: u64 = 0
+    while i < t.len() && (t.byte(i) == ' ' || t.byte(i) == '\n' || t.byte(i) == '\t' || t.byte(i) == '\r') { i += 1 }
+    let from = i
+    let seen = false
+    while i < t.len() {
+        let was = i
+        let c = next_char(t, mut i)
+        if is_mark_sign(c) { continue }
+        if seen || c <= 32 || c == 0xa0 { return if seen { (from, was) } else { (from, from) } }
+        seen = true
+        // Accents and joiners stay with their letter.
+        while i < t.len() { let q = i; let e = next_char(t, mut q); if !(e >= 0x300 && e < 0x370 || e == 0x200d || e >= 0xfe00 && e <= 0xfe0f || e >= 0x1f3fb && e <= 0x1f3ff) { break }; i = q }
+    }
+    if seen { (from, t.len()) } else { (from, from) }
+}
+priv fn is_mark_sign(c: u32) -> bool {
+    c >= 33 && c <= 47 && c != '$' && c != '+' || c >= 58 && c <= 64 && c != '<' && c != '=' && c != '>' || c >= 91 && c <= 93 || c == '_' || c == '{' || c == '}' || c == 0xa1 || c == 0xa7 || c == 0xab || c == 0xb6 || c == 0xb7 || c == 0xbb || c == 0xbf || c >= 0x2010 && c <= 0x2027 || c >= 0x2030 && c <= 0x205e && c != 0x2044 && c != 0x2052 || c >= 0x3001 && c <= 0x3003 || c >= 0x3008 && c <= 0x3011 || c >= 0x3014 && c <= 0x301f || c == 0x060c || c == 0x061b || c == 0x061f
+}
+
+test "the first letter takes its punctuation along" {
+    assert letter_span("  “Kopi” susu") == (2, 6) && letter_span("• kopi") == (0, 0) && letter_span("A") == (0, 1) && letter_span("") == (0, 0)
+}

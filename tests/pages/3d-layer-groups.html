@@ -1,0 +1,13 @@
+<!doctype html><html><!-- at 0.3 --><head><meta charset="utf-8"><title>Shifts written in 3D on groups, clips and things inside them</title><style>
+@font-face{font-family:Mono;src:url(jetbrains-mono.woff2)}
+body{margin:0;background:#fff}#r{position:relative;width:640px;height:640px;font:16px/34px Mono;color:#fff;text-align:center}
+i,u{position:absolute;box-sizing:border-box;width:60px;height:34px;font-style:normal;text-decoration:none}
+u{left:0;top:0;background:#06c}i.s{background:#06c}i.o{background:#06c;border-radius:8px}
+b{position:absolute;left:55px;top:8px;width:9px;height:9px;border-radius:5px;background:#fc0}
+</style></head><body><div id="r" data-composition-id="main" data-width="640" data-height="640" data-duration="1"></div><script>
+const r = document.getElementById('r');
+const at = (x, y) => `translate3d(${x}px,${y}px,0px)`;
+const kinds = [['o', 'Hxg', 'opacity:.6'], ['o', '', 'opacity:.6'], ['o', 'Hxg', 'filter:brightness(1.2)'], ['', '<u>Hxg</u>', 'overflow:hidden;border-radius:8px'], ['o', 'Hxg', 'overflow:hidden'], ['s', 'Hxg<b></b>', 'opacity:.6'], ['o', 'Hxg', 'mix-blend-mode:multiply'], ['s', 'Hxg', 'clip-path:inset(0 0 0 0 round 8px)'],
+  ['o', 'Hxg', 'box-shadow:0 3px 6px #0008'], ['s', 'Hxg', 'box-shadow:0 3px 6px #0008'], ['o', 'Hxg', '', 'translate(.3px,.2px)'], ['o', 'Hxg', '', 'translate(.3px,.2px) rotate(2deg)'], ['o', '', '', 'translate(.3px,.2px) rotate(2deg)'], ['', 'Hxg<b></b>', 'color:#06c'], ['s', 'Hxg', 'visibility:hidden']];
+kinds.forEach(([c, h, s, t], y) => { for (let x = 0; x < 8; x++) { let e = document.createElement('i'), top = e; e.className = c; e.innerHTML = h; e.style.cssText = s; if (t) { e.style.transform = t; e.style.left = e.style.top = 0; top = document.createElement('i'); top.append(e); } top.style.transform = at(x / 8, x * 3 / 8 % 1); top.style.left = 10 + x * 78 + 'px'; top.style.top = 6 + y * 42 + 'px'; r.append(top); } });
+</script></body></html>

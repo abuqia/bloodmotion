@@ -1,0 +1,291 @@
+/// Paths to line segments in pixels.
+/// Curves are cut into as many lines as Skia cuts them, and rows are met on quarters of a pixel, so that edges match Chrome.
+namespace kilat.gfx
+
+/// One edge of a filled shape, in pixels.
+@derive(Copy)
+struct Seg { x0: f32, y0: f32, x1: f32, y1: f32 }
+
+/// A pixel rectangle, right and bottom excluded.
+@derive(Copy, Eq)
+struct Area { x0: i32, y0: i32, x1: i32, y1: i32 }
+
+fn Area.empty(a: Area) -> bool { a.x0 >= a.x1 || a.y0 >= a.y1 }
+fn Area.meet(a: Area, b: Area) -> Area {
+    Area { x0: std.num.max(a.x0, b.x0), y0: std.num.max(a.y0, b.y0), x1: std.num.min(a.x1, b.x1), y1: std.num.min(a.y1, b.y1) }
+}
+fn Area.join(a: Area, b: Area) -> Area {
+    if Area.empty(a) { return b }
+    if Area.empty(b) { return a }
+    Area { x0: std.num.min(a.x0, b.x0), y0: std.num.min(a.y0, b.y0), x1: std.num.max(a.x1, b.x1), y1: std.num.max(a.y1, b.y1) }
+}
+fn Area.covers(a: Area, b: Area) -> bool { a.x0 <= b.x0 && a.y0 <= b.y0 && a.x1 >= b.x1 && a.y1 >= b.y1 }
+fn Area.grow(a: Area, x: i32, y: i32) -> Area { Area { x0: a.x0 - x, y0: a.y0 - y, x1: a.x1 + x, y1: a.y1 + y } }
+fn Area.shift(a: Area, x: i32, y: i32) -> Area { Area { x0: a.x0 + x, y0: a.y0 + y, x1: a.x1 + x, y1: a.y1 + y } }
+fn Area.w(a: Area) -> u64 { std.num.max(a.x1 - a.x0, 0).to_u64() }
+fn Area.h(a: Area) -> u64 { std.num.max(a.y1 - a.y0, 0).to_u64() }
+priv const NOWHERE: Area = Area { x0: 0, y0: 0, x1: 0, y1: 0 }
+
+/// Far enough for any frame, near enough to stay exact as an i32.
+priv const FAR: f32 = 1000000.0
+fn floor_px(v: f32) -> i32 { std.f32.floor(std.f32.max(-FAR, std.f32.min(FAR, v))).to_i32() }
+fn ceil_px(v: f32) -> i32 { std.f32.ceil(std.f32.max(-FAR, std.f32.min(FAR, v))).to_i32() }
+
+/// The pixels a list of segments can touch.
+fn seg_area(segs: [Seg]) -> Area {
+    if segs.len() == 0 { return NOWHERE }
+    let x0 = segs[0].x0
+    let y0 = segs[0].y0
+    let x1 = x0
+    let y1 = y0
+    for s in segs {
+        x0 = std.f32.min(x0, std.f32.min(s.x0, s.x1))
+        x1 = std.f32.max(x1, std.f32.max(s.x0, s.x1))
+        y0 = std.f32.min(y0, std.f32.min(s.y0, s.y1))
+        y1 = std.f32.max(y1, std.f32.max(s.y0, s.y1))
+    }
+    Area { x0: floor_px(x0), y0: floor_px(y0), x1: ceil_px(x1), y1: ceil_px(y1) }
+}
+
+/// A point before the perspective divide.
+@derive(Copy)
+struct Hom { x: f32, y: f32, w: f32 }
+
+@inline fn Hom.of(m: kilat.geom.Mat, x: f32, y: f32) -> Hom {
+    Hom { x: m.a * x + m.c * y + m.e, y: m.b * x + m.d * y + m.f, w: kilat.geom.Mat.w(m, x, y) }
+}
+fn Hom.mix(a: Hom, b: Hom, t: f32) -> Hom { Hom { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, w: a.w + (b.w - a.w) * t } }
+
+/// Points nearer to the eye than this are cut away.
+priv const NEAR: f32 = 0.0002
+
+/// Walks a path under perspective and gathers its edges.
+struct Tracer { start: Hom, last: Hom, cut: Option<Seg> }
+
+fn edge(mut out: Vec<Mono>, x0: f32, y0: f32, x1: f32, y1: f32) { line(Dot { x: x0, y: y0 }, Dot { x: x1, y: y1 }, mut out) }
+
+/// Adds the line from the last point to `p`. Under perspective only the part in front of the eye counts, and the
+/// ends of the cut are joined.
+fn Tracer.line(mut t: Tracer, p: Hom, mut out: Vec<Mono>) {
+    let q = t.last
+    t.last = p
+    if q.w < NEAR && p.w < NEAR { return }
+    let a = if q.w < NEAR { Hom.mix(q, p, (NEAR - q.w) / (p.w - q.w)) } else { q }
+    let b = if p.w < NEAR { Hom.mix(q, p, (NEAR - q.w) / (p.w - q.w)) } else { p }
+    let s = Seg { x0: a.x / a.w, y0: a.y / a.w, x1: b.x / b.w, y1: b.y / b.w }
+    if q.w < NEAR || p.w < NEAR {
+        if t.cut is .Some(c) {
+            if q.w < NEAR { edge(mut out, c.x0, c.y0, s.x0, s.y0) } else { edge(mut out, s.x1, s.y1, c.x0, c.y0) }
+            t.cut = .None
+        } else {
+            t.cut = .Some(if q.w < NEAR { Seg { x0: s.x0, y0: s.y0, x1: s.x0, y1: s.y0 } } else { Seg { x0: s.x1, y0: s.y1, x1: s.x1, y1: s.y1 } })
+        }
+    }
+    edge(mut out, s.x0, s.y0, s.x1, s.y1)
+}
+
+/// How far, in pixels, a curve under perspective may stray.
+priv const SAG: f32 = 0.05
+
+fn steps(bend: f32) -> u64 { std.num.max(1, std.num.min(500, std.f32.ceil(std.f32.sqrt(bend / SAG)).to_u64())) }
+@inline fn hypot(x: f32, y: f32) -> f32 { std.f32.sqrt(x * x + y * y) }
+fn Hom.screen(p: Hom) -> Dot {
+    let w = std.f32.max(p.w, 0.05)
+    Dot { x: p.x / w, y: p.y / w }
+}
+/// How sharply three control points bend, in pixels.
+fn bend(a: Dot, b: Dot, c: Dot) -> f32 { hypot(a.x - 2.0 * b.x + c.x, a.y - 2.0 * b.y + c.y) }
+
+fn Tracer.quad(mut t: Tracer, b: Hom, c: Hom, mut out: Vec<Mono>) {
+    let a = t.last
+    let n = steps(bend(a.screen(), b.screen(), c.screen()) * 0.25)
+    for i in 1..n {
+        let u = i.to_f32() / n.to_f32()
+        t.line(Hom.mix(Hom.mix(a, b, u), Hom.mix(b, c, u), u), mut out)
+    }
+    t.line(c, mut out)
+}
+fn Tracer.cubic(mut t: Tracer, b: Hom, c: Hom, d: Hom, mut out: Vec<Mono>) {
+    let a = t.last
+    let n = steps(std.f32.max(bend(a.screen(), b.screen(), c.screen()), bend(b.screen(), c.screen(), d.screen())) * 0.75)
+    for i in 1..n {
+        let u = i.to_f32() / n.to_f32()
+        let p = Hom.mix(a, b, u)
+        let q = Hom.mix(b, c, u)
+        let r = Hom.mix(c, d, u)
+        t.line(Hom.mix(Hom.mix(p, q, u), Hom.mix(q, r, u), u), mut out)
+    }
+    t.line(d, mut out)
+}
+/// A conic as `2^depth` quads.
+fn Tracer.conic(mut t: Tracer, a: Dot, b: Dot, c: Dot, w: f32, depth: u32, m: kilat.geom.Mat, mut out: Vec<Mono>) {
+    if depth == 0 {
+        t.quad(Hom.of(m, b.x, b.y), Hom.of(m, c.x, c.y), mut out)
+        return
+    }
+    let (p, q, half) = cut_conic(a, b, c, w)
+    let mid = p.mix(q, 0.5)
+    t.conic(a, p, mid, half, depth - 1, m, mut out)
+    t.conic(mid, q, c, half, depth - 1, m, mut out)
+}
+fn Tracer.close(mut t: Tracer, mut out: Vec<Mono>) {
+    let s = t.start
+    t.line(s, mut out)
+    t.cut = .None
+}
+
+/// Appends the edges of a filled path, each contour closed.
+fn flatten(path: kilat.geom.Path, mat: kilat.geom.Mat, mut out: Vec<Mono>) {
+    if kilat.geom.Mat.affine(mat) { flatten_flat(path, mat, mut out) } else { flatten_deep(path, mat, mut out) }
+}
+fn flatten_deep(path: kilat.geom.Path, mat: kilat.geom.Mat, mut out: Vec<Mono>) {
+    let zero = Hom.of(mat, 0.0, 0.0)
+    let t = Tracer { start: zero, last: zero, cut: .None }
+    let p: [f32] = path.pts
+    let i: u64 = 0
+    let q: u64 = 0
+    let from = Dot { x: 0.0, y: 0.0 }
+    for v in path.verbs {
+        if v == kilat.geom.MOVE {
+            t.close(mut out)
+            t.start = Hom.of(mat, p[i], p[i + 1])
+            t.last = t.start
+            i += 2
+        } else if v == kilat.geom.LINE {
+            t.line(Hom.of(mat, p[i], p[i + 1]), mut out)
+            i += 2
+        } else if v == kilat.geom.QUAD {
+            t.quad(Hom.of(mat, p[i], p[i + 1]), Hom.of(mat, p[i + 2], p[i + 3]), mut out)
+            i += 4
+        } else if v == kilat.geom.CUBIC {
+            t.cubic(Hom.of(mat, p[i], p[i + 1]), Hom.of(mat, p[i + 2], p[i + 3]), Hom.of(mat, p[i + 4], p[i + 5]), mut out)
+            i += 6
+        } else if v == kilat.geom.CONIC {
+            t.conic(from, Dot { x: p[i], y: p[i + 1] }, Dot { x: p[i + 2], y: p[i + 3] }, path.ws[q], 3, mat, mut out)
+            i += 4
+            q += 1
+        } else { t.close(mut out) }
+        if i >= 2 { from = Dot { x: p[i - 2], y: p[i - 1] } }
+    }
+    t.close(mut out)
+}
+fn flatten_flat(path: kilat.geom.Path, mat: kilat.geom.Mat, mut out: Vec<Mono>) {
+    let start = Dot.of(mat, 0.0, 0.0)
+    let last = start
+    let p: [f32] = path.pts
+    let i: u64 = 0
+    let q: u64 = 0
+    for v in path.verbs {
+        if v == kilat.geom.LINE {
+            let b = Dot.of(mat, p[i], p[i + 1])
+            line(last, b, mut out)
+            last = b
+            i += 2
+        } else if v == kilat.geom.QUAD {
+            let c = Dot.of(mat, p[i + 2], p[i + 3])
+            quad(last, Dot.of(mat, p[i], p[i + 1]), c, mut out)
+            last = c
+            i += 4
+        } else if v == kilat.geom.CUBIC {
+            let d = Dot.of(mat, p[i + 4], p[i + 5])
+            cubic(last, Dot.of(mat, p[i], p[i + 1]), Dot.of(mat, p[i + 2], p[i + 3]), d, mut out)
+            last = d
+            i += 6
+        } else if v == kilat.geom.CONIC {
+            let c = Dot.of(mat, p[i + 2], p[i + 3])
+            arc(last, Dot.of(mat, p[i], p[i + 1]), c, path.ws[q], mut out)
+            last = c
+            i += 4
+            q += 1
+        } else {
+            line(last, start, mut out)
+            if v == kilat.geom.MOVE {
+                start = Dot.of(mat, p[i], p[i + 1])
+                i += 2
+            }
+            last = start
+        }
+    }
+    line(last, start, mut out)
+}
+
+/// Corner radii shrunk to fit the box, as CSS does.
+fn RRect.fit(b: RRect) -> RRect {
+    let k = std.f32.min(std.f32.min(ratio(b.w, b.tlx + b.trx), ratio(b.w, b.blx + b.brx)), std.f32.min(ratio(b.h, b.tly + b.bly), ratio(b.h, b.try_ + b.bry)))
+    if k >= 1.0 { return b }
+    RRect { x: b.x, y: b.y, w: b.w, h: b.h, tlx: b.tlx * k, tly: b.tly * k, trx: b.trx * k, try_: b.try_ * k, brx: b.brx * k, bry: b.bry * k, blx: b.blx * k, bly: b.bly * k }
+}
+fn ratio(have: f32, want: f32) -> f32 { if want > have { have / want } else { 1.0 } }
+/// A box made smaller by the same distance on all sides.
+fn RRect.inset(b: RRect, d: f32) -> RRect {
+    RRect { x: b.x + d, y: b.y + d, w: b.w - d * 2.0, h: b.h - d * 2.0, tlx: std.f32.max(b.tlx - d, 0.0), tly: std.f32.max(b.tly - d, 0.0), trx: std.f32.max(b.trx - d, 0.0), try_: std.f32.max(b.try_ - d, 0.0), brx: std.f32.max(b.brx - d, 0.0), bry: std.f32.max(b.bry - d, 0.0), blx: std.f32.max(b.blx - d, 0.0), bly: std.f32.max(b.bly - d, 0.0) }
+}
+/// The width of a ring that is as wide everywhere, when it has round corners.
+fn thin_ring(outer: RRect, inner: RRect) -> Option<f32> {
+    let w = inner.x - outer.x
+    if outer.square() || w <= 0.0 { return .None }
+    let want = outer.fit().inset(w)
+    let have = inner.fit()
+    let same = near(want.y, have.y) && near(want.w, have.w) && near(want.h, have.h) && near(want.tlx, have.tlx) && near(want.tly, have.tly) && near(want.trx, have.trx) && near(want.try_, have.try_) && near(want.brx, have.brx) && near(want.bry, have.bry) && near(want.blx, have.blx) && near(want.bly, have.bly)
+    if same { .Some(w) } else { .None }
+}
+/// Is a square box as far inside another on every side?
+fn even_ring(outer: RRect, inner: RRect) -> bool {
+    let w = inner.x - outer.x
+    w > 0.0 && inner.w > 0.0 && inner.h > 0.0 && near(inner.y - outer.y, w) && near(outer.w - inner.w, 2.0 * w) && near(outer.h - inner.h, 2.0 * w)
+}
+fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.01 }
+pub fn RRect.square(b: RRect) -> bool {
+    (b.tlx <= 0.0 || b.tly <= 0.0) && (b.trx <= 0.0 || b.try_ <= 0.0) && (b.brx <= 0.0 || b.bry <= 0.0) && (b.blx <= 0.0 || b.bly <= 0.0)
+}
+
+/// Adds a rounded box to a path, clockwise, or the other way round when `back`.
+fn trace_box(raw: RRect, back: bool, mut p: kilat.geom.Path) {
+    let b = RRect.fit(raw)
+    let r = b.x + b.w
+    let d = b.y + b.h
+    let w = kilat.geom.QUARTER
+    if b.square() {
+        p.move_to(b.x, b.y)
+        if back { p.line_to(b.x, d); p.line_to(r, d); p.line_to(r, b.y) } else { p.line_to(r, b.y); p.line_to(r, d); p.line_to(b.x, d) }
+        p.close()
+        return
+    }
+    if back {
+        p.move_to(b.x + b.tlx, b.y)
+        p.conic_to(b.x, b.y, b.x, b.y + b.tly, w)
+        p.line_to(b.x, d - b.bly)
+        p.conic_to(b.x, d, b.x + b.blx, d, w)
+        p.line_to(r - b.brx, d)
+        p.conic_to(r, d, r, d - b.bry, w)
+        p.line_to(r, b.y + b.try_)
+        p.conic_to(r, b.y, r - b.trx, b.y, w)
+    } else {
+        p.move_to(b.x + b.tlx, b.y)
+        p.line_to(r - b.trx, b.y)
+        p.conic_to(r, b.y, r, b.y + b.try_, w)
+        p.line_to(r, d - b.bry)
+        p.conic_to(r, d, r - b.brx, d, w)
+        p.line_to(b.x + b.blx, d)
+        p.conic_to(b.x, d, b.x, d - b.bly, w)
+        p.line_to(b.x, b.y + b.tly)
+        p.conic_to(b.x, b.y, b.x + b.tlx, b.y, w)
+    }
+    p.close()
+}
+
+test "a square behind a perspective map keeps only the part in front" {
+    let p = kilat.geom.Path.new()
+    trace_box(RRect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, false, mut p)
+    let list: Vec<Mono> = []
+    flatten(p, kilat.geom.Mat { h: -0.2 }, mut list)
+    let segs: Vec<Seg> = []
+    cut_lines(list, mut segs)
+    assert segs.len() > 0
+    for s in segs { assert s.y0 >= 0.0 && s.y1 >= 0.0 }
+}
+
+test "corner radii larger than the box shrink together" {
+    let b = RRect.fit(RRect { x: 0.0, y: 0.0, w: 10.0, h: 10.0, tlx: 10.0, tly: 10.0, trx: 10.0, try_: 10.0 })
+    assert b.tlx == 5.0 && b.try_ == 5.0
+}

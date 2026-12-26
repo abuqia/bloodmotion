@@ -1,0 +1,352 @@
+namespace kilat.font
+
+/// One glyph while it is being shaped.
+@derive(Copy)
+struct Item {
+    glyph: u32
+    cluster: u32
+    cp: u32
+    mask: u32 = ALL
+    /// GDEF class as a lookup flag bit.
+    class: u8 = 0
+    flags: u8 = 0
+    /// Marks remember which ligature, and which part of it, they sit on. For a ligature `parts` counts its parts.
+    lig: u8 = 0
+    comp: u8 = 0
+    parts: u8 = 1
+}
+priv const IGNORABLE: u8 = 1
+priv const IS_ZWNJ: u8 = 2
+priv const IS_ZWJ: u8 = 4
+priv const HIDDEN: u8 = 8
+priv const MULTIPLIED: u8 = 16
+/// A space the font lacks, drawn as its plain space with a width of its own.
+priv const MADE_SPACE: u8 = 32
+
+/// Font units, y up. `anchor` is how many glyphs back the one this mark sits on is, 0 for none.
+@derive(Copy)
+struct Pos {
+    adv: f32
+    dx: f32 = 0.0
+    dy: f32 = 0.0
+    anchor: u64 = 0
+}
+
+/// The buffers of a shaping run, kept for the next one.
+struct Run {
+    items: Vec<Item>
+    pos: Vec<Pos>
+    /// Matched positions, one frame per nested lookup.
+    stack: Vec<u64>
+    masks: u32
+    ligs: u8
+    /// Matching steps left, so that no font can make a run take forever.
+    fuel: u64
+}
+fn Run.new() -> Run { Run { items: [], pos: [], stack: [], masks: ALL, ligs: 0, fuel: 0 } }
+fn Run.burn(mut r: Run) -> bool {
+    if r.fuel == 0 { return false }
+    r.fuel -= 1
+    true
+}
+
+/// Advances and offsets in ems, dy downward. `cluster` is the byte in the text its characters start at.
+@derive(Copy)
+pub struct Shaped {
+    pub glyph: u32
+    pub cluster: u32
+    pub advance: f32
+    pub dx: f32
+    pub dy: f32
+}
+
+/// Appends the glyphs of one line of text to `out`, in the order they are read. The offsets of a text that runs `back`,
+/// from right to left, count from the left edge of each glyph when the glyphs are set in reverse.
+pub fn Font.shape(f: Font, mut i: Inst, text: str, features: [Feature], back: bool, mut out: Vec<Shaped>) {
+    let from: u64 = 0
+    while from < text.len() {
+        let (end, script) = script_run(text, from)
+        f.shape_run(mut i, text, from, end, script, features, back, mut out)
+        from = end
+    }
+}
+
+/// Where the run of one script that starts at `from` ends. Common characters go with their neighbours.
+priv fn script_run(text: str, from: u64) -> (u64, u64) {
+    let script = COMMON
+    let at = from
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        let own = script_of(c.c)
+        if own != COMMON && script != COMMON && own != script { return (at, script) }
+        if own != COMMON { script = own }
+        at += c.len
+    }
+    (at, script)
+}
+
+fn Font.shape_run(f: Font, mut i: Inst, text: str, from: u64, end: u64, script: u64, features: [Feature], back: bool, mut out: Vec<Shaped>) {
+    let p = f.plan_index(mut i, script, features)
+    let r = std.mem.replace(mut i.run, Run.new())
+    r.items.clear()
+    r.masks = ALL
+    r.ligs = 0
+    r.fuel = 100_000 + (end - from) * 20_000
+    f.fill(text, from, end, mut r)
+    if i.plans[p].fractions { mark_fractions(mut r) }
+    if script == ARABIC { join_letters(mut r) }
+    if back { f.mirror(mut r) }
+    for k in i.plans[p].gsub { f.run_lookup(.Sub, i.gdef, k, mut r) }
+    f.start_positions(mut i, mut r)
+    for k in i.plans[p].gpos { f.run_lookup(.Pos, i.gdef, k, mut r) }
+    if i.plans[p].kern { f.kern(mut r) }
+    f.finish(mut r, back, mut out)
+    i.run = r
+}
+
+/// The plan for a script and set of features, made on first use.
+fn Font.plan_index(f: Font, mut i: Inst, script: u64, features: [Feature]) -> u64 {
+    for k in 0..i.plans.len() {
+        if i.plans[k].script == script && same_changes(i.plans[k].changes, features) { return k }
+    }
+    let changes: Vec<Want> = []
+    for x in features { changes.push(Want { tag: tag(x.tag), value: x.value.to_u64() }) }
+    let p = f.plan(i.coords, script, changes)
+    i.plans.push(p)
+    i.plans.len() - 1
+}
+priv fn same_changes(a: [Want], b: [Feature]) -> bool {
+    if a.len() != b.len() { return false }
+    for k in 0..a.len() {
+        if a[k].value != b[k].value.to_u64() || a[k].tag != tag(b[k].tag) { return false }
+    }
+    true
+}
+
+/// Characters to glyphs, composing accents where the font has the composed letter.
+fn Font.fill(f: Font, text: str, from: u64, end: u64, mut r: Run) {
+    let d: [u8] = text
+    let at = from
+    let joined = false
+    while at < end {
+        let cluster = at.to_u32()
+        if d[at] < 0x80 {
+            r.items.push(f.item(d[at].to_u32(), cluster))
+            at += 1
+            joined = false
+            continue
+        }
+        let c = std.text.decode_char(text, at)
+        at += c.len
+        let n = r.items.len()
+        let grows = n > 0 && (continues_cluster(c.c) || joined || flag_pair(r.items, c.c))
+        joined = c.c == ZWJ
+        if c.c == SARA_AM {
+            f.push_sara_am(mut r, cluster)
+            continue
+        }
+        if grows && f.join_accent(mut r.items[n - 1], c.c) { continue }
+        f.push_char(mut r, c.c, if grows { r.items[n - 1].cluster } else { cluster })
+    }
+}
+
+/// Two regional indicators make one flag. The third starts another.
+priv fn flag_pair(items: [Item], cp: u32) -> bool {
+    if cp < 0x1F1E6 || cp > 0x1F1FF { return false }
+    let run: u64 = 0
+    while run < items.len() {
+        let before = items[items.len() - 1 - run].cp
+        if before < 0x1F1E6 || before > 0x1F1FF { break }
+        run += 1
+    }
+    run % 2 == 1
+}
+
+fn Font.join_accent(f: Font, mut base: Item, mark: u32) -> bool {
+    let whole = compose(base.cp, mark)
+    if whole == 0 && is_below(mark) {
+        // A mark below may be typed after one above. Compose it first, as canonical order has it.
+        let (letter, above) = decompose(base.cp)
+        if letter != 0 && !is_below(above) { whole = compose(compose(letter, mark), above) }
+    }
+    if whole == 0 || f.glyph(whole) == 0 { return false }
+    base = f.item(whole, base.cluster)
+    true
+}
+
+priv fn is_below(cp: u32) -> bool { cp >= 0x323 && cp <= 0x333 }
+
+fn Font.push_char(f: Font, mut r: Run, cp: u32, cluster: u32) {
+    let it = f.item(cp, cluster)
+    if it.glyph != 0 || it.flags & IGNORABLE != 0 {
+        r.items.push(it)
+        return
+    }
+    if f.can_split(cp) {
+        let (a, b) = decompose(cp)
+        f.push_char(mut r, a, cluster)
+        f.push_char(mut r, b, cluster)
+        return
+    }
+    if cp == 0x2011 { it.glyph = f.glyph(0x2010) }
+    if made_space(cp) > 0.0 {
+        it.glyph = f.glyph(' ')
+        it.flags |= MADE_SPACE
+    }
+    r.items.push(it)
+}
+
+/// The width of a character in ems.
+pub fn Font.advance_of(f: Font, mut i: Inst, cp: u32) -> f32 { f.advance_units(mut i.advances, i.coords, i.hvar, f.glyph(cp)) / f.units }
+/// Whether the font has every part of an accented letter it lacks.
+fn Font.can_split(f: Font, cp: u32) -> bool {
+    let (a, b) = decompose(cp)
+    a != 0 && f.glyph(b) != 0 && (f.glyph(a) != 0 || f.can_split(a))
+}
+
+fn Font.item(f: Font, cp: u32, cluster: u32) -> Item {
+    let glyph = f.glyph(cp)
+    let it = Item { glyph, cluster, cp }
+    if cp < 0x80 && f.classes.len() > 0 {
+        it.class = f.classes[glyph]
+        return it
+    }
+    if is_ignorable(cp) {
+        it.flags = IGNORABLE
+        if cp == ZWNJ { it.flags |= IS_ZWNJ }
+        if cp == ZWJ { it.flags |= IS_ZWJ }
+        if cp == 0x34F || cp >= 0xE0020 { it.flags |= HIDDEN }
+    }
+    it.class = f.glyph_class(glyph, if is_mark(cp) && it.flags == 0 { MARK } else { BASE })
+    it
+}
+
+/// A glyph's GDEF class, or `guess` when the font has no GDEF classes.
+fn Font.glyph_class(f: Font, glyph: u32, guess: u8) -> u8 {
+    if glyph < f.classes.len() { f.classes[glyph] } else { guess }
+}
+
+/// The width in ems of a space the font may lack, 0 for other characters. HarfBuzz makes them out of the plain space,
+/// U+202F half as wide, U+2007 as wide as a digit and U+2008 as a full stop.
+pub fn made_space(cp: u32) -> f32 {
+    match cp {
+        0x2000 | 0x2002 | 0x2007 => 0.5
+        0x2001 | 0x2003 | 0x3000 => 1.0
+        0x2004 => 0.333333
+        0x2005 | 0x2008 | 0x202F | 0xA0 => 0.25
+        0x2006 => 0.166667
+        0x2009 => 0.2
+        0x200A => 0.0625
+        0x205F => 0.222222
+        _ => 0.0
+    }
+}
+
+priv const SARA_AM: u32 = 0xE33
+/// Thai SARA AM is a ring over the consonant, before any tone mark, and a vowel after it.
+fn Font.push_sara_am(f: Font, mut r: Run, cluster: u32) {
+    let at = r.items.len()
+    while at > 0 && thai_above(r.items[at - 1].cp) { at -= 1 }
+    let owner = if at > 0 { r.items[at - 1].cluster } else { cluster }
+    r.insert(at, f.item(0xE4D, owner))
+    r.items.push(f.item(0xE32, owner))
+}
+priv fn thai_above(cp: u32) -> bool { cp == 0xE31 || (cp >= 0xE34 && cp <= 0xE37) || (cp >= 0xE47 && cp <= 0xE4E) }
+
+priv const ARABIC: u64 = 0x61726162
+/// How an Arabic letter joins: 0 not at all, 1 only with the letter before it, 2 with both, 3 marks, which change nothing.
+priv fn joining(cp: u32) -> u8 {
+    if cp == ZWJ || cp == 0x640 { return 2 }
+    if cp == ZWNJ { return 0 }
+    if is_mark(cp) || cp == 0x34F { return 3 }
+    if (cp >= 0x622 && cp <= 0x625) || cp == 0x627 || cp == 0x629 || (cp >= 0x62F && cp <= 0x632) || cp == 0x648 { return 1 }
+    if (cp >= 0x671 && cp <= 0x673) || (cp >= 0x675 && cp <= 0x677) || (cp >= 0x688 && cp <= 0x699) || cp == 0x6C0 || (cp >= 0x6C3 && cp <= 0x6CB) || cp == 0x6CD || cp == 0x6CF || cp == 0x6D2 || cp == 0x6D3 || cp == 0x6D5 || cp == 0x6EE || cp == 0x6EF { return 1 }
+    if (cp >= 0x759 && cp <= 0x75B) || cp == 0x76B || cp == 0x76C || cp == 0x771 || cp == 0x773 || cp == 0x774 || cp == 0x778 || cp == 0x779 { return 1 }
+    if (cp >= 0x620 && cp <= 0x64A && cp != 0x621) || (cp >= 0x66E && cp <= 0x6D3 && cp != 0x674) || (cp >= 0x6FA && cp <= 0x6FF && cp != 0x6FD && cp != 0x6FE) || (cp >= 0x750 && cp <= 0x77F) { return 2 }
+    0
+}
+/// Gives every letter the form its neighbours ask for. The fonts hold the forms under the features isol, fina, medi and init.
+priv fn join_letters(mut r: Run) {
+    r.masks |= ISOL | FINA | MEDI | INIT
+    let prev = NOT_COVERED
+    for k in 0..r.items.len() {
+        let j = joining(r.items[k].cp)
+        if j == 3 { continue }
+        let linked = false
+        if prev != NOT_COVERED && j != 0 {
+            let m = r.items[prev].mask
+            if joining(r.items[prev].cp) == 2 {
+                linked = true
+                r.items[prev].mask = (m & ~(ISOL | FINA)) | (if m & FINA != 0 { MEDI } else { INIT })
+            }
+        }
+        if j != 0 { r.items[k].mask |= if linked { FINA } else { ISOL } }
+        prev = k
+    }
+}
+/// Brackets and arrows of comparison turn round in text that runs from right to left.
+fn Font.mirror(f: Font, mut r: Run) {
+    for k in 0..r.items.len() {
+        let c = r.items[k].cp
+        let to: u32 = match c { 40 => 41, 41 => 40, 60 => 62, 62 => 60, 91 => 93, 93 => 91, 123 => 125, 125 => 123, 0xAB => 0xBB, 0xBB => 0xAB, 0x2039 => 0x203A, 0x203A => 0x2039, 0x2264 => 0x2265, 0x2265 => 0x2264, 0x3008 => 0x3009, 0x3009 => 0x3008, _ => 0 }
+        if to != 0 && f.glyph(to) != 0 { let m = r.items[k].mask; r.items[k] = f.item(to, r.items[k].cluster); r.items[k].mask = m }
+    }
+}
+
+/// Digits on either side of U+2044 become a numerator and a denominator.
+priv fn mark_fractions(mut r: Run) {
+    let n = r.items.len()
+    for k in 0..n {
+        if r.items[k].cp != 0x2044 { continue }
+        r.masks |= ALL | NUMERATOR | DENOMINATOR | FRACTION
+        r.items[k].mask |= FRACTION
+        let a = k
+        while a > 0 && is_digit(r.items[a - 1].cp) {
+            a -= 1
+            r.items[a].mask |= NUMERATOR | FRACTION
+        }
+        let b = k + 1
+        while b < n && is_digit(r.items[b].cp) {
+            r.items[b].mask |= DENOMINATOR | FRACTION
+            b += 1
+        }
+    }
+}
+priv fn is_digit(cp: u32) -> bool { cp >= '0' && cp <= '9' }
+
+fn Font.start_positions(f: Font, mut i: Inst, mut r: Run) {
+    r.pos.clear()
+    for it in r.items {
+        let adv = f.advance_units(mut i.advances, i.coords, i.hvar, it.glyph)
+        if it.flags & MADE_SPACE != 0 && it.cp != 0xA0 {
+            let like = if it.cp == 0x2007 { f.glyph('0') } else if it.cp == 0x2008 { f.glyph('.') } else { 0 }
+            adv = if it.cp == 0x202F { adv / 2.0 } else if like != 0 { f.advance_units(mut i.advances, i.coords, i.hvar, like) } else { made_space(it.cp) * f.units }
+        }
+        r.pos.push(Pos { adv })
+    }
+}
+
+/// Drops the advances of marks, sets marks on their bases, and hands the glyphs over.
+fn Font.finish(f: Font, mut r: Run, back: bool, mut out: Vec<Shaped>) {
+    let free = !f.t.gpos.has()
+    for k in 0..r.items.len() {
+        let it = r.items[k]
+        if it.class & MARK != 0 {
+            if free { r.pos[k].dx -= r.pos[k].adv }
+            r.pos[k].adv = 0.0
+        }
+        if it.flags & IGNORABLE != 0 { r.pos[k].adv = 0.0 }
+        let p = r.pos[k]
+        if p.anchor > 0 {
+            let base = r.pos[k - p.anchor]
+            p.dx += base.dx
+            p.dy += base.dy
+            if back { for q in k - p.anchor + 1..k + 1 { p.dx += r.pos[q].adv } }
+            else { for q in k - p.anchor..k { p.dx -= r.pos[q].adv } }
+            r.pos[k] = p
+        }
+        if it.flags & IGNORABLE != 0 { continue }
+        let em = f.units
+        out.push(Shaped { glyph: it.glyph, cluster: it.cluster, advance: p.adv / em, dx: p.dx / em, dy: 0.0 - p.dy / em })
+    }
+}

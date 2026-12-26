@@ -1,0 +1,143 @@
+namespace kilat.dom
+
+// `border-image`: a picture cut into nine pieces and laid along the border.
+
+/// `slices`, `widths` and `outsets` go top, right, bottom, left. A slice is in pixels of the picture or a share of it.
+@derive(Eq)
+pub struct Frame {
+    pub img: Img = .None
+    pub slices: Vec<Len> = []
+    pub filled: bool = false
+    /// 0 a multiple of the border's width, 1 a length or a share of the box, 2 as wide as the slice.
+    pub widths: Vec<(u8, Len)> = []
+    pub outsets: Vec<(u8, Len)> = []
+    /// 0 stretch, 1 repeat, 2 round, 3 space.
+    pub across: u8 = 0
+    pub down: u8 = 0
+}
+
+priv fn laid(s: str) -> Option<u8> { match s { "stretch" => .Some(0), "repeat" => .Some(1), "round" => .Some(2), "space" => .Some(3), _ => .None } }
+priv fn four_of<T: Clone>(v: Vec<T>) -> Vec<T> {
+    if v.len() == 0 { return [] }
+    let a = v[0].clone()
+    let b = if v.len() > 1 { v[1].clone() } else { a.clone() }
+    let c = if v.len() > 2 { v[2].clone() } else { a.clone() }
+    let d = if v.len() > 3 { v[3].clone() } else { b.clone() }
+    [a, b, c, d]
+}
+priv fn read_slices(w: Vec<str>, mut f: Frame) {
+    let v: Vec<Len> = []
+    f.filled = false
+    for x in w { if x == "fill" { f.filled = true } else if x.ends_with("%") { v.push(Len { pct: number(x) }) } else { v.push(Len { px: number(x) }) } }
+    f.slices = four_of(v)
+}
+priv fn read_wides(w: Vec<str>, u: Units) -> Vec<(u8, Len)> {
+    let v: Vec<(u8, Len)> = []
+    for x in w { v.push(if x == "auto" { (2, Len {}) } else if is_plain_number(x) { (0, Len { px: number(x) }) } else { (1, len_or(x, u, Len {})) }) }
+    four_of(v)
+}
+pub fn put_frame(mut st: Style, prop: str, s: str, u: Units) {
+    let f = Frame {}
+    if !prop.ends_with("border-image") { if st.frame is .Some(q) { f = q.clone() } }
+    let w = pieces(slashed(s))
+    match prop {
+        "border-image-source" => f.img = read_image(s, u)
+        "border-image-slice" => read_slices(w, mut f)
+        "border-image-width" => f.widths = read_wides(w, u)
+        "border-image-outset" => f.outsets = read_wides(w, u)
+        "border-image-repeat" => { f.across = laid(w[0]) ?? 0; f.down = laid(w[w.len() - 1]) ?? 0 }
+        _ => {
+            let parts: [Vec<str>; 3] = [[], [], []]
+            let part: u64 = 0
+            let ways: Vec<u8> = []
+            for x in w {
+                if x == "/" { part = std.num.min(part + 1, 2); continue }
+                if laid(x) is .Some(k) { ways.push(k); continue }
+                let g = read_image(x, u)
+                if g != .None { f.img = g; continue }
+                if x != "none" { parts[part].push(x.clone()) }
+            }
+            if parts[0].len() > 0 { read_slices(parts[0], mut f) }
+            f.widths = read_wides(parts[1], u)
+            f.outsets = read_wides(parts[2], u)
+            if ways.len() > 0 { f.across = ways[0]; f.down = ways[ways.len() - 1] }
+        }
+    }
+    st.frame = if f == (Frame {}) { .None } else { .Some(f) }
+}
+
+/// Where tiles `size` long go along `room`: how long each becomes, where the first starts, and the way from one to the next. None when not even one fits.
+priv fn along_edge(how: u8, room: f32, size: f32) -> Option<(f32, f32, f32)> {
+    if size <= 0.0 || room <= 0.0 { return .None }
+    match how {
+        1 => { let first = (room - size) / 2.0; .Some((size, first - std.f32.ceil(first / size) * size, size)) }
+        2 => { let n = most(1.0, round(room / size)); .Some((room / n, 0.0, room / n)) }
+        3 => { let n = std.f32.floor(room / size + 0.0001); if n < 1.0 { return .None }; let gap = (room - n * size) / (n + 1.0); .Some((size, gap, size + gap)) }
+        _ => .Some((room, 0.0, room))
+    }
+}
+
+/// Paints the picture border of a box, and says whether there was one.
+pub fn Painter.frame(mut o: Painter, f: Fonts, st: Style, border: [f32; 4], box: kilat.gfx.RRect, mat: kilat.geom.Mat) -> bool {
+    let .Some(r) = st.frame else { return false }
+    if r.img == .None { return false }
+    let out: [f32; 4] = [0.0; 4]
+    for k in 0..4u64 { if r.outsets.len() == 4 { let q = r.outsets[k]; out[k] = if q.0 == 0 { q.1.px * border[k] } else { q.1.px } } }
+    let (x, y) = (round(box.x - out[3]), round(box.y - out[0]))
+    let (w, h) = (round(box.x + box.w + out[1]) - x, round(box.y + box.h + out[2]) - y)
+    let (id, nw, nh) = if r.img is .Url(u) { if o.images.by_url.lookup(u) is .Some(p) { (p.id, p.w, p.h) } else { (NONE, 0.0f32, 0.0f32) } } else { (NONE, w, h) }
+    if r.img is .Url(_) && (id == NONE || nw <= 0.0 || nh <= 0.0) { return false }
+    let (cut, wide): ([f32; 4], [f32; 4]) = ([0.0; 4], border)
+    for k in 0..4u64 {
+        let full = if k % 2 == 0 { nh } else { nw }
+        cut[k] = if r.slices.len() == 4 { most(0.0, least(full, r.slices[k].px + r.slices[k].pct * full / 100.0)) } else { full }
+        if r.widths.len() == 4 { let q = r.widths[k]; wide[k] = if q.0 == 0 { q.1.px * border[k] } else if q.0 == 1 { q.1.of(if k % 2 == 0 { h } else { w }) } else { cut[k] } }
+    }
+    let tight = least(1.0, least(if wide[1] + wide[3] > 0.0 { w / (wide[1] + wide[3]) } else { 1.0 }, if wide[0] + wide[2] > 0.0 { h / (wide[0] + wide[2]) } else { 1.0 }))
+    for k in 0..4u64 { wide[k] = if tight < 1.0 { std.f32.floor(wide[k] * tight) } else { round(wide[k]) } }
+    let (sx, sy): ([f32; 4], [f32; 4]) = ([0.0, cut[3], nw - cut[1], nw], [0.0, cut[0], nh - cut[2], nh])
+    let (dx, dy): ([f32; 4], [f32; 4]) = ([x, x + wide[3], x + w - wide[1], x + w], [y, y + wide[0], y + h - wide[2], y + h])
+    for row in 0..3u64 { for col in 0..3u64 {
+        if row == 1 && col == 1 && !r.filled { continue }
+        let (sw, sh) = (sx[col + 1] - sx[col], sy[row + 1] - sy[row])
+        let to = kilat.gfx.RRect { x: dx[col], y: dy[row], w: dx[col + 1] - dx[col], h: dy[row + 1] - dy[row] }
+        if sw <= 0.0 || sh <= 0.0 || to.w <= 0.0 || to.h <= 0.0 { continue }
+        // Pieces along a side grow as much as that side is thick. The middle follows the top and the left.
+        let kx = if row == 0 { to.h / sh } else if row == 2 { to.h / sh } else if cut[0] > 0.0 && wide[0] > 0.0 { wide[0] / cut[0] } else if cut[2] > 0.0 && wide[2] > 0.0 { wide[2] / cut[2] } else { 1.0 }
+        let ky = if col != 1 { to.w / sw } else if cut[3] > 0.0 && wide[3] > 0.0 { wide[3] / cut[3] } else if cut[1] > 0.0 && wide[1] > 0.0 { wide[1] / cut[1] } else { 1.0 }
+        let across = if col == 1 && r.across > 0 { along_edge(r.across, to.w, sw * kx) } else { Option<(f32, f32, f32)>.Some((to.w, 0.0f32, to.w)) }
+        let down = if row == 1 && r.down > 0 { along_edge(r.down, to.h, sh * ky) } else { Option<(f32, f32, f32)>.Some((to.h, 0.0f32, to.h)) }
+        let .Some(a) = across else { continue }
+        let .Some(b) = down else { continue }
+        let many = a.0 < to.w - 0.01 || b.0 < to.h - 0.01
+        if many { o.ops.push(.ClipBox { rect: to, mat }) }
+        let ty = b.1
+        while ty < to.h - 0.01 {
+            let tx = a.1
+            while tx < to.w - 0.01 {
+                o.piece(f, st, r.img, id, nw, nh, kilat.gfx.RRect { x: sx[col], y: sy[row], w: sw, h: sh }, kilat.gfx.RRect { x: to.x + tx, y: to.y + ty, w: a.0, h: b.0 }, mat)
+                tx += a.2
+            }
+            ty += b.2
+        }
+        if many { o.pop() }
+    } }
+    true
+}
+/// One piece of the picture, `from` in its own pixels, stretched over `to`.
+priv fn Painter.piece(mut o: Painter, f: Fonts, st: Style, img: Img, id: u32, nw: f32, nh: f32, from: kilat.gfx.RRect, to: kilat.gfx.RRect, mat: kilat.geom.Mat) {
+    let (kx, ky) = (to.w / from.w, to.h / from.h)
+    let place = kilat.geom.Mat.mul(mat, kilat.geom.Mat { a: kx, b: 0.0, c: 0.0, d: ky, e: to.x - from.x * kx, f: to.y - from.y * ky })
+    if img is .Grad(g) { o.ops.push(.Box { rect: from, mat: place, paint: grad_paint(g, 0.0, 0.0, nw, nh, st.inh.color) }); return }
+    let file = o.images.vector_of(id)
+    if file == NONE { o.ops.push(.Picture { image: id, sx: from.x, sy: from.y, sw: from.w, sh: from.h, to, smooth: !st.inh.pixelated, alpha: 1.0, mat, blend: .Over }); return }
+    o.ops.push(.ClipBox { rect: to, mat })
+    o.vector(f, file.to_u64(), nw, nh, place)
+    o.pop()
+}
+
+test "tiles along an edge" {
+    assert along_edge(2, 100.0, 30.0) == .Some((100.0 / 3.0, 0.0, 100.0 / 3.0))
+    assert along_edge(3, 100.0, 30.0) == .Some((30.0, 2.5, 32.5))
+    assert along_edge(3, 20.0, 30.0) is .None
+}

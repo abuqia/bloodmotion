@@ -1,0 +1,25 @@
+#!/bin/bash
+# export [truth]: renders tests/export/page in every format and compares it with what HyperFrames makes of it (tests/export/truth): size, rate, length, pixel format, colour tags, pictures and alpha.
+# Prints one line per format with the PSNR of the pictures over green and of the alpha channel. With `truth` it makes HyperFrames' files anew (some minutes).
+. "$(dirname "$0")/env.sh"; cd "$TOP"; APP=${APP:-out/bloodmotion}; P=tests/export/page; R=tests/export/truth
+kinds="mp4 webm mov gif png-sequence 4k 444 ntsc range vars"
+order() { case $1 in 4k) echo "--resolution 4k";; 444) echo "--chroma-subsampling 444 --quality delivery";; ntsc) echo "--fps 30000/1001 --quality draft";; range) echo "--start 0.2 --end 0.6 --quality standard";; vars) echo '--variables {"word":"Dua","tint":"#2a8","side":"right"}';; *) echo "--format $1";; esac; }
+name() { case $1 in webm) echo webm.webm;; mov) echo mov.mov;; gif) echo gif.gif;; png-sequence) echo png-sequence;; *) echo "$1.mp4";; esac; }
+if [ "$1" = truth ]; then
+  export HYPERFRAMES_RENDER_LOCK=off HYPERFRAMES_NO_TELEMETRY=1 DO_NOT_TRACK=1; mkdir -p $R; for k in $kinds; do slot chrome 1 node "$HF/hyperframes/dist/cli.js" render $P $(order $k) -o "$R/$(name $k)" --quiet || exit 1; done; exit
+fi
+T=$(mktemp -d /tmp/bm-XXXXXX); trap 'rm -rf "$T"' EXIT; bad=0
+facts() { [ -d "$1" ] && { ls "$1" | wc -l; ffprobe -v error -show_entries stream=width,height,pix_fmt -of csv=p=0 "$1/frame_000001.png"; return; }; ffprobe -v error -select_streams v -count_frames -show_entries stream=codec_name,profile,codec_tag_string,width,height,pix_fmt,color_range,color_space,color_transfer,color_primaries,r_frame_rate,nb_read_frames,duration:stream_tags=alpha_mode:format=duration -of default=nk=1:nw=1 "$1" | tr '\n' ' '; }
+input() { case $1 in *.webm) echo "-c:v libvpx-vp9 -i $1";; */png-sequence) echo "-framerate 30 -i $1/frame_%06d.png";; *) echo "-i $1";; esac; }
+psnr() { ffmpeg -nostdin -v info $(input $1) $(input $2) -lavfi "$3" -f null - 2>&1 | grep -o 'average:[0-9.inf]*' | tail -1 | cut -d: -f2; }
+for k in $kinds; do ( "$APP" render $P $(order $k) -o "$T/$(name $k)" --quiet > "$T/$k.log" 2>&1 || cat "$T/$k.log" ) & [ $(jobs -r | wc -l) -lt 3 ] || wait -n; done; wait
+printf '%-13s %-9s %-9s %s\n' format pictures alpha facts
+for k in $kinds; do
+  a=$T/$(name $k); b=$R/$(name $k); fa=$(facts $a); fb=$(facts $b)
+  over='[0:v]format=rgba,premultiply=inplace=1[a];[1:v]format=rgba,premultiply=inplace=1[b];[a][b]psnr'; pic=$(psnr $a $b "$over"); al=-
+  case $k in webm|mov|png-sequence|gif) al=$(psnr $a $b '[0:v]format=yuva444p,alphaextract[a];[1:v]format=yuva444p,alphaextract[b];[a][b]psnr');; esac
+  same=same; [ "$fa" = "$fb" ] || { same="DIFFERENT: $fa / $fb"; bad=1; }
+  printf '%-13s %-9s %-9s %s\n' $k "${pic:-none}" "${al:-none}" "$same"
+  awk -v p="${pic:-0}" -v a="$al" 'BEGIN { exit !((p != "inf" && p + 0 < 30) || (a != "-" && a != "inf" && a + 0 < 30)) }' && { echo "  $k is too far from HyperFrames"; bad=1; }
+done
+exit $bad

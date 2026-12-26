@@ -1,0 +1,290 @@
+namespace kilat.dom
+
+priv struct Bend {
+    box: u32
+    /// Sizes along the main axis are border boxes; `gap` is the main margins.
+    basis: f32, size: f32, lo: f32, hi: f32, gap: f32, side: f32
+    grow: f32, shrink: f32, inner: f32
+    fixed: bool, cross: f32
+}
+
+priv fn autos(st: Style) -> [bool; 4] { [st.margin[0].is_auto(), st.margin[1].is_auto(), st.margin[2].is_auto(), st.margin[3].is_auto()] }
+
+pub fn Layout.flex(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32, w: f32, h: f32) -> f32 {
+    let i = b.to_u64()
+    let st = s[l.boxes[i].style.to_u64()]
+    let row = st.row
+    let (left, top) = (edges(l.boxes[i], 3), edges(l.boxes[i], 0))
+    let main = if row { w } else { h }
+    let gap = lu(if row { st.gap_x.of(w) } else { st.gap_y.of(if is_open(h) { 0.0 } else { h }) })
+    let cross_gap = lu(if row { st.gap_y.of(if is_open(h) { 0.0 } else { h }) } else { st.gap_x.of(w) })
+    let k = l.boxes[i].first
+    while k != NONE { if l.boxes[k.to_u64()].out { l.boxes[k.to_u64()].sx = left; l.boxes[k.to_u64()].sy = top }; k = l.boxes[k.to_u64()].next }
+    let kids = l.kids(b)
+    kids.sort_by { x, y => s[l.boxes[x.to_u64()].style.to_u64()].order.cmp(s[l.boxes[y.to_u64()].style.to_u64()].order) }
+    let all: Vec<Bend> = []
+    for x in kids { let m = l.bend(s, f, x, row, w, h, st); all.push(m) }
+    // Lines
+    let cuts: Vec<u64> = [0]
+    if st.flex_wrap > 0 && !is_open(main) {
+        let sum: f32 = 0.0
+        for n in 0..all.len() {
+            let from = cuts[cuts.len() - 1]
+            let one = clamp(all[n].basis, all[n].lo, all[n].hi) + all[n].gap
+            let next = sum + one + (if n > from { gap } else { 0.0 })
+            if n > from && next > main + 0.01 { cuts.push(n); sum = one } else { sum = next }
+        }
+    }
+    cuts.push(all.len())
+    let lines = cuts.len() - 1
+    let heights: Vec<f32> = []
+    let rises: Vec<f32> = []
+    for q in 0..lines {
+        flex_sizes(mut all, cuts[q], cuts[q + 1], main, gap)
+        let tallest: f32 = 0.0
+        let above: f32 = 0.0
+        let below: f32 = 0.0
+        for n in cuts[q]..cuts[q + 1] {
+            let x = all[n].box
+            let xi = x.to_u64()
+            let kst = s[l.boxes[xi].style.to_u64()]
+            let stretch = will_stretch(kst, st, row)
+            if row { l.put(s, f, x, w, h, all[n].size, OPEN) }
+            else {
+                let cross = OPEN
+                if l.boxes[xi].kind != .Picture && is_open(size_of(kst.w, w, wide(l.boxes[xi]), kst.border_box)) {
+                    if stretch && lines == 1 { cross = l.clamp_w(s, f, x, w - l.boxes[xi].margin[1] - l.boxes[xi].margin[3], w) }
+                    else if !(kst.aspect > 0.0) { let (lo, hi) = l.intrinsic(s, f, x); l.edge(s, x, w); cross = l.clamp_w(s, f, x, least(most(lo, w - l.boxes[xi].margin[1] - l.boxes[xi].margin[3]), hi), w) }
+                    else { cross = from_height(kst, l.boxes[xi], all[n].size) }
+                }
+                l.put(s, f, x, w, h, cross, all[n].size)
+            }
+            all[n].cross = if row { l.boxes[xi].h } else { l.boxes[xi].w }
+            all[n].side = if row { l.boxes[xi].margin[0] + l.boxes[xi].margin[2] } else { l.boxes[xi].margin[1] + l.boxes[xi].margin[3] }
+            if row && own(kst.align_self, st.align_items) == .Baseline {
+                let base = l.item_base(x)
+                above = most(above, base + l.boxes[xi].margin[0])
+                below = most(below, l.boxes[xi].h - base + l.boxes[xi].margin[2])
+            } else { tallest = most(tallest, all[n].cross + all[n].side) }
+        }
+        heights.push(most(tallest, above + below))
+        rises.push(above)
+    }
+    let cross_room = if row { h } else { w }
+    if lines == 1 && !is_open(cross_room) && st.flex_wrap == 0 { heights[0] = cross_room }
+    let total = cross_gap * (lines - 1).to_f32()
+    for v in heights { total += v }
+    let used_main: f32 = 0.0
+    let y: f32 = 0.0
+    let step: f32 = 0.0
+    if !is_open(cross_room) && st.flex_wrap > 0 {
+        let free = cross_room - total
+        let how = st.align_content
+        if (how == .Normal || how == .Stretch) && free > 0.0 { for q in 0..lines { heights[q] += free / lines.to_f32() } }
+        else { let (a, z) = spread(how, free, lines, false); y = a; step = z }
+    }
+    let turned = st.flex_wrap == 2
+    if turned && !is_open(cross_room) { y = cross_room - y }
+    for q in 0..lines {
+        if turned { y -= heights[q] }
+        let used = gap * (std.num.max(cuts[q + 1], cuts[q] + 1) - cuts[q] - 1).to_f32()
+        for n in cuts[q]..cuts[q + 1] { used += all[n].size + all[n].gap }
+        used_main = most(used_main, used)
+        let free = (if is_open(main) { used } else { main }) - used
+        let loose: f32 = 0.0
+        for n in cuts[q]..cuts[q + 1] { let a = autos(s[l.boxes[all[n].box.to_u64()].style.to_u64()]); if row { if a[1] { loose += 1.0 }; if a[3] { loose += 1.0 } } else { if a[0] { loose += 1.0 }; if a[2] { loose += 1.0 } } }
+        let share = if loose > 0.0 && free > 0.0 { free / loose } else { 0.0 }
+        let (start, between) = if loose > 0.0 && free > 0.0 { (0.0f32, 0.0f32) } else { spread(if st.inh.rtl && row { other_side(st.justify_content) } else { st.justify_content }, free, cuts[q + 1] - cuts[q], st.backward) }
+        let x = start
+        for n in cuts[q]..cuts[q + 1] {
+            let id = all[n].box
+            let xi = id.to_u64()
+            let kst = s[l.boxes[xi].style.to_u64()]
+            let a = autos(kst)
+            if st.inh.rtl { a = [a[0], a[3], a[2], a[1]] }
+            let how = own(kst.align_self, st.align_items)
+            if will_stretch(kst, st, row) {
+                let full = heights[q] - all[n].side
+                if row {
+                    let v = clamp_h(kst, l.boxes[xi], most(full, tall(l.boxes[xi])), h)
+                    if v != l.boxes[xi].h { l.put(s, f, id, w, h, all[n].size, v) }
+                } else {
+                    let v = l.clamp_w(s, f, id, most(full, wide(l.boxes[xi])), w)
+                    if v != l.boxes[xi].w { l.put(s, f, id, w, h, v, all[n].size) }
+                }
+                all[n].cross = if row { l.boxes[xi].h } else { l.boxes[xi].w }
+            }
+            let m = l.boxes[xi].margin
+            let room = heights[q] - all[n].cross - all[n].side
+            let (near, far) = if row { (a[0], a[2]) } else { (a[3], a[1]) }
+            let d = if near && far { most(0.0, room / 2.0) } else if near { most(0.0, room) } else if far { 0.0 } else {
+                match how { .Center => room / 2.0, .SafeCenter => most(0.0, room) / 2.0, .Far => room, .Near => 0.0, .SafeEnd | .SafeFar => most(0.0, room), .End | .Right => if turned { 0.0 } else { room }, .Baseline => if row { rises[q] - l.item_base(id) - m[0] } else { 0.0 }, _ => if turned { room } else { 0.0 } }
+            }
+            let lead = (if row { if a[3] { share } else { 0.0 } } else if a[0] { share } else { 0.0 })
+            let tail = (if row { if a[1] { share } else { 0.0 } } else if a[2] { share } else { 0.0 })
+            let at = x + lead + (if row { m[3] } else { m[0] })
+            if st.backward { at = (if is_open(main) { used } else { main }) - x - lead - all[n].size - (if row { m[1] } else { m[2] }) }
+            if row { l.boxes[xi].x = left + lu(at); l.boxes[xi].y = top + y + lu(d) + m[0] } else { l.boxes[xi].y = top + lu(at); l.boxes[xi].x = left + y + lu(d) + m[3] }
+            if st.inh.rtl { l.flip_x(id, left, w) }
+            x += lead + tail + all[n].size + all[n].gap + gap + between
+        }
+        if turned { y -= cross_gap + step } else { y += heights[q] + cross_gap + step }
+    }
+    if all.len() > 0 {
+        let one = all[0].box
+        let v = l.item_base(one)
+        l.boxes[i].base = l.boxes[one.to_u64()].y + v
+        l.boxes[i].last_base = l.boxes[i].base
+    }
+    if row { total } else { used_main }
+}
+
+pub fn Layout.item_base(l: Layout, b: u32) -> f32 { let x = l.boxes[b.to_u64()]; if is_open(x.base) { x.h } else { x.base } }
+
+priv fn will_stretch(st: Style, up: Style, row: bool) -> bool {
+    let how = own(st.align_self, up.align_items)
+    let a = autos(st)
+    (how == .Normal || how == .Stretch) && (if row { st.h.is_auto() && !a[0] && !a[2] } else { st.w.is_auto() && !a[1] && !a[3] })
+}
+priv fn other_side(how: Pos) -> Pos { match how { .Left => .Right, .Right => .Left, _ => how } }
+priv fn clamp(v: f32, lo: f32, hi: f32) -> f32 { most(lo, least(v, hi)) }
+
+/// Offset of the first item and extra space between items.
+priv fn spread(how: Pos, free: f32, n: u64, backward: bool) -> (f32, f32) {
+    let k = n.to_f32()
+    match how {
+        .Center => (free / 2.0, 0.0)
+        .SafeCenter | .SafeEnd | .SafeFar => (if free < 0.0 { if backward { free } else { 0.0 } } else if how == .SafeCenter { free / 2.0 } else if how == .SafeFar && backward { 0.0 } else { free }, 0.0)
+        .Far => (if backward { 0.0 } else { free }, 0.0)
+        .Near => (if backward { free } else { 0.0 }, 0.0)
+        .End => (free, 0.0)
+        .Right => (if backward { 0.0 } else { free }, 0.0)
+        .Left => (if backward { free } else { 0.0 }, 0.0)
+        .Start => (0.0, 0.0)
+        .Between => (0.0, if n > 1 && free > 0.0 { free / (k - 1.0) } else { 0.0 })
+        .Around => if free > 0.0 && n > 0 { (free / k / 2.0, free / k) } else { (free / 2.0, 0.0) }
+        .Evenly => if free > 0.0 { (free / (k + 1.0), free / (k + 1.0)) } else { (free / 2.0, 0.0) }
+        _ => (0.0, 0.0)
+    }
+}
+
+/// The starting size of one item and how far it may bend.
+pub fn Layout.bend(mut l: Layout, s: Vec<Style>, f: Fonts, x: u32, row: bool, w: f32, h: f32, up: Style) -> Bend {
+    let xi = x.to_u64()
+    l.edge(s, x, w)
+    let st = s[l.boxes[xi].style.to_u64()]
+    let bx = l.boxes[xi]
+    let e = if row { wide(bx) } else { tall(bx) }
+    let room = if row { w } else { h }
+    let basis_len = if st.basis.is_auto() { if row { st.w } else { st.h } } else { st.basis }
+    let basis = size_of(basis_len, room, e, st.border_box)
+    let side = if row { size_of(st.h, h, tall(bx), st.border_box) } else { size_of(st.w, w, wide(bx), st.border_box) }
+    let gap = if row { bx.margin[1] + bx.margin[3] } else { bx.margin[0] + bx.margin[2] }
+    let ratio = if st.aspect > 0.0 { st.aspect } else { 0.0 }
+    let is_pic = bx.kind == .Picture
+    let content: f32 = OPEN
+    if row {
+        if is_open(basis) && ratio > 0.0 {
+            let v = if !is_open(side) { side } else if !is_open(h) && will_stretch(st, up, true) && up.flex_wrap == 0 { h - bx.margin[0] - bx.margin[2] } else { OPEN }
+            if !is_open(v) { basis = from_height(st, bx, v) }
+        }
+        if is_open(basis) {
+            if is_pic { l.put(s, f, x, w, h, OPEN, OPEN); basis = l.boxes[xi].w }
+            else { let (lo, hi) = l.intrinsic(s, f, x); l.edge(s, x, w); basis = if basis_len.kind == MIN_CONTENT { lo } else if basis_len.kind == FIT_CONTENT { least(most(lo, w - gap), hi) } else { hi } }
+        }
+    } else if is_open(basis) {
+        let cross = OPEN
+        if !is_pic && is_open(side) {
+            if will_stretch(st, up, false) { cross = l.clamp_w(s, f, x, w - bx.margin[1] - bx.margin[3], w) }
+            else { let room = w - bx.margin[1] - bx.margin[3]; let (lo, hi) = l.intrinsic(s, f, x); l.edge(s, x, w); cross = l.clamp_w(s, f, x, least(most(lo, room), hi), w) }
+        }
+        l.put(s, f, x, w, OPEN, cross, OPEN)
+        basis = l.boxes[xi].h
+        content = basis
+    }
+    let now = l.boxes[xi]
+    let hi = if row { size_of(st.max_w, w, e, st.border_box) } else { size_of(st.max_h, h, e, st.border_box) }
+    let lo = if row { size_of(st.min_w, w, e, st.border_box) } else { size_of(st.min_h, h, e, st.border_box) }
+    let clips = if row { st.clip_x } else { st.clip_y }
+    if is_open(lo) {
+        lo = e
+        if !clips {
+            let given = if row { size_of(st.w, w, e, st.border_box) } else { size_of(st.h, h, e, st.border_box) }
+            let need: f32 = 0.0
+            if row {
+                if is_pic { need = if !is_open(given) { given } else if !is_open(side) && now.ratio > 0.0 { (side - tall(now)) * now.ratio + e } else { now.nat_w + e } }
+                else { let (a, _) = l.intrinsic_auto(s, f, x); need = a }
+            } else if is_open(content) {
+                if !is_open(given) { need = l.content_height(s, f, x, w, st, up) } else { need = l.content_height(s, f, x, w, st, up) }
+            } else { need = content }
+            if !is_open(given) { need = least(need, given) }
+            lo = most(lo, if is_open(hi) { need } else { least(need, hi) })
+        }
+    }
+    l.edge(s, x, w)
+    Bend { box: x, basis: most(basis, e), size: 0.0, lo, hi: if is_open(hi) { 1e9 } else { hi }, gap, side: 0.0, grow: st.grow, shrink: st.shrink, inner: most(0.0, basis - e), fixed: false, cross: 0.0 }
+}
+/// Content widths with the box's own `width` left out.
+pub fn Layout.intrinsic_auto(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32) -> (f32, f32) {
+    let e = wide(l.boxes[b.to_u64()])
+    let (a, z) = l.content_width(s, f, b)
+    (a + e, z + e)
+}
+pub fn Layout.content_height(mut l: Layout, s: Vec<Style>, f: Fonts, x: u32, w: f32, st: Style, up: Style) -> f32 {
+    let xi = x.to_u64()
+    let bx = l.boxes[xi]
+    if bx.kind == .Picture { l.put(s, f, x, w, OPEN, OPEN, OPEN); return l.boxes[xi].h }
+    let cross = size_of(st.w, w, wide(bx), st.border_box)
+    let m = bx.margin[1] + bx.margin[3]
+    if is_open(cross) {
+        if will_stretch(st, up, false) { cross = w - m } else { let (lo, hi) = l.intrinsic(s, f, x); l.edge(s, x, w); cross = least(most(lo, w - m), hi) }
+    }
+    let v = l.fill(s, f, x, cross - wide(l.boxes[xi]), OPEN) + tall(l.boxes[xi])
+    l.boxes[xi].done = false
+    v
+}
+
+/// Grows or shrinks the items of one line into the room there is.
+priv fn flex_sizes(mut all: Vec<Bend>, from: u64, to: u64, main: f32, gap: f32) {
+    let sum = gap * (if to > from { to - from - 1 } else { 0u64 }).to_f32()
+    for n in from..to { sum += clamp(all[n].basis, all[n].lo, all[n].hi) + all[n].gap }
+    if is_open(main) { for n in from..to { all[n].size = clamp(all[n].basis, all[n].lo, all[n].hi) }; return }
+    let growing = sum < main
+    for n in from..to {
+        let hypo = clamp(all[n].basis, all[n].lo, all[n].hi)
+        all[n].size = hypo
+        all[n].fixed = (if growing { all[n].grow == 0.0 || all[n].basis > hypo } else { all[n].shrink == 0.0 || all[n].basis < hypo })
+    }
+    let base = main - gap * (if to > from { to - from - 1 } else { 0u64 }).to_f32()
+    let first: Option<f32> = .None
+    for round in 0..(to - from + 1) {
+        let free = base
+        let grow: f32 = 0.0
+        let scaled: f32 = 0.0
+        let any = false
+        for n in from..to {
+            free -= all[n].gap + (if all[n].fixed { all[n].size } else { all[n].basis })
+            if !all[n].fixed { any = true; grow += if growing { all[n].grow } else { all[n].shrink }; scaled += all[n].shrink * all[n].inner }
+        }
+        if !any { return }
+        let start = first ?? free
+        first = .Some(start)
+        if grow < 1.0 && std.f32.abs(start * grow) < std.f32.abs(free) { free = start * grow }
+        let miss: f32 = 0.0
+        for n in from..to {
+            if all[n].fixed { continue }
+            let v = all[n].basis
+            if growing { if free > 0.0 { v += free * all[n].grow / grow } } else if free < 0.0 && scaled > 0.0 { v += free * (all[n].shrink * all[n].inner) / scaled }
+            all[n].size = clamp(v, all[n].lo, all[n].hi)
+            miss += all[n].size - v
+        }
+        if std.f32.abs(miss) < 0.001 { break }
+        for n in from..to {
+            if all[n].fixed { continue }
+            let v = all[n].basis
+            if growing { if free > 0.0 { v += free * all[n].grow / grow } } else if free < 0.0 && scaled > 0.0 { v += free * (all[n].shrink * all[n].inner) / scaled }
+            if (miss > 0.0 && all[n].size > v) || (miss < 0.0 && all[n].size < v) { all[n].fixed = true }
+        }
+    }
+    for n in from..to { all[n].size = lu(all[n].size) }
+}

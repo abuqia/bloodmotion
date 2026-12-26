@@ -1,0 +1,36 @@
+namespace kilat.dom
+
+/// `-webkit-box-reflect`. `side`: 0 above, 1 right, 2 below, 3 left.
+@derive(Eq)
+pub struct Mirror { pub side: u8 = 0, pub gap: Len = Len {}, pub mask: Backs = Backs {} }
+
+pub fn read_mirror(s: str, u: Units) -> Option<Mirror> {
+    let w = pieces(s)
+    if w.len() == 0 { return .None }
+    let m = Mirror { side: match w[0] { "above" => 0, "right" => 1, "below" => 2, "left" => 3, _ => return .None } }
+    let at: u64 = 1
+    if w.len() > 1 { if read_len(w[1], u) is .Some(v) { m.gap = v; at = 2 } }
+    let rest: str = ""
+    for k in at..w.len() { rest.push(" "); rest.push(w[k]) }
+    if rest.len() > 0 && rest != " none" { let _ = read_backs(rest.trim().clone(), u, mut m.mask, true) }
+    .Some(m)
+}
+
+/// Paints the mirror image. It lies under the box itself, and its mask is turned over with it.
+pub fn Painter.reflection(mut o: Painter, d: Doc, c: Cascade, l: Layout, f: Fonts, r: Mirror, b: u32, st: Style, bx: Bx, x: f32, y: f32, sp: Space, list: Vec<Later>) {
+    let up = r.side == 0 || r.side == 2
+    let gap = r.gap.of(if up { bx.h } else { bx.w })
+    let m = m4_id()
+    if up { m[5] = -1.0; m[13] = (if r.side == 0 { 2.0 * y - gap } else { 2.0 * (y + bx.h) + gap }).to_f64() }
+    else { m[0] = -1.0; m[12] = (if r.side == 3 { 2.0 * x - gap } else { 2.0 * (x + bx.w) + gap }).to_f64() }
+    let turned = Space { m: m4_mul(sp.m, m), ..sp }
+    let mat = turned.flat()
+    o.ops.push(.Push(kilat.gfx.Layer { mat }))
+    o.inside(d, c, l, f, b, st, bx, x, y, turned, list, false)
+    if r.mask.images.len() > 0 {
+        o.ops.push(.Push(kilat.gfx.Layer { blend: .DstIn, mat }))
+        o.paint_mask(d, c, l, f, Style { mask: r.mask.clone(), ..st.clone() }, turned, bx, x, y)
+        o.pop()
+    }
+    o.pop()
+}

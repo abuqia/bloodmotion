@@ -1,0 +1,11 @@
+.blood/
+/out/
+*.o
+*.ppm
+# Made by dom/build.sh, which every tool runs first.
+dom/prelude.blood
+dom/grading.blood
+__pycache__/
+dom/audit.blood
+app/scripts.blood
+dist/

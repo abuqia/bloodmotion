@@ -1,0 +1,11 @@
+<!doctype html><html><!-- at 0.3 --><head><meta charset="utf-8"><title>Which 3D functions make a layer of something that is not opaque</title><style>
+@font-face{font-family:Mono;src:url(jetbrains-mono.woff2)}
+body{margin:0;background:#fff}#r{position:relative;width:640px;height:720px;font:16px/34px Mono;color:#fff;text-align:center}
+i{position:absolute;box-sizing:border-box;width:60px;height:34px;background:#06c;font-style:normal;border-radius:8px}
+</style></head><body><div id="r" data-composition-id="main" data-width="640" data-height="720" data-duration="1"></div><script>
+const r = document.getElementById('r');
+const kinds = [(x, y) => `translate3d(${x}px,${y}px,0)`, (x, y) => `translateZ(0) translate(${x}px,${y}px)`, (x, y) => `translate3d(${x}px,${y}px,1px)`, (x, y) => `translate(${x}px,${y}px) rotateX(0deg)`, (x, y) => `translate(${x}px,${y}px) scale3d(1,1,1)`,
+  (x, y) => `translate(${x}px,${y}px) scaleZ(1)`, (x, y) => `translate(${x}px,${y}px) rotate3d(0,0,1,0deg)`, (x, y) => `translate(${x}px,${y}px) rotateY(0deg)`, (x, y) => `matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,${x},${y},0,1)`, (x, y) => `matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,${x},${y},1,1)`,
+  (x, y) => `perspective(500px) translate3d(${x}px,${y}px,0)`, (x, y) => ({ translate: `${x}px ${y}px 1px` }), (x, y) => `translate3d(${x}px,${y}px,0) scale(1.05)`, (x, y) => `translate3d(${x}px,${y}px,0) rotate(3deg)`, (x, y) => `translate(${x}px,${y}px) scale(1.05)`, (x, y) => `translate(${x}px,${y}px) scale3d(1,1,1.5)`, (x, y) => `translate(${x}px,${y}px) scale3d(1.05,1.05,1)`];
+kinds.forEach((k, y) => { for (let x = 0; x < 8; x++) { const e = document.createElement('i'), t = k(x / 8, x * 3 / 8 % 1); e.textContent = 'Hxg'; if (typeof t === 'string') e.style.transform = t; else e.style.translate = t.translate; e.style.left = 10 + x * 78 + 'px'; e.style.top = 6 + y * 42 + 'px'; r.append(e); } });
+</script></body></html>

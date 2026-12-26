@@ -1,0 +1,14 @@
+<html><body style="margin:0"><div id="root" data-composition-id="main" data-start="0" data-duration="4" data-width="1080" data-height="600" style="position:relative;width:1080px;height:600px;overflow:hidden"><canvas id=c width=1080 height=600 style="display:block"></canvas></div><script>
+const g=document.getElementById('c').getContext('2d');g.fillStyle='#000';g.fillRect(0,0,1080,600);
+const t=document.createElement('canvas');t.width=120;t.height=120;const q=t.getContext('2d');q.fillStyle='rgb(17,5,32)';q.fillRect(0,0,120,120);q.fillStyle='rgb(200,120,60)';q.fillRect(30,30,40,40);
+const at=(i,j)=>[i*120,j*120];
+[[0,1],[2,1],[2.7,1],[0,.084],[2,.084],[2.7,.084],[-2.7,.084],[2.7,.5]].forEach(([dx,a],i)=>{g.globalCompositeOperation='source-over';g.globalAlpha=1;g.drawImage(t,i*120,0);g.globalCompositeOperation='lighter';g.globalAlpha=a;g.drawImage(t,i*120+dx,0);g.globalAlpha=1;
+g.globalCompositeOperation='source-over';g.globalAlpha=a;g.drawImage(t,i*120+dx,120);g.globalAlpha=1;});
+g.strokeStyle='#8cf';g.globalCompositeOperation='source-over';
+[['round',20],['square',20],['butt',20]].forEach(([c,w],i)=>{g.lineCap=c;g.lineWidth=w;g.beginPath();g.moveTo(60+i*120,300);g.lineTo(60+i*120,300);g.stroke();
+g.beginPath();g.moveTo(420+i*120,300);g.lineTo(420+i*120,300);g.moveTo(420+i*120,330);g.lineTo(440+i*120,330);g.stroke();
+g.beginPath();g.moveTo(60+i*120,420);g.closePath();g.stroke();g.beginPath();g.moveTo(420+i*120,420);g.lineTo(420+i*120,420);g.closePath();g.stroke();
+g.beginPath();g.arc(780+i*100,420,0,0,6);g.stroke();
+g.beginPath();g.moveTo(60+i*120,520);g.lineTo(NaN,520);g.lineTo(100+i*120,540);g.stroke();});
+g.beginPath();g.moveTo(800,300);g.lineTo(800,300);g.lineTo(830,300);g.stroke();
+</script></body></html>

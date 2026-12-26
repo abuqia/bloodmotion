@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""tools/slow [--from S] [--to S] [--deep N] [--least share] <production or page.html>...: where the scripts of a film spend their time.
+Moves the page through the whole film without drawing, in as many processes as there are cores, each through its own stretch as in a render. Says
+what opening and the first frame take, which seconds of the film are dear, what the questions to the engine cost a frame, and the tree of script functions
+(share of the time of all later frames). `file@n` is the n-th script of the page, 1 to 7 are the engine's own."""
+import collections, json, os, re, statistics as st, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); APP = os.environ.get("APP", HERE + "/out/bloodmotion"); REF = os.environ.get("REF", "/opt/judge/refs")
+args = sys.argv[1:]; opt = {"--from": 0.0, "--to": 1e9, "--deep": 14, "--least": 0.03, "--lines": 40}; names = []; CORES = os.cpu_count()
+while args:
+    a = args.pop(0)
+    if a in opt: opt[a] = type(opt[a])(float(args.pop(0)))
+    else: names.append(a)
+ASKS = {int(v): k for k, v in re.findall(r"\b([A-Z][A-Z_]+)=(\d+)", "".join(open(HERE + "/dom/prelude.js").read().split("\n")[5:14]))}
+def run(page, fps, frames, keep):
+    r = subprocess.run([APP, page, "--dry", "--played", "--at", ",".join("%.9f" % (f / fps) for f in frames)], capture_output=True, text=True, env={**os.environ, "BLOOD_THREADS": "1", "BLOODMOTION_CACHE": "off", "BM_SAMPLES": keep}).stderr
+    times = [int(x) / 1000 for x in re.findall(r"^t=\S+ .*?page (\d+) us", r, re.M)]; calls = {int(k): (int(n), float(ms)) for k, n, ms in re.findall(r"^call (\d+): (\d+) times, ([\d.]+) ms", r, re.M)}
+    load = re.search(r"^load (\d+) ms", r, re.M); traces = []
+    try: traces = json.load(open(keep))["traces"]
+    except Exception: pass
+    if traces: end = traces[-1]["timestamp"]; traces = [t["frames"][::-1] for t in traces if t["timestamp"] > end - sum(times[1:]) / 1000]
+    return times, calls, int(load[1]) if load else 0, traces
+def label(f): return "" if f.get("name") == "(program)" else f"{f.get('name') or '-'}@{f['sourceID'] if f.get('sourceID', 1 << 32) < 1 << 31 else ''}"
+for name in names:
+    page = name if name.endswith(".html") else next(l.split(None, 1)[1].strip() for l in open(REF + "/list.txt") if l.split()[0] == name)
+    said = subprocess.run([APP, page, "--dry", "--at", "0"], capture_output=True, text=True).stderr; sec = float(re.search(r"([\d.]+) s, \d+ style", said)[1]); fps = float(re.search(r"([\d.]+) fps", said)[1]) or 30
+    a, b = int(opt["--from"] * fps), int(round(min(sec, opt["--to"]) * fps)); n = min(CORES, max(1, (b - a) // 8)); cuts = [a + (b - a) * k // n for k in range(n + 1)]
+    with tempfile.TemporaryDirectory(prefix="bm-") as d, ThreadPoolExecutor(n) as pool: got = list(pool.map(lambda k: run(page, fps, range(cuts[k], cuts[k + 1]), f"{d}/{k}"), range(n)))
+    later = [t for g in got for t in g[0][1:]]; per = collections.defaultdict(list)
+    for k, g in enumerate(got):
+        for i, t in enumerate(g[0][1:], 1): per[int((cuts[k] + i) / fps)].append(t)
+    if not later: print(f"{name}: nothing came out"); continue
+    print(f"{name}: {b - a} frames, opening {st.median(g[2] for g in got):.0f} ms, first frame {st.median(g[0][0] for g in got if g[0]):.0f} ms, later ones {st.median(later):.1f} ms (mean {st.mean(later):.1f}, one in twenty over {sorted(later)[len(later) * 19 // 20]:.0f}), {sum(later) / 1000:.1f} s in all")
+    print("  dearest seconds: " + ", ".join(f"{s}: {st.mean(v):.0f} ms" for s, v in sorted(per.items(), key=lambda x: -st.mean(x[1]))[:8]))
+    calls = collections.defaultdict(lambda: [0, 0.0])
+    for g in got:
+        for k, (c, ms) in g[1].items(): calls[k][0] += c; calls[k][1] += ms
+    print("  questions, with opening, a frame: " + ", ".join(f"{ASKS.get(k, k)} {ms / (b - a):.1f} ms in {c / (b - a):.1f}" for k, (c, ms) in sorted(calls.items(), key=lambda x: -x[1][1])[:8]))
+    paths = collections.Counter(); total = 0
+    for g in got:
+        for fr in g[3]:
+            total += 1; w = [x for x in map(label, fr) if x][:opt["--deep"]]
+            for i in range(1, len(w) + 1): paths[tuple(w[:i])] += 1
+    lines = []
+    def show(p, depth):
+        for k, v in sorted(((k, v) for k, v in paths.items() if k[:-1] == p and v > opt["--least"] * total), key=lambda x: -x[1]): lines.append("  " * (depth + 1) + f"{100 * v / total:5.1f} {k[-1][:80]}"); show(k, depth + 1)
+    show((), 0); print("\n".join(lines[:opt["--lines"]]), flush=True)

@@ -1,0 +1,460 @@
+/// Gradients: from a row of pixels to a row of colors.
+namespace kilat.gfx
+
+@derive(Copy, Eq)
+enum GradKind { Linear, Radial, TwoPoint, Conic }
+
+/// Stops as pieces: piece `i` starts at `from[i]` and has color `k * t + b`, eight floats per piece in `coef`.
+struct Grad {
+    kind: GradKind
+    /// Pixels to the gradient's unit space: x is t for Linear, the distance from the origin is t for Radial.
+    inv: kilat.geom.Mat
+    /// For Radial: t = distance * scale + bias. For TwoPoint: the inner radius, and how the circle moves and grows.
+    scale: f32, bias: f32, dx: f32, dy: f32
+    spread: Spread
+    premul: bool
+    opaque: bool
+    fade: f32
+    from: Vec<f32>
+    coef: Vec<f32>
+}
+
+fn Grad.color(g: Grad, s: Stop) -> [f32; 4] {
+    let c = s.color
+    let alpha = clamp01(c.a) * g.fade
+    let a = if g.premul { alpha } else { 1.0 }
+    [clamp01(c.r) * a, clamp01(c.g) * a, clamp01(c.b) * a, alpha]
+}
+fn Grad.flat(mut g: Grad, from: f32, c: [f32; 4]) {
+    g.from.push(from)
+    for i in 0..4 { g.coef.push(0.0) }
+    for v in c { g.coef.push(v) }
+}
+fn Grad.set_stops(mut g: Grad, stops: [Stop]) {
+    if stops.len() == 0 {
+        g.flat(-std.f32.INFINITY, [0.0, 0.0, 0.0, 0.0])
+        return
+    }
+    g.opaque = g.kind != .TwoPoint && g.fade == 1.0
+    for s in stops { if s.color.a < 1.0 { g.opaque = false } }
+    g.flat(-std.f32.INFINITY, g.color(stops[0]))
+    let at = stops[0].at
+    for i in 1..stops.len() {
+        let next = std.f32.max(at, stops[i].at)
+        if next > at {
+            let a = g.color(stops[i - 1])
+            let b = g.color(stops[i])
+            g.from.push(at)
+            let k: [f32; 4] = [0.0; 4]
+            for c in 0..4 { k[c] = (b[c] - a[c]) / (next - at) }
+            for c in 0..4 { g.coef.push(k[c]) }
+            for c in 0..4 { g.coef.push(a[c] - k[c] * at) }
+        }
+        at = next
+    }
+    g.flat(at, g.color(stops[stops.len() - 1]))
+}
+
+fn Grad.blank(kind: GradKind, inv: kilat.geom.Mat, spread: Spread, premul: bool) -> Grad {
+    Grad { kind, inv, scale: 1.0, bias: 0.0, dx: 0.0, dy: 0.0, spread, premul, opaque: false, fade: 1.0, from: [], coef: [] }
+}
+
+/// `inv` takes pixels to the paint's space.
+fn Grad.linear(x0: f32, y0: f32, x1: f32, y1: f32, inv: kilat.geom.Mat, spread: Spread, premul: bool) -> Grad {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    // Hard stops often run through pixel centers, so this follows the steps of Skia to the last digit.
+    let k = 1.0 / std.f32.max(std.f32.sqrt(dx * dx + dy * dy), 0.000001)
+    let (vx, vy) = (dx * k, dy * k)
+    let (a, c, e) = (vx * k, vy * k, ((-vy * y0 + (1.0 - vx) * x0) - x0) * k)
+    if !kilat.geom.Mat.affine(inv) { return Grad.blank(.Linear, kilat.geom.Mat.mul(kilat.geom.Mat { a, c, e, b: 0.0, d: 0.0, f: 0.0 }, inv), spread, premul) }
+    let (p, q): (f64, f64) = (a.to_f64(), c.to_f64())
+    Grad.blank(.Linear, kilat.geom.Mat {
+        a: (p * inv.a.to_f64() + q * inv.b.to_f64()).to_f32(), c: (p * inv.c.to_f64() + q * inv.d.to_f64()).to_f32()
+        e: (p * inv.e.to_f64() + q * inv.f.to_f64()).to_f32() + e, b: 0.0, d: 0.0, f: 0.0
+    }, spread, premul)
+}
+fn Grad.radial(fx: f32, fy: f32, fr: f32, cx: f32, cy: f32, r: f32, inv: kilat.geom.Mat, spread: Spread, premul: bool) -> Grad {
+    let k = 1.0 / std.f32.max(std.f32.max(r, fr), 0.000001)
+    let unit = kilat.geom.Mat { a: k, d: k, e: -fx * k, f: -fy * k }
+    let same = hypot(fx - cx, fy - cy) < 0.00001
+    let g = Grad.blank(if same { .Radial } else { .TwoPoint }, kilat.geom.Mat.mul(unit, inv), spread, premul)
+    if same {
+        let d = if r != fr { r - fr } else { 0.000001 }
+        g.scale = std.f32.max(r, fr) / d
+        g.bias = -fr / d
+    } else {
+        g.bias = fr * k
+        g.scale = (r - fr) * k
+        g.dx = (cx - fx) * k
+        g.dy = (cy - fy) * k
+    }
+    g
+}
+fn Grad.conic(cx: f32, cy: f32, from: f32, inv: kilat.geom.Mat, spread: Spread, premul: bool) -> Grad {
+    let turn = from - 1.5707964
+    let s = std.f32.sin(turn)
+    let c = std.f32.cos(turn)
+    let unit = kilat.geom.Mat { a: c, c: s, e: -(cx * c + cy * s), b: -s, d: c, f: cx * s - cy * c }
+    Grad.blank(.Conic, kilat.geom.Mat.mul(unit, inv), spread, premul)
+}
+
+@inline(always) fn f8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always) fn floor8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.to_array(v)
+    std.simd.f32x8.from_array([floor1(a[0]), floor1(a[1]), floor1(a[2]), floor1(a[3]), floor1(a[4]), floor1(a[5]), floor1(a[6]), floor1(a[7])])
+}
+
+/// The angle of (x, y) as a share of a full turn, with the polynomial Skia uses.
+@inline(always) fn turn8(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let ax = std.simd.f32x8.abs(x)
+    let ay = std.simd.f32x8.abs(y)
+    let hi = std.simd.f32x8.max(std.simd.f32x8.max(ax, ay), f8(0.000000000001))
+    let k = std.simd.f32x8.min(ax, ay) / hi
+    let s = k * k
+    let phi = k * (f8(0.15912117063999176) + s * (f8(-0.05185396969318390) + s * (f8(0.02476101927459240) + s * f8(-0.0070547382347285748))))
+    let p = std.simd.f32x8.select(ax < ay, f8(0.25) - phi, phi)
+    let q = std.simd.f32x8.select(x < f8(0.0), f8(0.5) - p, p)
+    std.simd.f32x8.select(y < f8(0.0), f8(1.0) - q, q)
+}
+
+/// The largest t whose circle passes through (x, y) with a radius that is not negative. NaN when there is none.
+fn two_point(g: Grad, x: f32, y: f32) -> f32 {
+    let a = g.dx * g.dx + g.dy * g.dy - g.scale * g.scale
+    let b = x * g.dx + y * g.dy + g.bias * g.scale
+    let c = x * x + y * y - g.bias * g.bias
+    if std.f32.abs(a) < 0.000001 {
+        let t = 0.5 * c / b
+        return if g.bias + t * g.scale >= 0.0 { t } else { std.f32.NAN }
+    }
+    let det = b * b - a * c
+    if det < 0.0 { return std.f32.NAN }
+    let root = std.f32.sqrt(det)
+    let p = (b + root) / a
+    let q = (b - root) / a
+    let hi = std.f32.max(p, q)
+    if g.bias + hi * g.scale >= 0.0 { return hi }
+    let lo = std.f32.min(p, q)
+    if g.bias + lo * g.scale >= 0.0 { lo } else { std.f32.NAN }
+}
+
+@inline(always) fn Grad.t8(g: Grad, px: simd<f32, 8>, py: f32) -> simd<f32, 8> {
+    let m = g.inv
+    let x = std.simd.f32x8.fma(px, f8(m.a), std.simd.f32x8.fma(f8(py), f8(m.c), f8(m.e)))
+    let y = std.simd.f32x8.fma(px, f8(m.b), std.simd.f32x8.fma(f8(py), f8(m.d), f8(m.f)))
+    if m.g != 0.0 || m.h != 0.0 {
+        let w = f8(1.0) / std.simd.f32x8.fma(px, f8(m.g), f8(m.h * py + m.i))
+        x = x * w
+        y = y * w
+    }
+    if g.kind == .Linear { return x }
+    if g.kind == .Radial { return std.simd.f32x8.fma(std.simd.f32x8.sqrt(x * x + y * y), f8(g.scale), f8(g.bias)) }
+    if g.kind == .Conic { return turn8(x, y) }
+    let xs = std.simd.f32x8.to_array(x)
+    let ys = std.simd.f32x8.to_array(y)
+    let t: [f32; 8] = [0.0; 8]
+    for i in 0..8 { t[i] = two_point(g, xs[i], ys[i]) }
+    std.simd.f32x8.from_array(t)
+}
+@inline(always) fn spread8(s: Spread, t: simd<f32, 8>) -> simd<f32, 8> {
+    match s {
+        .Pad => t
+        .Repeat => t - floor8(t)
+        .Reflect => {
+            let u = t - f8(1.0)
+            std.simd.f32x8.abs(u - f8(2.0) * floor8(u * f8(0.5)) - f8(1.0))
+        }
+    }
+}
+
+/// A channel of 0..1 to 0..255. The nudge sends halves up, as Skia's truncation does.
+@inline(always) fn byte8(v: simd<f32, 8>) -> simd<u32, 8> { round8(v * f8(255.0) + f8(0.0001)) }
+
+@inline(always) fn Grad.piece(g: Grad, i: u64, t: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let c = g.coef.view_of()[i * 8..i * 8 + 8]
+    (std.simd.f32x8.fma(t, f8(c[0]), f8(c[4])), std.simd.f32x8.fma(t, f8(c[1]), f8(c[5])), std.simd.f32x8.fma(t, f8(c[2]), f8(c[6])), std.simd.f32x8.fma(t, f8(c[3]), f8(c[7])))
+}
+fn Grad.find(g: Grad, t: f32, hint: u64) -> u64 {
+    let i = hint
+    while i + 1 < g.from.len() && t >= g.from[i + 1] { i += 1 }
+    while i > 0 && t < g.from[i] { i -= 1 }
+    i
+}
+/// Colors of eight pixels that do not share a piece.
+fn Grad.mixed(g: Grad, t: simd<f32, 8>, hint: u64) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let ts = std.simd.f32x8.to_array(t)
+    let o: [f32; 32] = [0.0; 32]
+    for i in 0..8 {
+        if ts[i].is_nan() { continue }
+        let k = g.find(ts[i], hint) * 8
+        for c in 0..4 { o[c * 8 + i] = std.f32.fma(ts[i], g.coef[k + c], g.coef[k + c + 4]) }
+    }
+    (std.simd.f32x8.load_slice(o, 0), std.simd.f32x8.load_slice(o, 8), std.simd.f32x8.load_slice(o, 16), std.simd.f32x8.load_slice(o, 24))
+}
+
+@inline(always) @overflow(wrap) fn times_alpha(c: simd<u32, 8>, a: simd<u32, 8>) -> simd<u32, 8> {
+    let v = c * a + w32(128)
+    (v + (v >> w32(8))) >> w32(8)
+}
+
+/// Skia's ordered dither for eight pixels of a row: an 8 by 8 pattern of steps within half a level of a byte.
+@inline(always) @overflow(wrap) fn dither8(x: i32, y: i32) -> simd<f32, 8> {
+    let u = w32(x.to_u32()) + std.simd.u32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+    let v = w32(y.to_u32()) ^ u
+    let one = w32(1)
+    let two = w32(2)
+    let four = w32(4)
+    let m = ((v & one) << w32(5)) | ((u & one) << w32(4)) | ((v & two) << w32(2)) | ((u & two) << one) | ((v & four) >> one) | ((u & four) >> two)
+    (float8(m) * f8(2.0 / 128.0) - f8(63.0 / 128.0)) * f8(1.0 / 255.0)
+}
+/// Eight dithered colors, premultiplied, from (x, y).
+@inline(always) fn Grad.colors(g: Grad, x: i32, y: i32, mut hint: u64) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let ramp = std.simd.f32x8.from_array([0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5])
+    let t = spread8(g.spread, g.t8(f8(x.to_f32()) + ramp, y.to_f32() + 0.5))
+    hint = g.find(std.simd.f32x8.lane(t, 0), hint)
+    let to = if hint + 1 < g.from.len() { g.from[hint + 1] } else { std.f32.INFINITY }
+    let one = std.simd.boolx8.all((t >= f8(g.from[hint])) & (t < f8(to)))
+    let (r, gr, b, a) = if one { g.piece(hint, t) } else { g.mixed(t, hint) }
+    let k = dither8(x, y)
+    let zero = f8(0.0)
+    if !g.premul { r = r * a; gr = gr * a; b = b * a }
+    (std.simd.f32x8.max(zero, std.simd.f32x8.min(r + k, a)), std.simd.f32x8.max(zero, std.simd.f32x8.min(gr + k, a)), std.simd.f32x8.max(zero, std.simd.f32x8.min(b + k, a)), a)
+}
+@inline(always) fn unorm8(v: simd<f32, 8>) -> simd<u32, 8> { round8(std.simd.f32x8.min(v, f8(1.0)) * f8(255.0)) }
+
+/// Writes the colors of `n` pixels from (x, y), rounded up to whole eights.
+fn Grad.row(g: Grad, x: i32, y: i32, n: u64, mut out: [u8]) {
+    let hint: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let (r, gr, b, a) = g.colors(x + i.to_i32(), y, mut hint)
+        std.simd.u32x8.store(unorm8(r) | (unorm8(gr) << w32(8)) | (unorm8(b) << w32(16)) | (unorm8(a) << w32(24)), mut out, i * 4)
+        i += 8
+    }
+}
+/// Draws `n` pixels from (x, y) over the row at `at`, through the coverage `v` or, when that is `MASK`, `mask[mat..]`. The sum is rounded once.
+fn Grad.over(g: Grad, x: i32, y: i32, n: u64, v: u32, mask: [u8], mat: u64, mut d: [u8], at: u64) {
+    let (from, to) = g.shown(x, y, n)
+    if from >= to { return }
+    let plain = g.inv.g == 0.0 && g.inv.h == 0.0 && g.spread == .Pad
+    if plain && g.kind == .Radial { g.lay(.Radial, true, x, y, from, to, v, mask, mat, mut d, at) }
+    else if plain && g.kind == .Linear { g.lay(.Linear, true, x, y, from, to, v, mask, mat, mut d, at) }
+    else { g.lay(g.kind, false, x, y, from, to, v, mask, mat, mut d, at) }
+}
+/// Whether piece `i` is empty from end to end.
+fn Grad.empty(g: Grad, i: u64) -> bool {
+    for k in 0..8 { if g.coef[i * 8 + k] != 0.0 { return false } }
+    true
+}
+/// The part of `n` pixels from (x, y) that can hold any color, in whole eights from the start and with a pixel to spare.
+/// The rest lies in an empty first or last piece.
+fn Grad.shown(g: Grad, x: i32, y: i32, n: u64) -> (u64, u64) {
+    let all = (0u64, n)
+    let m = g.inv
+    let last = g.from.len() - 1
+    if g.spread != .Pad || m.g != 0.0 || m.h != 0.0 || last == 0 { return all }
+    let end = g.empty(last)
+    let start = g.empty(0)
+    let py = y.to_f64() + 0.5
+    let (l, r) = (-1.0e9f64, 1.0e9f64)
+    if g.kind == .Radial {
+        if !end || g.scale <= 0.0 { return all }
+        let far = (g.from[last].to_f64() - g.bias.to_f64()) / g.scale.to_f64() * 1.0001 + 0.0001
+        if far <= 0.0 { return all }
+        let (a, b) = (m.a.to_f64(), m.b.to_f64())
+        let u = m.c.to_f64() * py + m.e.to_f64()
+        let w = m.d.to_f64() * py + m.f.to_f64()
+        let aa = a * a + b * b
+        if !(aa > 1.0e-14) { return all }
+        let half = a * u + b * w
+        let det = half * half - aa * (u * u + w * w - far * far)
+        if det <= 0.0 { return (0, 0) }
+        let root = std.f64.sqrt(det)
+        l = (-half - root) / aa
+        r = (root - half) / aa
+    } else if g.kind == .Linear {
+        let a = m.a.to_f64()
+        if std.f64.abs(a) < 1.0e-7 { return all }
+        let u = m.c.to_f64() * py + m.e.to_f64()
+        let p = (g.from[1].to_f64() - 0.0001 - u) / a
+        let q = (g.from[last].to_f64() + 0.0001 - u) / a
+        if a > 0.0 {
+            if start { l = p }
+            if end { r = q }
+        } else {
+            if start { r = p }
+            if end { l = q }
+        }
+    } else { return all }
+    let i = std.f64.max(-1.0e9, std.f64.min(1.0e9, l)) - 2.0 - x.to_f64()
+    let e = std.f64.max(-1.0e9, std.f64.min(1.0e9, r)) + 2.0 - x.to_f64()
+    if e <= 0.0 || i >= n.to_f64() { return (0, 0) }
+    let from = if i > 0.0 { i.to_u64() / 8 * 8 } else { 0 }
+    (from, if e < n.to_f64() { std.num.min(n, (e.to_u64() / 8 + 1) * 8) } else { n })
+}
+/// `over` for pixels `from` to `n`, with `kind` known where it is built. `plain` says that nothing repeats and no perspective is in play.
+@inline(always) fn Grad.lay(g: Grad, kind: GradKind, plain: bool, x: i32, y: i32, from: u64, n: u64, v: u32, mask: [u8], mat: u64, mut d: [u8], at: u64) {
+    let share = f8(1.0 / 255.0)
+    let low = w32(255)
+    let zero = f8(0.0)
+    let m = g.inv
+    let py = y.to_f32() + 0.5
+    let ramp = std.simd.f32x8.from_array([0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5])
+    let (ma, mb) = (f8(m.a), f8(m.b))
+    let mx = std.simd.f32x8.fma(f8(py), f8(m.c), f8(m.e))
+    let my = std.simd.f32x8.fma(f8(py), f8(m.d), f8(m.f))
+    let (scale, bias) = (f8(g.scale), f8(g.bias))
+    // The pattern repeats after eight pixels, so one step serves the whole row.
+    let k = dither8(x + from.to_i32(), y)
+    let premul = g.premul
+    let solid = g.opaque && v == 255
+    // One t for the row makes one set of eight colors.
+    let still = kind == .Linear && m.a == 0.0 && m.g == 0.0 && m.h == 0.0
+    // The piece at hand: where it starts and ends, its slopes and its values. A flat one has its colors ready in `r` to `a`.
+    let hint: u64 = 0
+    let (lo, hi) = (f8(std.f32.INFINITY), f8(-std.f32.INFINITY))
+    let (k0, k1, k2, k3) = (zero, zero, zero, zero)
+    let (b0, b1, b2, b3) = (zero, zero, zero, zero)
+    let flat = false
+    let clear = false
+    let ready = false
+    let (r, gr, b, a) = (zero, zero, zero, zero)
+    let i = from
+    while i < n {
+        if !(still && ready) {
+            let px = f8((x + i.to_i32()).to_f32()) + ramp
+            let t = if plain {
+                let u = std.simd.f32x8.fma(px, ma, mx)
+                if kind == .Linear { u } else {
+                    let w = std.simd.f32x8.fma(px, mb, my)
+                    std.simd.f32x8.fma(std.simd.f32x8.sqrt(u * u + w * w), scale, bias)
+                }
+            } else { spread8(g.spread, g.t8(px, py)) }
+            let one = std.simd.boolx8.all((t >= lo) & (t < hi))
+            if !one {
+                hint = g.find(std.simd.f32x8.lane(t, 0), hint)
+                lo = f8(g.from[hint])
+                hi = f8(if hint + 1 < g.from.len() { g.from[hint + 1] } else { std.f32.INFINITY })
+                let c = g.coef.view_of()[hint * 8..hint * 8 + 8]
+                k0 = f8(c[0]); k1 = f8(c[1]); k2 = f8(c[2]); k3 = f8(c[3])
+                b0 = f8(c[4]); b1 = f8(c[5]); b2 = f8(c[6]); b3 = f8(c[7])
+                flat = c[0] == 0.0 && c[1] == 0.0 && c[2] == 0.0 && c[3] == 0.0
+                clear = flat && c[7] == 0.0
+                ready = false
+                one = std.simd.boolx8.all((t >= lo) & (t < hi))
+            }
+            if !(one && flat && ready) {
+                if one {
+                    r = std.simd.f32x8.fma(t, k0, b0)
+                    gr = std.simd.f32x8.fma(t, k1, b1)
+                    b = std.simd.f32x8.fma(t, k2, b2)
+                    a = std.simd.f32x8.fma(t, k3, b3)
+                } else {
+                    let (p, q, s, w) = g.mixed(t, hint)
+                    r = p; gr = q; b = s; a = w
+                }
+                if !premul { r = r * a; gr = gr * a; b = b * a }
+                r = std.simd.f32x8.max(zero, std.simd.f32x8.min(r + k, a))
+                gr = std.simd.f32x8.max(zero, std.simd.f32x8.min(gr + k, a))
+                b = std.simd.f32x8.max(zero, std.simd.f32x8.min(b + k, a))
+                ready = (one && flat) || still
+            }
+            if one && clear {
+                i += 8
+                continue
+            }
+        }
+        let left = std.num.min(n - i, 8)
+        let j = at + i * 4
+        let whole = left == 8 && j + 32 <= d.len()
+        let o = w32(0)
+        if solid { o = unorm8(r) | (unorm8(gr) << w32(8)) | (unorm8(b) << w32(16)) | (unorm8(a) << w32(24)) } else {
+            let (sr, sg, sb, sa) = (r, gr, b, a)
+            if v != 255 {
+                let c = f8(v.to_f32())
+                if v == MASK {
+                    let q: [u8; 8] = [0; 8]
+                    let _ = std.slice.copy_bytes(mut q[0..left], mask[mat + i..mat + i + left])
+                    c = float8(wide8(std.bytes.load_u64_le(q, 0)))
+                }
+                c = c * share
+                sr = sr * c; sg = sg * c; sb = sb * c; sa = sa * c
+            }
+            let p = w32(0)
+            if whole { p = std.simd.u32x8.load(d, j) } else {
+                let t: [u8; 32] = [0; 32]
+                let _ = std.slice.copy_bytes(mut t[0..left * 4], d[j..j + left * 4])
+                p = std.simd.u32x8.load(t, 0)
+            }
+            let rest = f8(1.0) - sa
+            let o0 = std.simd.f32x8.fma(float8(p & low) * share, rest, sr)
+            let o1 = std.simd.f32x8.fma(float8((p >> w32(8)) & low) * share, rest, sg)
+            let o2 = std.simd.f32x8.fma(float8((p >> w32(16)) & low) * share, rest, sb)
+            let o3 = std.simd.f32x8.fma(float8(p >> w32(24)) * share, rest, sa)
+            o = unorm8(o0) | (unorm8(o1) << w32(8)) | (unorm8(o2) << w32(16)) | (unorm8(o3) << w32(24))
+        }
+        if whole { std.simd.u32x8.store(o, mut d, j) } else {
+            let t: [u8; 32] = [0; 32]
+            std.simd.u32x8.store(o, mut t, 0)
+            let _ = std.slice.copy_bytes(mut d[j..j + left * 4], t[0..left * 4])
+        }
+        i += 8
+    }
+}
+/// Eight bytes in a word to eight lanes.
+@inline(always) @overflow(wrap) fn wide8(v: u64) -> simd<u32, 8> {
+    let l = w32((v & 0xffffffff).to_u32()) >> std.simd.u32x8.from_array([0, 8, 16, 24, 0, 0, 0, 0])
+    let h = w32((v >> 32).to_u32()) >> std.simd.u32x8.from_array([0, 0, 0, 0, 0, 8, 16, 24])
+    let first = std.simd.u32x8.from_array([1, 1, 1, 1, 0, 0, 0, 0])
+    std.simd.u32x8.select(first == w32(1), l, h) & w32(255)
+}
+
+fn test_grad(g: Grad, x: i32, y: i32) -> u32 {
+    let out: Vec<u8> = Vec.filled<u8>(32, 0)
+    let o = out.view_of_mut()
+    g.row(x, y, 1, mut o)
+    std.bytes.load_u32_le(out, 0)
+}
+fn test_stops() -> Vec<Stop> {
+    [Stop { at: 0.0, color: Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } }, Stop { at: 1.0, color: Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } }]
+}
+
+test "a linear gradient runs between its ends and holds beyond them" {
+    let g = Grad.linear(10.0, 0.0, 110.0, 0.0, kilat.geom.Mat.id(), .Pad, true)
+    g.set_stops(test_stops())
+    assert test_grad(g, 0, 0) == 0xff000000 && test_grad(g, 150, 0) == 0xff0000ff && test_grad(g, 60, 5) == 0xff000081
+}
+test "a conic gradient starts at the top and goes clockwise" {
+    let g = Grad.conic(50.0, 50.0, 0.0, kilat.geom.Mat.id(), .Pad, true)
+    g.set_stops(test_stops())
+    assert test_grad(g, 50, 0) & 255 < 3 && test_grad(g, 99, 50) & 255 == 64 && test_grad(g, 49, 0) & 255 > 252
+}
+test "circles of one size away from each other leave the rest empty" {
+    let g = Grad.radial(20.0, 50.0, 10.0, 80.0, 50.0, 10.0, kilat.geom.Mat.id(), .Pad, true)
+    g.set_stops(test_stops())
+    assert test_grad(g, 50, 10) == 0 && test_grad(g, 85, 50) == 0xff0000ff && test_grad(g, 50, 50) != 0
+}
+test "the empty ends of a gradient are left out without a trace" {
+    let clear = Color { r: 0.2, g: 0.4, b: 0.6, a: 0.0 }
+    let stops: Vec<Stop> = [Stop { at: 0.2, color: clear }, Stop { at: 0.5, color: Color { r: 1.0, g: 0.5, b: 0.1, a: 0.7 } }, Stop { at: 0.8, color: clear }]
+    let turned = kilat.geom.Mat { a: 0.8, b: 0.6, c: -0.6, d: 0.8, e: 3.0, f: -7.0 }
+    let less: u64 = 0
+    for kind in 0..3 {
+        for m in [kilat.geom.Mat.id(), turned] {
+            let g = if kind == 0 { Grad.linear(20.0, 5.0, 160.0, 40.0, m, .Pad, true) } else if kind == 1 { Grad.linear(170.0, 0.0, 30.0, 0.0, m, .Pad, true) } else { Grad.radial(90.0, 30.0, 0.0, 90.0, 30.0, 60.0, m, .Pad, true) }
+            g.set_stops(stops)
+            for y in [-90i32, 0, 17, 60, 88, 89, 90, 91, 140] {
+                let a: Vec<u8> = Vec.filled<u8>(203 * 4 + PAD, 90)
+                let b: Vec<u8> = Vec.filled<u8>(203 * 4 + PAD, 90)
+                let to = a.view_of_mut()
+                g.over(-5, y, 203, 255, [], 0, mut to, 0)
+                let all = b.view_of_mut()
+                g.lay(g.kind, false, -5, y, 0, 203, 255, [], 0, mut all, 0)
+                assert a == b
+                let (from, end) = g.shown(-5, y, 203)
+                less += 203 - (end - from)
+            }
+        }
+    }
+    assert less > 1000
+}

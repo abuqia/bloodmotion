@@ -1,0 +1,150 @@
+namespace kilat.geom
+
+/// Path verbs. Each takes its points from `Path.pts` in order.
+pub const MOVE: u8 = 0
+pub const LINE: u8 = 1
+pub const QUAD: u8 = 2
+pub const CUBIC: u8 = 3
+pub const CLOSE: u8 = 4
+/// A piece of an ellipse: a quad whose middle point has a weight, from `Path.ws`.
+pub const CONIC: u8 = 5
+/// The weight of a quarter of an ellipse whose middle point is the corner around it.
+pub const QUARTER: f32 = 0.70710678
+
+/// An outline as flat data: `verbs`, and x, y pairs in `pts` (move 1, line 1, quad 2, cubic 3, close 0, conic 2 points). y grows down.
+@derive(Eq)
+pub struct Path {
+    pub verbs: Vec<u8>
+    pub pts: Vec<f32>
+    /// One weight for each conic.
+    pub ws: Vec<f32> = []
+}
+
+pub fn Path.new() -> Path { Path { verbs: [], pts: [] } }
+pub fn Path.move_to(mut p: Path, x: f32, y: f32) {
+    p.verbs.push(MOVE)
+    p.pts.push(x)
+    p.pts.push(y)
+}
+pub fn Path.line_to(mut p: Path, x: f32, y: f32) {
+    p.verbs.push(LINE)
+    p.pts.push(x)
+    p.pts.push(y)
+}
+pub fn Path.quad_to(mut p: Path, x1: f32, y1: f32, x: f32, y: f32) {
+    p.verbs.push(QUAD)
+    p.pts.push(x1)
+    p.pts.push(y1)
+    p.pts.push(x)
+    p.pts.push(y)
+}
+pub fn Path.cubic_to(mut p: Path, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+    p.verbs.push(CUBIC)
+    p.pts.push(x1)
+    p.pts.push(y1)
+    p.pts.push(x2)
+    p.pts.push(y2)
+    p.pts.push(x)
+    p.pts.push(y)
+}
+pub fn Path.conic_to(mut p: Path, x1: f32, y1: f32, x: f32, y: f32, w: f32) {
+    p.quad_to(x1, y1, x, y)
+    p.verbs[p.verbs.len() - 1] = CONIC
+    p.ws.push(w)
+}
+/// Adds all of another path.
+pub fn Path.add(mut p: Path, q: Path) {
+    for v in q.verbs { p.verbs.push(v) }
+    for v in q.pts { p.pts.push(v) }
+    for v in q.ws { p.ws.push(v) }
+}
+pub fn Path.close(mut p: Path) { p.verbs.push(CLOSE) }
+
+/// A 3x3 map: X = a x + c y + e, Y = b x + d y + f, W = g x + h y + i, and the point lands at X/W, Y/W.
+/// `a..f` follow the order of a CSS `matrix()`. An affine map has g = h = 0 and i = 1.
+@derive(Copy, Eq)
+pub struct Mat {
+    pub a: f32 = 1.0
+    pub b: f32 = 0.0
+    pub c: f32 = 0.0
+    pub d: f32 = 1.0
+    pub e: f32 = 0.0
+    pub f: f32 = 0.0
+    pub g: f32 = 0.0
+    pub h: f32 = 0.0
+    pub i: f32 = 1.0
+}
+
+pub fn Mat.id() -> Mat { Mat {} }
+pub fn Mat.shift(x: f32, y: f32) -> Mat { Mat { e: x, f: y } }
+pub fn Mat.scale(x: f32, y: f32) -> Mat { Mat { a: x, d: y } }
+pub fn Mat.affine(m: Mat) -> bool { m.g == 0.0 && m.h == 0.0 && m.i == 1.0 }
+/// `m` after `n`: a point goes through `n` first.
+pub fn Mat.mul(m: Mat, n: Mat) -> Mat {
+    Mat {
+        a: m.a * n.a + m.c * n.b + m.e * n.g
+        b: m.b * n.a + m.d * n.b + m.f * n.g
+        c: m.a * n.c + m.c * n.d + m.e * n.h
+        d: m.b * n.c + m.d * n.d + m.f * n.h
+        e: m.a * n.e + m.c * n.f + m.e * n.i
+        f: m.b * n.e + m.d * n.f + m.f * n.i
+        g: m.g * n.a + m.h * n.b + m.i * n.g
+        h: m.g * n.c + m.h * n.d + m.i * n.h
+        i: m.g * n.e + m.h * n.f + m.i * n.i
+    }
+}
+pub fn Mat.det(m: Mat) -> f32 {
+    m.a * (m.d * m.i - m.f * m.h) - m.c * (m.b * m.i - m.f * m.g) + m.e * (m.b * m.h - m.d * m.g)
+}
+/// The inverse map, or `None` for a map that flattens the plane.
+pub fn Mat.invert(m: Mat) -> Option<Mat> {
+    let det = Mat.det(m)
+    if std.f32.abs(det) < 0.000000000001 { return .None }
+    // In the steps and with the precision of Skia, so that points on an edge fall to the same side.
+    if Mat.affine(m) {
+        if m.b == 0.0 && m.c == 0.0 { let (x, y) = (1.0 / m.a, 1.0 / m.d); return .Some(Mat { a: x, d: y, e: -m.e * x, f: -m.f * y }) }
+        let (a, b, c, d, e, f): (f64, f64, f64, f64, f64, f64) = (m.a.to_f64(), m.b.to_f64(), m.c.to_f64(), m.d.to_f64(), m.e.to_f64(), m.f.to_f64())
+        let k = 1.0 / (a * d - b * c)
+        return .Some(Mat { a: (d * k).to_f32(), b: (-b * k).to_f32(), c: (-c * k).to_f32(), d: (a * k).to_f32(), e: ((c * f - d * e) * k).to_f32(), f: ((b * e - a * f) * k).to_f32() })
+    }
+    let k = 1.0 / det
+    let i = (m.a * m.d - m.b * m.c) * k
+    let g = (m.b * m.h - m.d * m.g) * k
+    let h = (m.c * m.g - m.a * m.h) * k
+    let straight = Mat.affine(m)
+    .Some(Mat {
+        a: (m.d * m.i - m.f * m.h) * k
+        b: (m.f * m.g - m.b * m.i) * k
+        c: (m.e * m.h - m.c * m.i) * k
+        d: (m.a * m.i - m.e * m.g) * k
+        e: (m.c * m.f - m.d * m.e) * k
+        f: (m.b * m.e - m.a * m.f) * k
+        g: if straight { 0.0 } else { g }
+        h: if straight { 0.0 } else { h }
+        i: if straight { 1.0 } else { i }
+    })
+}
+pub fn Mat.w(m: Mat, x: f32, y: f32) -> f32 { m.g * x + m.h * y + m.i }
+pub fn Mat.x(m: Mat, x: f32, y: f32) -> f32 {
+    let v = m.a * x + m.c * y + m.e
+    if Mat.affine(m) { v } else { v / Mat.w(m, x, y) }
+}
+pub fn Mat.y(m: Mat, x: f32, y: f32) -> f32 {
+    let v = m.b * x + m.d * y + m.f
+    if Mat.affine(m) { v } else { v / Mat.w(m, x, y) }
+}
+
+test "a matrix times its inverse is the identity" {
+    let m = Mat { a: 2.0, b: 0.5, c: -1.0, d: 3.0, e: 10.0, f: -4.0 }
+    let .Some(inv) = Mat.invert(m) else { assert false; return }
+    let i = Mat.mul(m, inv)
+    assert std.f32.abs(i.a - 1.0) < 0.0001 && std.f32.abs(i.e) < 0.0001 && std.f32.abs(i.b) < 0.0001
+}
+
+test "a perspective map and its inverse send a point back" {
+    let m = Mat { a: 1.2, b: 0.1, c: 0.3, d: 0.9, e: 40.0, f: 12.0, g: 0.0004, h: -0.0002, i: 1.0 }
+    let .Some(inv) = Mat.invert(m) else { assert false; return }
+    let x = Mat.x(m, 300.0, 200.0)
+    let y = Mat.y(m, 300.0, 200.0)
+    assert std.f32.abs(Mat.x(inv, x, y) - 300.0) < 0.05 && std.f32.abs(Mat.y(inv, x, y) - 200.0) < 0.05
+}

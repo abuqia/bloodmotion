@@ -1,0 +1,536 @@
+namespace kilat.dom
+
+pub const NONE: u32 = 4_294_967_295
+
+@derive(Copy, Eq)
+pub enum Kind { Element, Text, Comment, Document, Fragment }
+
+pub struct Attr { pub name: str, pub value: str }
+
+pub struct Node {
+    pub kind: Kind
+    pub tag: str
+    pub svg: bool
+    pub text: str
+    pub attrs: Vec<Attr>
+    pub classes: Vec<str>
+    pub inline: Vec<Decl>
+    /// What scripts and SVG animations make of the element: one keyframe rule per line, with the place in it. Then plain declarations.
+    pub motion: str = ""
+    pub told: Vec<Decl> = []
+    pub parent: u32 = NONE
+    pub first: u32 = NONE
+    pub last: u32 = NONE
+    pub prev: u32 = NONE
+    pub next: u32 = NONE
+}
+
+/// Every node ever made. A node is its index, so an id a script holds stays good.
+pub struct Doc {
+    pub nodes: Vec<Node>
+    /// Every element that ever had an id ("#x") or a class (".x"). Old entries stay; whoever looks checks again.
+    pub named: Map<str, Vec<u32>>
+    pub html: u32
+    pub head: u32
+    pub body: u32
+    /// The page has no doctype, so some old rules hold.
+    pub quirks: bool = false
+    /// Some element has a shadow tree. It hangs under its host in a <kilat-shadow>, what the host held is moved into its slots, and the rest waits in a <kilat-rest>.
+    pub shadowed: bool = false
+}
+
+pub fn Doc.new() -> Doc {
+    let d = Doc { nodes: [], named: Map.new(), html: NONE, head: NONE, body: NONE }
+    let root = d.make(.Document, "", false)
+    d.html = d.make(.Element, "html", false)
+    d.head = d.make(.Element, "head", false)
+    d.body = d.make(.Element, "body", false)
+    let (html, head, body) = (d.html, d.head, d.body)
+    d.append(root, html)
+    d.append(html, head)
+    d.append(html, body)
+    d
+}
+
+pub fn Doc.make(mut d: Doc, kind: Kind, tag: str, svg: bool) -> u32 {
+    d.nodes.push(Node { kind, tag: tag.clone(), svg, text: "", attrs: [], classes: [], inline: [] })
+    (d.nodes.len() - 1).to_u32()
+}
+pub fn Doc.make_text(mut d: Doc, text: str) -> u32 {
+    let n = d.make(.Text, "", false)
+    d.nodes[n.to_u64()].text = text.clone()
+    n
+}
+
+/// The parent as selectors see it: shadow trees and slots do not count.
+pub fn Doc.up(d: Doc, n: u32) -> u32 {
+    let p = d.nodes[n.to_u64()].parent
+    if !d.shadowed || p == NONE { return p }
+    let tag = d.nodes[p.to_u64()].tag
+    if tag == "kilat-shadow" || tag == "kilat-rest" { return d.nodes[p.to_u64()].parent }
+    if tag == "slot" && d.has(n, "kilat-in") { while p != NONE && d.nodes[p.to_u64()].tag != "kilat-shadow" { p = d.nodes[p.to_u64()].parent }; if p != NONE { p = d.nodes[p.to_u64()].parent } }
+    p
+}
+/// The shadow tree a node belongs to, or 0 for the page itself.
+pub fn Doc.scope(d: Doc, n: u32) -> u32 {
+    let at = n
+    while d.shadowed && at != NONE {
+        if d.has(at, "kilat-in") { at = d.up(at); continue }
+        let p = d.nodes[at.to_u64()].parent
+        if p == NONE { return 0 }
+        let tag = d.nodes[p.to_u64()].tag
+        if tag == "kilat-shadow" { return p }
+        at = if tag == "kilat-rest" { d.nodes[p.to_u64()].parent } else { p }
+    }
+    0
+}
+
+pub fn Doc.append(mut d: Doc, parent: u32, child: u32) { d.insert(parent, child, NONE) }
+
+/// Puts `child` into `parent` before `before`, or last when `before` is NONE. A fragment hands over its children.
+pub fn Doc.insert(mut d: Doc, parent: u32, child: u32, before: u32) {
+    if d.nodes[child.to_u64()].kind == .Fragment {
+        while d.nodes[child.to_u64()].first != NONE {
+            let c = d.nodes[child.to_u64()].first
+            d.insert(parent, c, before)
+        }
+        return
+    }
+    if child == before { return }
+    d.detach(child)
+    let prev = if before == NONE { d.nodes[parent.to_u64()].last } else { d.nodes[before.to_u64()].prev }
+    d.nodes[child.to_u64()].parent = parent
+    d.nodes[child.to_u64()].prev = prev
+    d.nodes[child.to_u64()].next = before
+    if prev == NONE { d.nodes[parent.to_u64()].first = child } else { d.nodes[prev.to_u64()].next = child }
+    if before == NONE { d.nodes[parent.to_u64()].last = child } else { d.nodes[before.to_u64()].prev = child }
+}
+
+pub fn Doc.detach(mut d: Doc, child: u32) {
+    let c = child.to_u64()
+    let (parent, prev, next) = (d.nodes[c].parent, d.nodes[c].prev, d.nodes[c].next)
+    if parent == NONE { return }
+    if prev == NONE { d.nodes[parent.to_u64()].first = next } else { d.nodes[prev.to_u64()].next = next }
+    if next == NONE { d.nodes[parent.to_u64()].last = prev } else { d.nodes[next.to_u64()].prev = prev }
+    d.nodes[c].parent = NONE
+    d.nodes[c].prev = NONE
+    d.nodes[c].next = NONE
+}
+
+pub fn Doc.clear(mut d: Doc, parent: u32) {
+    while d.nodes[parent.to_u64()].first != NONE {
+        let c = d.nodes[parent.to_u64()].first
+        d.detach(c)
+    }
+}
+
+pub fn Doc.attr_index(d: Doc, n: u32, name: str) -> Option<u64> {
+    let attrs = d.nodes[n.to_u64()].attrs
+    for i in 0..attrs.len() { if attrs[i].name == name { return .Some(i) } }
+    .None
+}
+pub fn Doc.has(d: Doc, n: u32, name: str) -> bool { d.attr_index(n, name) is .Some(_) }
+/// The attribute's text, or "" when it is not there.
+pub fn Doc.attr(d: Doc, n: u32, name: str) -> str {
+    if d.attr_index(n, name) is .Some(i) { d.nodes[n.to_u64()].attrs[i].value.clone() } else { "" }
+}
+
+priv fn Doc.name(mut d: Doc, key: str, n: u32) { let l = d.named.remove(key) ?? []; if l.len() == 0 || l[l.len() - 1] != n { l.push(n) }; d.named.insert(key.clone(), l) }
+priv fn Doc.note(mut d: Doc, n: u32) {
+    if d.attr_index(n, "id") is .Some(i) { let k = "#${d.nodes[n.to_u64()].attrs[i].value}"; d.name(k, n) }
+    for c in d.nodes[n.to_u64()].classes.clone() { d.name(".$c", n) }
+}
+/// Is `a` before `b` in the document?
+pub fn Doc.before(d: Doc, a: u32, b: u32) -> bool {
+    let (up_a, up_b): (Vec<u32>, Vec<u32>) = ([], [])
+    let k = a
+    while k != NONE { up_a.push(k); k = d.nodes[k.to_u64()].parent }
+    k = b
+    while k != NONE { up_b.push(k); k = d.nodes[k.to_u64()].parent }
+    let (i, j) = (up_a.len(), up_b.len())
+    while i > 0 && j > 0 && up_a[i - 1] == up_b[j - 1] { i -= 1; j -= 1 }
+    if i == 0 || j == 0 { return i == 0 && j > 0 }
+    k = up_a[i - 1]
+    while k != NONE { if k == up_b[j - 1] { return true }; k = d.nodes[k.to_u64()].next }
+    false
+}
+
+pub fn Doc.set_attr(mut d: Doc, n: u32, name: str, value: str) {
+    if name == "class" { d.nodes[n.to_u64()].classes = words(value) }
+    if name == "style" { d.nodes[n.to_u64()].inline = parse_decls(value) }
+    if d.attr_index(n, name) is .Some(i) { d.nodes[n.to_u64()].attrs[i].value = value.clone() }
+    else { d.nodes[n.to_u64()].attrs.push(Attr { name: name.clone(), value: value.clone() }) }
+    if name == "id" || name == "class" { d.note(n) }
+}
+pub fn Doc.drop_attr(mut d: Doc, n: u32, name: str) {
+    if name == "class" { d.nodes[n.to_u64()].classes = [] }
+    if name == "style" { d.nodes[n.to_u64()].inline = [] }
+    if d.attr_index(n, name) is .Some(i) { let _ = try d.nodes[n.to_u64()].attrs.remove(i) }
+}
+
+/// The next node in document order inside `root`, or NONE. `skip` jumps over the children of `n`.
+pub fn Doc.after(d: Doc, root: u32, n: u32, skip: bool) -> u32 {
+    if !skip && d.nodes[n.to_u64()].first != NONE { return d.nodes[n.to_u64()].first }
+    let at = n
+    while at != root && at != NONE {
+        if d.nodes[at.to_u64()].next != NONE { return d.nodes[at.to_u64()].next }
+        at = d.nodes[at.to_u64()].parent
+    }
+    NONE
+}
+
+pub fn Doc.inside(d: Doc, root: u32, n: u32) -> bool {
+    let at = n
+    while at != NONE { if at == root { return true }; at = d.nodes[at.to_u64()].parent }
+    false
+}
+
+pub fn Doc.text_of(d: Doc, n: u32) -> str {
+    if d.nodes[n.to_u64()].kind == .Text { return d.nodes[n.to_u64()].text.clone() }
+    let out: str = ""
+    let at = d.after(n, n, false)
+    while at != NONE {
+        if d.nodes[at.to_u64()].kind == .Text { out.push(d.nodes[at.to_u64()].text) }
+        at = d.after(n, at, false)
+    }
+    out
+}
+
+pub fn Doc.clone_node(mut d: Doc, n: u32, deep: bool) -> u32 {
+    let from = d.nodes[n.to_u64()].clone()
+    let first = from.first
+    let svg = from.svg
+    let c = d.make(from.kind, from.tag, svg)
+    d.nodes[c.to_u64()] = Node { parent: NONE, first: NONE, last: NONE, prev: NONE, next: NONE, ..from }
+    d.note(c)
+    if deep {
+        let at = first
+        while at != NONE {
+            let k = d.clone_node(at, true)
+            d.append(c, k)
+            at = d.nodes[at.to_u64()].next
+        }
+    }
+    c
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' || b == 12 }
+priv fn is_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+pub fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        while i < n && is_space(s.byte(i)) { i += 1 }
+        let from = i
+        while i < n && !is_space(s.byte(i)) { i += 1 }
+        if i > from { out.push(s[from..i].clone()) }
+    }
+    out
+}
+
+pub fn lower(s: str) -> str {
+    for i in 0..s.len() { if s.byte(i) >= 'A' && s.byte(i) <= 'Z' { return std.text.ascii_lower_str(s) } }
+    s.clone()
+}
+
+priv fn is_void(tag: str) -> bool {
+    tag == "br" || tag == "img" || tag == "meta" || tag == "link" || tag == "input" || tag == "hr" || tag == "source" || tag == "base"
+        || tag == "col" || tag == "area" || tag == "embed" || tag == "track" || tag == "wbr"
+}
+priv fn is_raw(tag: str) -> bool { tag == "script" || tag == "style" || tag == "textarea" || tag == "title" }
+priv fn is_head(tag: str) -> bool { tag == "meta" || tag == "link" || tag == "style" || tag == "script" || tag == "title" || tag == "base" }
+
+priv fn entity(name: str) -> str {
+    if name.len() > 1 && name.byte(0) == '#' {
+        let hex = name.byte(1) == 'x' || name.byte(1) == 'X'
+        let v: u32 = 0
+        for i in (if hex { 2u64 } else { 1 })..name.len() {
+            let b = name.byte(i)
+            let d: u32 = if is_digit(b) { (b - '0').to_u32() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10 } else if b >= 'A' && b <= 'F' { (b - 'A').to_u32() + 10 } else { return "" }
+            v = v * (if hex { 16u32 } else { 10 }) + d
+            if v > 0x10ffff { return "" }
+        }
+        if v == 0 || (v >= 0xd800 && v < 0xe000) { return "" }
+        return std.text.from_scalar(v)
+    }
+    match name {
+        "amp" => "&", "lt" => "<", "gt" => ">", "quot" => "\"", "apos" => "'", "nbsp" => std.text.from_scalar(160)
+        "copy" => "©", "reg" => "®", "trade" => "™", "hellip" => "…", "mdash" => "—", "ndash" => "–", "bull" => "•", "middot" => "·"
+        "lsquo" => "‘", "rsquo" => "’", "ldquo" => "“", "rdquo" => "”", "laquo" => "«", "raquo" => "»", "times" => "×", "divide" => "÷"
+        "deg" => "°", "larr" => "←", "uarr" => "↑", "rarr" => "→", "darr" => "↓", "check" => "✓", "star" => "☆", "starf" => "★", "hearts" => "♥"
+        "euro" => "€", "pound" => "£", "yen" => "¥", "cent" => "¢", "sect" => "§", "para" => "¶", "plusmn" => "±", "frac12" => "½", "frac14" => "¼"
+        "ensp" => std.text.from_scalar(0x2002), "emsp" => std.text.from_scalar(0x2003), "thinsp" => std.text.from_scalar(0x2009)
+        "zwj" => std.text.from_scalar(0x200d), "zwnj" => std.text.from_scalar(0x200c), "shy" => std.text.from_scalar(0xad), "infin" => "∞", "ne" => "≠", "le" => "≤", "ge" => "≥"
+        _ => {
+            let at = std.text.find(ENTITIES, " $name ") ?? return ""
+            let from = at + name.len() + 2
+            let v: u32 = 0
+            let i = from
+            while i < ENTITIES.len() && ENTITIES.byte(i) != ' ' { let b = ENTITIES.byte(i); v = v * 16 + (if is_digit(b) { b - 48 } else { b - 87 }).to_u32(); i += 1 }
+            std.text.from_scalar(v)
+        }
+    }
+}
+/// The other names of HTML 4 and some of HTML 5, each with its code point.
+const ENTITIES: str = " AElig c6 Aacute c1 Acirc c2 Agrave c0 Alpha 391 Aring c5 Atilde c3 Auml c4 Beta 392 Ccedil c7 Chi 3a7 Dagger 2021 Delta 394 ETH d0 Eacute c9 Ecirc ca Egrave c8 Epsilon 395 Eta 397 Euml cb Gamma 393 Iacute cd Icirc ce Igrave cc Iota 399 Iuml cf Kappa 39a Lambda 39b Mu 39c Ntilde d1 Nu 39d OElig 152 Oacute d3 Ocirc d4 Ograve d2 Omega 3a9 Omicron 39f Oslash d8 Otilde d5 Ouml d6 Phi 3a6 Pi 3a0 Prime 2033 Psi 3a8 Rho 3a1 Scaron 160 Sigma 3a3 THORN de Tau 3a4 Theta 398 Uacute da Ucirc db Ugrave d9 Upsilon 3a5 Uuml dc Xi 39e Yacute dd Yuml 178 Zeta 396 aacute e1 acirc e2 acute b4 aelig e6 agrave e0 alefsym 2135 alpha 3b1 and 2227 ang 2220 aring e5 asymp 2248 atilde e3 auml e4 bdquo 201e beta 3b2 brvbar a6 cap 2229 ccedil e7 cedil b8 chi 3c7 circ 2c6 clubs 2663 cong 2245 crarr 21b5 cup 222a curren a4 dArr 21d3 dagger 2020 delta 3b4 diams 2666 eacute e9 ecirc ea egrave e8 empty 2205 epsilon 3b5 equiv 2261 eta 3b7 eth f0 euml eb exist 2203 fnof 192 forall 2200 frac34 be frasl 2044 gamma 3b3 hArr 21d4 harr 2194 iacute ed icirc ee iexcl a1 igrave ec image 2111 int 222b iota 3b9 iquest bf isin 2208 iuml ef kappa 3ba lArr 21d0 lambda 3bb lang 2329 lceil 2308 lfloor 230a lowast 2217 loz 25ca lrm 200e lsaquo 2039 macr af micro b5 minus 2212 mu 3bc nabla 2207 ni 220b not ac notin 2209 nsub 2284 ntilde f1 nu 3bd oacute f3 ocirc f4 oelig 153 ograve f2 oline 203e omega 3c9 omicron 3bf oplus 2295 or 2228 ordf aa ordm ba oslash f8 otilde f5 otimes 2297 ouml f6 part 2202 permil 2030 perp 22a5 phi 3c6 pi 3c0 piv 3d6 prime 2032 prod 220f prop 221d psi 3c8 rArr 21d2 radic 221a rang 232a rceil 2309 real 211c rfloor 230b rho 3c1 rlm 200f rsaquo 203a sbquo 201a scaron 161 sdot 22c5 sigma 3c3 sigmaf 3c2 sim 223c spades 2660 sub 2282 sube 2286 sum 2211 sup 2283 sup1 b9 sup2 b2 sup3 b3 supe 2287 szlig df tau 3c4 there4 2234 theta 3b8 thetasym 3d1 thorn fe tilde 2dc uArr 21d1 uacute fa ucirc fb ugrave f9 uml a8 upsih 3d2 upsilon 3c5 uuml fc weierp 2118 xi 3be yacute fd yuml ff zeta 3b6 cross 2717 female 2640 male 2642 phone 260e sung 266a malt 2720 sext 2736 lbrace 7b rbrace 7d lbrack 5b rbrack 5d lpar 28 rpar 29 comma 2c colon 3a semi 3b excl 21 quest 3f num 23 dollar 24 percnt 25 ast 2a plus 2b equals 3d sol 2f bsol 5c lowbar 5f grave 60 vert 7c verbar 7c period 2e commat 40 Tab 9 NewLine a numsp 2007 puncsp 2008 hairsp 200a square 25a1 squf 25aa blk34 2593 blk12 2592 blk14 2591 rtrif 25b8 ltrif 25c2 utrif 25b4 dtrif 25be rtri 25b9 ltri 25c3 utri 25b5 dtri 25bf bigstar 2605 lozf 29eb cir 25cb block 2588 checkmark 2713 hyphen 2010 dash 2010 horbar 2015 nearr 2197 nwarr 2196 searr 2198 swarr 2199 larrhk 21a9 rarrhk 21aa rarrw 219d varr 2195 map 21a6 half bd frac13 2153 frac23 2154 frac15 2155 frac18 215b frac38 215c frac58 215d frac78 215e inodot 131 fflig fb00 filig fb01 fllig fb02 copysr 2117 numero 2116 incare 2105 "
+
+/// The names of HTML 2 and 3: the signs of Latin-1 and those of the markup itself. A number counts too.
+priv fn is_old_name(name: str) -> bool {
+    match name {
+        "lt" | "gt" | "amp" | "quot" => return true
+        "half" | "div" | "centerdot" | "circledR" | "angst" | "pm" | "die" | "Dot" | "strns" => return false
+        _ => ()
+    }
+    if name.byte(0) == '#' { return true }
+    let e = entity(name)
+    if e.len() != 2 { return false }
+    e.byte(0) == 0xc2 || e.byte(0) == 0xc3
+}
+/// Replaces `&name;` and `&#n;`.
+pub fn unescape(s: str, attr: bool) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out: str = ""
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '&' {
+            let j = i + 1
+            while j < s.len() && j < i + 12 && (is_alpha(s.byte(j)) || is_digit(s.byte(j)) || s.byte(j) == '#') { j += 1 }
+            if j < s.len() && s.byte(j) == ';' {
+                let e = entity(s[i + 1..j])
+                if e.len() > 0 {
+                    out.push(s[from..i])
+                    out.push(e)
+                    from = j + 1
+                    i = j
+                }
+            } else {
+                // The old names also count without the semicolon, even when letters follow. In an attribute they then do not.
+                let k = j
+                while k > i + 2 {
+                    let e = if is_old_name(s[i + 1..k]) { entity(s[i + 1..k]) } else { "" }
+                    if e.len() > 0 && !(attr && k < s.len() && (k < j || s.byte(k) == '=')) { out.push(s[from..i]); out.push(e); from = k; i = k - 1; break }
+                    k -= 1
+                }
+            }
+        }
+        i += 1
+    }
+    out.push(s[from..])
+    out
+}
+
+priv fn find_close(s: str, tag: str, from: u64) -> u64 {
+    let i = from
+    while i + 2 + tag.len() <= s.len() {
+        if s.byte(i) == '<' && s.byte(i + 1) == '/' {
+            let ok = true
+            for k in 0..tag.len() { if (s.byte(i + 2 + k) | 32) != tag.byte(k) { ok = false } }
+            if ok { return i }
+        }
+        i += 1
+    }
+    s.len()
+}
+
+/// Reads the attributes of a start tag at `i` and leaves `i` after its `>`. True for `<x/>`.
+priv fn parse_attrs(mut d: Doc, n: u32, s: str, mut i: u64, svg: bool) -> bool {
+    let closed = false
+    while i < s.len() {
+        while i < s.len() && is_space(s.byte(i)) { i += 1 }
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == '>' { i += 1; return closed }
+        if b == '/' { closed = true; i += 1; continue }
+        closed = false
+        let from = i
+        while i < s.len() && !is_space(s.byte(i)) && s.byte(i) != '=' && s.byte(i) != '>' && s.byte(i) != '/' { i += 1 }
+        if i == from { i += 1; continue }
+        let name: str = if svg { s[from..i].clone() } else { lower(s[from..i].clone()) }
+        while i < s.len() && is_space(s.byte(i)) { i += 1 }
+        let value: str = ""
+        if i < s.len() && s.byte(i) == '=' {
+            i += 1
+            while i < s.len() && is_space(s.byte(i)) { i += 1 }
+            if i < s.len() && (s.byte(i) == '"' || s.byte(i) == '\'') {
+                let q = s.byte(i)
+                i += 1
+                let a = i
+                while i < s.len() && s.byte(i) != q { i += 1 }
+                value = unescape(s[a..i].clone(), true)
+                if i < s.len() { i += 1 }
+            } else {
+                let a = i
+                while i < s.len() && !is_space(s.byte(i)) && s.byte(i) != '>' { i += 1 }
+                value = unescape(s[a..i].clone(), true)
+            }
+        }
+        if !d.has(n, name) { d.set_attr(n, name, value) }
+    }
+    closed
+}
+
+/// Parses markup into the children of `root`. For the document itself `root` is `d.html`, and `<head>` and `<body>` are picked up.
+pub fn Doc.parse(mut d: Doc, root: u32, s: str) {
+    let whole = root == d.html
+    if whole { d.quirks = true }
+    let at = if whole { d.head } else { root }
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != '<' {
+            let from = i
+            while i < s.len() && s.byte(i) != '<' { i += 1 }
+            let text = unescape(s[from..i].clone(), false)
+            let blank = words(text).len() == 0
+            if whole && at == d.head { if blank { continue }; at = d.body }
+            let t = d.make_text(text)
+            d.append(at, t)
+            continue
+        }
+        if i + 1 >= s.len() { break }
+        let b = s.byte(i + 1)
+        if b == '!' || b == '?' {
+            if s.matches_at(i, "<!--") {
+                let end = std.text.find_from(s, "-->", i + 4) ?? s.len()
+                let c = d.make(.Comment, "", false)
+                d.nodes[c.to_u64()].text = s[i + 4..end].clone()
+                d.append(at, c)
+                i = std.num.min(end + 3, s.len())
+            } else {
+                if whole && i + 9 <= s.len() && lower(s[i..i + 9].clone()) == "<!doctype" { d.quirks = false }
+                while i < s.len() && s.byte(i) != '>' { i += 1 }
+                i += 1
+            }
+            continue
+        }
+        if b == '/' {
+            let from = i + 2
+            while i < s.len() && s.byte(i) != '>' { i += 1 }
+            let tag = lower(s[from..i].trim())
+            i += 1
+            if whole && tag == "head" { at = d.body; continue }
+            let k = at
+            while k != NONE && k != root && lower(d.nodes[k.to_u64()].tag) != tag { k = d.nodes[k.to_u64()].parent }
+            if k != NONE && k != root && k != d.body && k != d.head { at = d.nodes[k.to_u64()].parent }
+            continue
+        }
+        if !is_alpha(b) {
+            let t = d.make_text("<")
+            d.append(at, t)
+            i += 1
+            continue
+        }
+        let from = i + 1
+        i += 1
+        while i < s.len() && !is_space(s.byte(i)) && s.byte(i) != '>' && s.byte(i) != '/' { i += 1 }
+        let parent = d.nodes[at.to_u64()]
+        let svg = lower(s[from..i].clone()) == "svg" || (parent.svg && parent.tag != "foreignObject")
+        let tag: str = if svg { s[from..i].clone() } else { lower(s[from..i].clone()) }
+        if whole && (tag == "html" || tag == "head" || tag == "body") {
+            let n = if tag == "html" { d.html } else if tag == "head" { d.head } else { d.body }
+            parse_attrs(mut d, n, s, mut i, false)
+            if tag != "html" { at = n }
+            continue
+        }
+        if whole && at == d.head && !is_head(tag) { at = d.body }
+        close_implied(mut d, mut at, tag, root)
+        let n = d.make(.Element, tag, svg)
+        let closed = parse_attrs(mut d, n, s, mut i, svg)
+        d.append(at, n)
+        if svg { if !closed { at = n }; continue }
+        if is_void(tag) { continue }
+        if is_raw(tag) {
+            let end = find_close(s, tag, i)
+            if tag == "textarea" { skip_break(s, mut i) }
+            if end > i {
+                let t = d.make_text(s[i..end].clone())
+                d.append(n, t)
+            }
+            i = end
+            while i < s.len() && s.byte(i) != '>' { i += 1 }
+            i += 1
+            continue
+        }
+        if tag == "pre" || tag == "listing" { skip_break(s, mut i) }
+        at = n
+    }
+}
+/// The line break right behind `<pre>` is no part of its text.
+priv fn skip_break(s: str, mut i: u64) { if i + 1 < s.len() && s.byte(i) == '\r' && s.byte(i + 1) == '\n' { i += 2 } else if i < s.len() && s.byte(i) == '\n' { i += 1 } }
+
+/// `<li>`, `<p>`, `<td>` and friends end what they cannot stand in, and a table gets the parts that were left out.
+priv fn close_implied(mut d: Doc, mut at: u32, tag: str, root: u32) {
+    match tag {
+        "li" => close_open(d, mut at, root, " li ", " ul ol table td th ")
+        "dd" | "dt" => close_open(d, mut at, root, " dd dt ", " dl table td th ")
+        "option" => close_open(d, mut at, root, " option ", " select ")
+        "optgroup" => { close_open(d, mut at, root, " option ", " select "); close_open(d, mut at, root, " optgroup ", " select ") }
+        "caption" | "colgroup" | "thead" | "tbody" | "tfoot" => close_open(d, mut at, root, " caption colgroup thead tbody tfoot ", " table ")
+        "tr" => {
+            close_open(d, mut at, root, " tr caption colgroup ", " table ")
+            if d.nodes[at.to_u64()].tag == "table" { add_implied(mut d, mut at, "tbody") }
+        }
+        "td" | "th" => {
+            close_open(d, mut at, root, " td th caption colgroup ", " table tr ")
+            if d.nodes[at.to_u64()].tag == "table" { add_implied(mut d, mut at, "tbody") }
+            let up = d.nodes[at.to_u64()].tag
+            if up == "tbody" || up == "thead" || up == "tfoot" { add_implied(mut d, mut at, "tr") }
+        }
+        "div" | "p" | "ul" | "ol" | "dl" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "section" | "article" | "aside" | "header" | "footer" | "main" | "nav" | "figure" | "figcaption" | "blockquote" | "address" | "details" | "summary" | "fieldset" | "form" | "hr" | "pre" | "table" => close_open(d, mut at, root, " p ", " button td th caption table ")
+        _ => ()
+    }
+}
+/// Ends the nearest open element named in `which`, unless one of `walls` stands between.
+priv fn close_open(d: Doc, mut at: u32, root: u32, which: str, walls: str) {
+    let k = at
+    while k != root && k != NONE && d.nodes[k.to_u64()].kind == .Element && !d.nodes[k.to_u64()].svg {
+        let name: str = " ${d.nodes[k.to_u64()].tag} "
+        if which.contains(name) { at = d.nodes[k.to_u64()].parent; return }
+        if walls.contains(name) { return }
+        k = d.nodes[k.to_u64()].parent
+    }
+}
+priv fn add_implied(mut d: Doc, mut at: u32, tag: str) {
+    let n = d.make(.Element, tag, false)
+    d.append(at, n)
+    at = n
+}
+
+priv fn escape(s: str, attr: bool) -> str {
+    let out: str = ""
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let r = if b == '&' { "&amp;" } else if b == '<' && !attr { "&lt;" } else if b == '>' && !attr { "&gt;" } else if b == '"' && attr { "&quot;" } else { "" }
+        if r.len() > 0 { out.push(s[from..i]); out.push(r); from = i + 1 }
+    }
+    out.push(s[from..])
+    out
+}
+
+pub fn Doc.outer_html(d: Doc, n: u32) -> str {
+    let x = d.nodes[n.to_u64()]
+    match x.kind {
+        .Text => if x.parent != NONE && is_raw(d.nodes[x.parent.to_u64()].tag) { x.text.clone() } else { escape(x.text, false) }
+        .Comment => "<!--${x.text}-->"
+        .Element => {
+            let out: str = "<${x.tag}"
+            for a in x.attrs { out.push(" ${a.name}=\"${escape(a.value, true)}\"") }
+            out.push(">")
+            if !x.svg && is_void(x.tag) { return out }
+            out.push(d.inner_html(n))
+            out.push("</${x.tag}>")
+            out
+        }
+        _ => d.inner_html(n)
+    }
+}
+pub fn Doc.inner_html(d: Doc, n: u32) -> str {
+    let out: str = ""
+    let c = d.nodes[n.to_u64()].first
+    while c != NONE { out.push(d.outer_html(c)); c = d.nodes[c.to_u64()].next }
+    out
+}

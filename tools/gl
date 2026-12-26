@@ -1,0 +1,23 @@
+#!/bin/bash
+# gl [--from S] [--to S] [--every N] <page or film>...: what the WebGL part of a film spends its time on. Every call is finished before the next one starts, so the
+# numbers are processor time in the software driver, per frame, by kind of call and by program. `m x n` is the size drawn to, `x4` the samples per pixel.
+. "$(dirname "$0")/env.sh"; APP=${APP:-$TOP/out/bloodmotion}; export KILAT_FONTS=${KILAT_FONTS:-$TOP/fonts} BLOODMOTION_CACHE=off; from=0; to=100000; every=30
+while [ "${1#--}" != "$1" ]; do case $1 in --from) from=$2;; --to) to=$2;; --every) every=$2;; *) echo "unknown: $1"; exit 1;; esac; shift 2; done
+one() {
+  local f=$1 n=$1 log; log=$(mktemp); [ -f "$f" ] || f=$(grep "^$f " "$REF/list.txt" | cut -d' ' -f2-)
+  said=$("$APP" "$f" --dry --at 0 2>&1 | grep '^load'); sec=$(echo "$said" | sed 's/.* \([0-9.]*\) s, .*/\1/'); fps=$(echo "$said" | sed 's/.* \([0-9.]*\) fps.*/\1/')
+  at=$(python3 -c "print(','.join('%.6f'%(i/$fps) for i in range(int($from*$fps),int(min($sec,$to)*$fps),$every)))")
+  # Made once before, so that what the opening costs stands apart.
+  BM_GL=$log.open "$APP" "$f" --sums --played --at "${at%%,*}" > /dev/null 2>&1; BM_GL=$log "$APP" "$f" --sums --played --at "$at" > "$log.said" 2>&1
+  python3 - "$n" "$log" "$(tr , '\n' <<< "$at" | wc -l)" <<'P'
+import sys,os,collections
+n,log,frames=sys.argv[1],sys.argv[2],int(sys.argv[3]); read=lambda p:{tuple(l.split('\t')[:5]):(int(l.split('\t')[5]),float(l.split('\t')[6])) for l in open(p)} if os.path.exists(p) else {}
+a,b=read(log),read(log+'.open'); more=max(1,frames-1); rows=[(k,(a[k][0]-b.get(k,(0,0))[0])/more,(a[k][1]-b.get(k,(0,0))[1])/more) for k in a]
+print('%s: %d frames, the first with its opening %.0f ms, every further one %.1f ms'%(n,frames,sum(v[1] for v in b.values()),sum(r[2] for r in rows)))
+for k,t,ms in sorted(rows,key=lambda r:-r[2])[:14]:
+    if ms>=.05: print('  %7.2f ms %6.1f times  %-20s %s'%(ms,t,k[0],('program %s, %s corners, %s%s'%(k[1],k[2],k[3],' x'+k[4] if k[4]!='0' else '')) if k[1]!='0' and k[2]!='0' else k[3] if k[3]!='0x0' else ''))
+first=sorted(b.items(),key=lambda r:-r[1][1])[:5]; print('  first frame: '+', '.join('%s%s %.0f ms (%d)'%(k[0],' of program '+k[1] if k[1]!='0' else '',v[1],v[0]) for k,v in first))
+P
+  rm -f "$log" "$log".*
+}
+for f; do one "$f"; done

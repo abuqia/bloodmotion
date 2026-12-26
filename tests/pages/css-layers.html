@@ -1,0 +1,23 @@
+<!doctype html><html><head><meta charset="utf-8"><style>@layer base,top;.cell>div{font:20px/30px Arial;height:40px;margin:5px}
+@layer top{.a{background:#8f8}}@layer base{.a{background:#f88}}
+@layer base{#i.b{background:#f88}}@layer top{.b{background:#8f8}}
+.c{background:#8f8}@layer top{div.c{background:#f88}}
+@layer base{.d{background:#8f8!important}}@layer top{.d{background:#f88!important}}.d{background:#88f!important}
+@layer top{.e{color:red!important}}.e{color:green}
+@layer top.a{.f{background:#f88}}@layer top.b{.f{background:#88f}}@layer top{.f{background:#8f8}}
+@layer{.g{background:#f88}}@layer{.g{background:#8f8}}
+@layer base{.h{background:#8f8}}@layer top{.h{background:#f88;background:revert-layer}}
+@layer top{@media (min-width:1px){.k{background:#8f8}}}@layer base{.k{background:#f88}}
+@layer late{.l{background:#8f8}}@layer top{.l{background:#f88}}</style></head><body style="margin:0;background:#fff">
+<div data-composition-id="main" data-start="0" data-duration="4" data-width="600" data-height="120" style="position:relative;width:600px;height:120px;overflow:hidden">
+<div class="cell" style="position:absolute;left:0px;top:0px;width:120px;height:60px;overflow:hidden"><div class=a>a</div></div>
+<div class="cell" style="position:absolute;left:120px;top:0px;width:120px;height:60px;overflow:hidden"><div class=b id=i>b</div></div>
+<div class="cell" style="position:absolute;left:240px;top:0px;width:120px;height:60px;overflow:hidden"><div class=c>c</div></div>
+<div class="cell" style="position:absolute;left:360px;top:0px;width:120px;height:60px;overflow:hidden"><div class=d>d</div></div>
+<div class="cell" style="position:absolute;left:480px;top:0px;width:120px;height:60px;overflow:hidden"><div class=e style="color:blue">e</div></div>
+<div class="cell" style="position:absolute;left:0px;top:60px;width:120px;height:60px;overflow:hidden"><div class=f>f</div></div>
+<div class="cell" style="position:absolute;left:120px;top:60px;width:120px;height:60px;overflow:hidden"><div class=g>g</div></div>
+<div class="cell" style="position:absolute;left:240px;top:60px;width:120px;height:60px;overflow:hidden"><div class=h>h</div></div>
+<div class="cell" style="position:absolute;left:360px;top:60px;width:120px;height:60px;overflow:hidden"><div class=k>k</div></div>
+<div class="cell" style="position:absolute;left:480px;top:60px;width:120px;height:60px;overflow:hidden"><div class=l>l</div></div>
+</div></body></html>

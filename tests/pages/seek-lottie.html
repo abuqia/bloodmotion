@@ -1,0 +1,17 @@
+<!-- at 1.4 -->
+<html><body style="margin:0"><div id="root" data-composition-id="main" data-start="0" data-duration="4" data-width="400" data-height="200" style="position:relative;width:400px;height:200px;overflow:hidden;background:#fff">
+<div id="a" style="position:absolute;left:0;top:0;width:400px;height:60px"></div><div id="b" style="position:absolute;left:0;top:65px;width:400px;height:60px"></div><div id="c" style="position:absolute;left:0;top:130px;width:400px;height:60px"></div>
+</div><script src="lib/lottie.min.js"></script><script>
+const E = { i: { x: [.6], y: [1] }, o: { x: [.4], y: [0] } }, still = k => ({ a: 0, k });
+const data = (len, color) => ({ v: '5.7.0', fr: 30, ip: 0, op: len, w: 400, h: 60, layers: [
+  { ty: 4, ip: 0, op: len, st: 0, ks: { o: still(100), r: { a: 1, k: [{ t: 0, s: [0], ...E }, { t: len, s: [180] }] }, p: { a: 1, k: [{ t: 0, s: [30, 30, 0], ...E }, { t: len, s: [340, 30, 0] }] }, a: still([0, 0, 0]), s: still([100, 100, 100]) },
+    shapes: [{ ty: 'gr', it: [{ ty: 'rc', p: still([0, 0]), s: still([44, 30]), r: still(8) }, { ty: 'st', c: still([.1, .1, .1, 1]), o: still(100), w: still(3), lc: 2, lj: 2 }, { ty: 'fl', c: still(color), o: still(100) }, { ty: 'tr', p: still([0, 0]), a: still([0, 0]), s: still([100, 100]), r: still(0), o: still(100) }] }] },
+  { ty: 4, ip: 10, op: len, st: 0, ks: { o: { a: 1, k: [{ t: 10, s: [0], ...E }, { t: 40, s: [90] }] }, r: still(0), p: still([200, 30, 0]), a: still([0, 0, 0]), s: still([100, 100, 100]) },
+    shapes: [{ ty: 'gr', it: [{ ty: 'sh', ks: still({ c: false, v: [[-180, 0], [0, -18], [180, 0]], i: [[0, 0], [-60, 0], [-60, 0]], o: [[60, 0], [60, 0], [0, 0]] }) }, { ty: 'st', c: still([.6, .6, .7, 1]), o: still(100), w: still(5), lc: 2, lj: 2 }, { ty: 'tm', s: still(0), e: { a: 1, k: [{ t: 10, s: [0], ...E }, { t: 55, s: [100] }] }, o: still(0), m: 1 }, { ty: 'tr', p: still([0, 0]), a: still([0, 0]), s: still([100, 100]), r: still(0), o: still(100) }] }] } ] });
+window.__hfLottie = [
+  lottie.loadAnimation({ container: document.getElementById('a'), renderer: 'svg', loop: false, autoplay: false, animationData: data(60, [.89, .34, .18, 1]) }),
+  lottie.loadAnimation({ container: document.getElementById('b'), renderer: 'canvas', loop: false, autoplay: false, animationData: data(60, [.18, .52, .67, 1]) }),
+  lottie.loadAnimation({ container: document.getElementById('c'), renderer: 'svg', loop: true, autoplay: false, animationData: data(30, [.5, .69, .41, 1]) }),
+];
+window.__timelines = {};
+</script></body></html>

@@ -1,0 +1,9 @@
+<!DOCTYPE html><!-- at 0.5 -->
+<!-- Chrome does not follow an animation to see what it covers: whatever comes later in the same clip gets a layer of its own, with a grid of its own. A clip around the animation keeps it away from the rest. -->
+<style>body{margin:0}#h{position:relative;width:640px;height:360px;overflow:hidden;background:#2d5847}svg{position:absolute;left:0;top:0;width:640px;height:360px}
+.k{animation:k 4s linear infinite;transform-box:fill-box;transform-origin:50% 50%}@keyframes k{to{transform:rotate(9deg)}}</style>
+<div id="h" data-composition-id="main" data-start="0" data-duration="4" data-width="640" data-height="360">
+<svg viewBox="30 14 112 63" preserveAspectRatio="xMidYMid slice"><clipPath id="c"><rect x="30" y="14" width="30" height="20"/></clipPath>
+<path d="M40 60h40v2.6h-40z" fill="#c9955c"/><g clip-path="url(#c)"><g class="k"><rect x="40" y="21" width="4" height="4" fill="#fff"/></g></g><path d="M40 66h40v2.6h-40z" fill="#c9955c"/>
+<g class="k"><rect x="50" y="21" width="4" height="4" fill="#fff"/></g><path d="M91 33h40v2.6h-40zM100 60l9 3l-9 4z" fill="#c9955c"/></svg>
+</div>

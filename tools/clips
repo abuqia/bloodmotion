@@ -1,0 +1,6 @@
+#!/bin/bash
+# clips: does every video clip show the same source frame as in HyperFrames, for all mixes of start, media start and rate?
+. "$(dirname "$0")/env.sh"; cd "$TOP/tests/clips"; d=$(mktemp -d /tmp/bm-clips-XXXXXX); trap 'rm -rf "$d"' EXIT
+ffmpeg -v error -i hyperframes.mp4 "$d/h-%03d.png"; n=$(ls "$d" | wc -l)
+"${APP:-$TOP/out/bloodmotion}" "$PWD/index.html" --at "$(seq 0 $((n-1)) | awk '{printf "%s%.9f", (NR>1?",":""), $1/30}')" --out "$d/o" > "$d/log" 2>&1 || tail -2 "$d/log"
+uv run -q --with pillow --with numpy python read.py "$d"

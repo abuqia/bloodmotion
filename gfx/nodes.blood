@@ -1,0 +1,383 @@
+/// The steps of a filter graph on surfaces.
+namespace kilat.gfx
+
+/// How far a filter can carry color, in pixels.
+fn reach_of(nodes: [FilterNode], sx: f32, sy: f32) -> (i32, i32) {
+    let x: i32 = 0
+    let y: i32 = 0
+    for n in nodes {
+        match n.op {
+            .Blur { sx: a, sy: b } => {
+                x += Boxes.of(a * sx).reach
+                y += Boxes.of(b * sy).reach
+            }
+            .DropShadow { dx, dy, sx: a, sy: b, .. } => {
+                x += Boxes.of(a * sx).reach + ceil_px(std.f32.abs(dx) * sx)
+                y += Boxes.of(b * sy).reach + ceil_px(std.f32.abs(dy) * sy)
+            }
+            .Offset { dx, dy } => {
+                x += ceil_px(std.f32.abs(dx) * sx)
+                y += ceil_px(std.f32.abs(dy) * sy)
+            }
+            .Displace { scale, .. } => {
+                x += ceil_px(std.f32.abs(scale) * sx * 0.5)
+                y += ceil_px(std.f32.abs(scale) * sy * 0.5)
+            }
+            .Morph { rx, ry, .. } => {
+                x += ceil_px(rx * sx)
+                y += ceil_px(ry * sy)
+            }
+            .Convolve { w, h, .. } => {
+                x += w.to_i32()
+                y += h.to_i32()
+            }
+            .Light { .. } => {
+                x += 1
+                y += 1
+            }
+            _ => {}
+        }
+    }
+    (x, y)
+}
+/// Whether a filter can color pixels far from its input.
+fn fills(nodes: [FilterNode]) -> bool {
+    for n in nodes { if n.fills() { return true } }
+    false
+}
+fn FilterNode.fills(n: FilterNode) -> bool {
+    match n.op {
+        .Flood { .. } => true
+        .Turbulence { .. } => true
+        .Tile { .. } => true
+        .Image { .. } => true
+        .Light { .. } => true
+        .Matrix { m } => m[19] > 0.0
+        .Convolve { bias, .. } => bias > 0.0
+        .Table { lut } => lut[768] > 0
+        .Arithmetic { k4, .. } => k4 > 0.0
+        _ => false
+    }
+}
+
+/// A key for the result of each node that comes out the same whatever the content is, and 0 for the others.
+fn still_keys(nodes: [FilterNode], room: Room, wide: Area, pics: [Pic]) -> Vec<u64> {
+    let keys: Vec<u64> = []
+    for f in nodes {
+        let k = mix2(mix_mat(mix_area(23, wide), room.own), room.sx, room.sy)
+        let still = true
+        for i in f.inputs() { if i < 0 || keys[i.to_u64()] == 0 { still = false } else { k = mix(k, keys[i.to_u64()]) } }
+        k = mix_floats_of(mixb(mix_filter(k, f.op, pics), f.linear), f.crop)
+        keys.push(if still { k } else { 0 })
+    }
+    keys
+}
+/// Chrome rounds a shift of less than a pixel to whole pixels, and keeps the fraction of a longer one.
+fn short_step(v: f32) -> f32 { if std.f32.abs(v) < 1.0 { std.f32.floor(v + 0.5) } else { v } }
+
+/// Is a node worth keeping?
+fn FilterOp.heavy(o: FilterOp) -> bool { match o { .Flood { .. } => false, .Image { .. } => false, .Offset { .. } => false, _ => true } }
+/// The smallest area around `a` whose edges are multiples of 128.
+fn Area.coarse(a: Area) -> Area {
+    if a.empty() { return a }
+    Area { x0: a.x0 >> 7 << 7, y0: a.y0 >> 7 << 7, x1: a.x1 + 127 >> 7 << 7, y1: a.y1 + 127 >> 7 << 7 }
+}
+test "coarse areas cover the area, left of zero as well" {
+    assert Area { x0: -5, y0: 0, x1: 128, y1: 129 }.coarse() == Area { x0: -128, y0: 0, x1: 128, y1: 256 }
+}
+
+/// A box of the filter's space in whole pixels.
+fn map_out(b: [f32], m: kilat.geom.Mat) -> Area {
+    let e: f32 = 0.001
+    let x = m.a * b[0] + m.e
+    let y = m.d * b[1] + m.f
+    let r = x + m.a * b[2]
+    let l = y + m.d * b[3]
+    Area { x0: floor_px(std.f32.min(x, r) + e), y0: floor_px(std.f32.min(y, l) + e), x1: ceil_px(std.f32.max(x, r) - e), y1: ceil_px(std.f32.max(y, l) - e) }
+}
+fn FilterNode.inputs(n: FilterNode) -> Vec<i32> {
+    match n.op {
+        .Flood { .. } => []
+        .Turbulence { .. } => []
+        .Image { .. } => []
+        .Mix { .. } => [n.a, n.b]
+        .Arithmetic { .. } => [n.a, n.b]
+        .Displace { .. } => [n.a, n.b]
+        .Merge { more } => {
+            let all: Vec<i32> = [n.a, n.b]
+            for i in more { all.push(i) }
+            all
+        }
+        _ => [n.a]
+    }
+}
+
+@inline(always) fn row5(m: [f32], at: u64, p: Px8) -> simd<f32, 8> { p.r * f8(m[at]) + p.g * f8(m[at + 1]) + p.b * f8(m[at + 2]) + p.a * f8(m[at + 3]) + f8(m[at + 4]) }
+
+/// Looks up each channel of plain colors, those of empty pixels as well.
+fn look_up(lut: [u8], mut o: [u8]) {
+    let i: u64 = 0
+    while i < o.len() {
+        let a = o[i + 3].to_u32()
+        let b = lut[768 + a.to_u64()].to_u32()
+        for c in 0..3 {
+            let plain = if a == 0 { 0u32 } else { (o[i + c].to_u32() * 255 + a / 2) / a }
+            o[i + c] = ((lut[c * 256 + std.num.min(plain, 255).to_u64()].to_u32() * b + 127) / 255).to_u8()
+        }
+        o[i + 3] = b.to_u8()
+        i += 4
+    }
+}
+@inline(always) fn mix8(how: Blend, above: simd<u32, 8>, below: simd<u32, 8>) -> simd<u32, 8> {
+    let s = Px8.of(above)
+    let q = Px8.of(below)
+    Px8 { r: mode_f(how, s.r, q.r, s.a, q.a), g: mode_f(how, s.g, q.g, s.a, q.a), b: mode_f(how, s.b, q.b, s.a, q.a), a: mode_f(how, s.a, q.a, s.a, q.a) }.bytes()
+}
+@inline(always) fn mode_f(b: Blend, s: simd<f32, 8>, d: simd<f32, 8>, sa: simd<f32, 8>, da: simd<f32, 8>) -> simd<f32, 8> {
+    let one = f8(1.0)
+    match b {
+        .Over => s + d * (one - sa)
+        .SrcIn => s * da
+        .SrcOut => s * (one - da)
+        .Screen => s + d - s * d
+        _ => d
+    }
+}
+@inline(always) fn blend_k(a: simd<f32, 8>, b: simd<f32, 8>, k1: f32, k2: f32, k3: f32, k4: f32) -> simd<f32, 8> { unit8(a * b * f8(k1) + a * f8(k2) + b * f8(k3) + f8(k4)) }
+
+/// The edge a moved surface leaves behind: pixels to add before and after, and how much of the first and the last one is covered. `d` is the distance, `f` what whole pixels leave of it.
+@derive(Copy, Eq)
+struct Behind { before: i32, after: i32, first: f32, last: f32 }
+fn Behind.of(d: f32, f: f32) -> Behind {
+    let none = Behind { before: 0, after: 0, first: 1.0, last: 1.0 }
+    if std.f32.abs(f) < 0.002 { return none }
+    if d > 0.0 { return if f > 0.0 { Behind { first: 1.0 - f, ..none } } else { Behind { before: 1, first: -f, ..none } } }
+    if f < 0.0 { Behind { last: 1.0 + f, ..none } } else { Behind { after: 1, last: f, ..none } }
+}
+/// A distance as whole pixels, and what is left as the share of the pixel here, left, above and above left out of 65536.
+fn slide_of(dx: f32, dy: f32) -> (i32, i32, [u32; 4]) {
+    let (ix, iy) = (floor_px(dx + 0.002), floor_px(dy + 0.002))
+    let fx = std.f32.floor(std.f32.max(dx - ix.to_f32(), 0.0) * 256.0 + 0.5).to_i32().to_u32()
+    let fy = std.f32.floor(std.f32.max(dy - iy.to_f32(), 0.0) * 256.0 + 0.5).to_i32().to_u32()
+    if fx > 255 { fx = 0; ix += 1 }
+    if fy > 255 { fy = 0; iy += 1 }
+    if fx <= 1 && fy <= 1 { return (ix, iy, [65536, 0, 0, 0]) }
+    (ix, iy, [(256 - fx) * (256 - fy), fx * (256 - fy), (256 - fx) * fy, fx * fy])
+}
+fn Surf.pixel(s: Surf, x: i32, y: i32) -> u32 {
+    if x < s.at.x0 || x >= s.at.x1 || y < s.at.y0 || y >= s.at.y1 { return 0 }
+    std.bytes.load_u32_le(s.px, s.sheet().byte(x, y))
+}
+/// A channel of a pixel, not premultiplied.
+fn channel(p: u32, c: u32) -> f32 {
+    let a = p >> 24
+    if c == 3 { return a.to_f32() / 255.0 }
+    if a == 0 { return 0.0 }
+    clamp01(((p >> (c * 8)) & 255).to_f32() / a.to_f32())
+}
+
+/// Each pixel becomes a weighted sum of the ones around it. `rim` is where the edge rule starts.
+fn Surf.convolved(s: Surf, w: i32, h: i32, k: Vec<f32>, bias: f32, tx: i32, ty: i32, edge: u32, keep: bool, rim: Area, part: Area) -> Surf needs { std.tasks.Tasks } {
+    if part.empty() || rim.empty() { return Surf.blank(NOWHERE, s.linear) }
+    let out = Surf.blank(part, s.linear)
+    let at = out.at
+    let to = out.px.view_of_mut()
+    let (rw, rh) = (rim.x1 - rim.x0, rim.y1 - rim.y0)
+    std.tasks.par_for_chunks_mut(mut to, at.w() * 4, |j: u64, mut o: [u8]| -> () {
+        let y = at.y0 + j.to_i32()
+        for i in 0..at.w() {
+            let x = at.x0 + i.to_i32()
+            let sum: [f32; 4] = [0.0f32, 0.0, 0.0, 0.0]
+            for q in 0..h {
+                for p in 0..w {
+                    let (u, v) = (x + p - tx, y + q - ty)
+                    if edge == 0 { u = std.num.max(rim.x0, std.num.min(rim.x1 - 1, u)); v = std.num.max(rim.y0, std.num.min(rim.y1 - 1, v)) }
+                    else if edge == 1 { u = rim.x0 + ((u - rim.x0) % rw + rw) % rw; v = rim.y0 + ((v - rim.y0) % rh + rh) % rh }
+                    let c = s.pixel(u, v)
+                    let by = k[(q * w + p).to_u64()]
+                    if keep { for n in 0..3u64 { sum[n] += by * channel(c, n.to_u32()) } }
+                    else { for n in 0..4u64 { sum[n] += by * ((c >> (n * 8).to_u32()) & 255).to_f32() / 255.0 } }
+                }
+            }
+            let a = if keep { (s.pixel(x, y) >> 24).to_f32() / 255.0 } else { clamp01(sum[3] + bias) }
+            let all = part8(a) << 24
+            for n in 0..3u64 {
+                let v = sum[n] + bias
+                all |= part8(if keep { clamp01(v) * a } else { std.f32.min(clamp01(v), a) }) << (n * 8).to_u32()
+            }
+            std.bytes.store_u32_le_slice(mut o, i * 4, all)
+        }
+    })
+    out.trim()
+    out
+}
+
+/// The largest or smallest value of each channel in a window.
+fn Surf.morphed(s: Surf, rx: i32, ry: i32, dilate: bool) -> Surf needs { std.tasks.Tasks } {
+    if s.at.empty() { return Surf.blank(NOWHERE, s.linear) }
+    let wide = s.at.grow(if dilate { rx } else { 0 }, 0)
+    let a = s.spread(wide, rx, 0, dilate)
+    a.spread(a.at.grow(0, if dilate { ry } else { 0 }), 0, ry, dilate)
+}
+fn Surf.spread(s: Surf, want: Area, rx: i32, ry: i32, dilate: bool) -> Surf needs { std.tasks.Tasks } {
+    let out = Surf.blank(want, s.linear)
+    let from = s.cut(out.at.grow(rx, ry))
+    let sheet = from.sheet()
+    let at = out.at
+    let step = if rx > 0 { 4 } else { sheet.stride }
+    let count = (std.num.max(rx, ry) * 2 + 1).to_u64()
+    let stride = at.w() * 4
+    let to = out.px.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut to, stride, |j: u64, mut o: [u8]| -> () {
+        let first = sheet.byte(at.x0 - rx, at.y0 - ry + j.to_i32())
+        let i: u64 = 0
+        while i < o.len() {
+            let v = std.simd.u8x32.load(from.px, first + i)
+            for k in 1..count {
+                let w = std.simd.u8x32.load(from.px, first + i + k * step)
+                v = if dilate { std.simd.u8x32.max(v, w) } else { std.simd.u8x32.min(v, w) }
+            }
+            std.simd.u8x32.store(v, mut o, i)
+            i += 32
+        }
+    })
+    out
+}
+
+/// The light in pixels. `z` is how large a step up is there.
+fn LightFrom.on(from: LightFrom, m: kilat.geom.Mat, z: f32) -> LightFrom {
+    match from {
+        .Far { x, y, z: up } => { let (p, q) = turned(m, x, y); let (u, v, w) = unit3(p, q, up * z); .Far { x: u, y: v, z: w } }
+        .Point { x, y, z: up } => { let (p, q) = turned(m, x, y); .Point { x: p + m.e, y: q + m.f, z: up * z } }
+        .Spot { x, y, z: up, dx, dy, dz, fall, cone } => {
+            let (p, q) = turned(m, x, y)
+            let (r, t) = turned(m, dx, dy)
+            let (u, v, w) = unit3(r, t, dz * z)
+            .Spot { x: p + m.e, y: q + m.f, z: up * z, dx: u, dy: v, dz: w, fall, cone }
+        }
+    }
+}
+fn near_byte(v: f32) -> f32 { std.f32.floor(clamp01(v) * 255.0 + 0.5) / 255.0 }
+fn part8(v: f32) -> u32 { (v * 255.0 + 0.5).to_u32() }
+fn turned(m: kilat.geom.Mat, x: f32, y: f32) -> (f32, f32) { (m.a * x + m.c * y, m.b * x + m.d * y) }
+fn unit3(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    let l = std.f32.sqrt(x * x + y * y + z * z)
+    if l > 0.0 { (x / l, y / l, z / l) } else { (0.0, 0.0, 0.0) }
+}
+/// The surface as a height map under a light. Heights end where the filter's area ends, elsewhere they fall to nothing.
+fn Surf.lit(s: Surf, lamp: LightFrom, shine: Shine, depth: f32, c: [f32; 3], want: Area) -> Surf needs { std.tasks.Tasks } {
+    let out = Surf.blank(want, s.linear)
+    if want.empty() { return out }
+    let own = Area { x0: s.at.x0, y0: s.at.y0, x1: s.at.x1 - s.pad, y1: s.at.y1 }
+    let lim = Area {
+        x0: if own.x0 == want.x0 { want.x0 } else { want.x0 - 1 }
+        y0: if own.y0 == want.y0 { want.y0 } else { want.y0 - 1 }
+        x1: if own.x1 == want.x1 { want.x1 - 1 } else { want.x1 }
+        y1: if own.y1 == want.y1 { want.y1 - 1 } else { want.y1 }
+    }
+    let wide = want.w()
+    let at = out.at
+    let to = out.px.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut to, at.w() * 4 * STRIP, |i: u64, mut o: [u8]| -> () {
+        let rows: Vec<f32> = Vec.filled<f32>((wide + 2) * 3, 0.0)
+        for j in 0..o.len() / (at.w() * 4) {
+            let y = at.y0 + (i * STRIP + j).to_i32()
+            for r in 0..3u64 {
+                let v = std.num.max(lim.y0, std.num.min(lim.y1, y + r.to_i32() - 1))
+                for k in 0..wide + 2 {
+                    let u = std.num.max(lim.x0, std.num.min(lim.x1, want.x0 + k.to_i32() - 1))
+                    rows[r * (wide + 2) + k] = (s.pixel(u, v) >> 24).to_f32() / 255.0
+                }
+            }
+            for k in 0..wide {
+                let (t, m, b) = (k, k + wide + 2, k + (wide + 2) * 2)
+                let nx = (rows[t + 2] * 0.25 + rows[m + 2] * 0.5 + rows[b + 2] * 0.25) - (rows[t] * 0.25 + rows[m] * 0.5 + rows[b] * 0.25)
+                let ny = (rows[b] * 0.25 + rows[b + 1] * 0.5 + rows[b + 2] * 0.25) - (rows[t] * 0.25 + rows[t + 1] * 0.5 + rows[t + 2] * 0.25)
+                let n = unit3(-depth * nx, -depth * ny, 1.0)
+                std.bytes.store_u32_le_slice(mut o, (j * at.w() + k) * 4, glow(lamp, shine, c, n, want.x0.to_f32() + k.to_f32() + 0.5, y.to_f32() + 0.5, depth * rows[m + 1]))
+            }
+        }
+    })
+    out
+}
+/// The light a point sends to the eye, as a pixel. `n` is the way the surface faces.
+fn glow(lamp: LightFrom, shine: Shine, c: [f32; 3], n: (f32, f32, f32), x: f32, y: f32, z: f32) -> u32 {
+    let l: (f32, f32, f32) = match lamp {
+        .Far { x: u, y: v, z: w } => (u, v, w)
+        .Point { x: u, y: v, z: w } => unit3(u - x, v - y, w - z)
+        .Spot { x: u, y: v, z: w, .. } => unit3(u - x, v - y, w - z)
+    }
+    let much: f32 = match lamp {
+        .Spot { dx, dy, dz, fall, cone, .. } => {
+            let turn = -(l.0 * dx + l.1 * dy + l.2 * dz)
+            if turn < cone { 0.0 } else { std.f32.pow(std.f32.max(turn, 0.0), fall) * (if turn < cone + 0.016 { (turn - cone) / 0.016 } else { 1.0 }) }
+        }
+        _ => 1.0
+    }
+    let (k, flat) = match shine {
+        .Diffuse => (n.0 * l.0 + n.1 * l.1 + n.2 * l.2, true)
+        .Specular { power } => {
+            let h = unit3(l.0, l.1, l.2 + 1.0)
+            (std.f32.pow(std.f32.max(n.0 * h.0 + n.1 * h.1 + n.2 * h.2, 0.0), power), false)
+        }
+    }
+    let (r, g, b) = (clamp01(c[0] * much * k), clamp01(c[1] * much * k), clamp01(c[2] * much * k))
+    let a = if flat { 1.0f32 } else { std.f32.max(std.f32.max(r, g), b) }
+    part8(r) | part8(g) << 8 | part8(b) << 16 | part8(a) << 24
+}
+
+/// Repeats the pixels of `cell` over `want`.
+fn Surf.tiled(s: Surf, cell: Area, want: Area) -> Surf needs { std.tasks.Tasks } {
+    if cell.empty() || want.empty() { return Surf.blank(NOWHERE, s.linear) }
+    let out = Surf.blank(want, s.linear)
+    let at = out.at
+    let stride = at.w() * 4
+    let to = out.px.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut to, stride, |j: u64, mut o: [u8]| -> () {
+        let y = wrap(at.y0 + j.to_i32(), cell.y0, cell.y1, .Repeat)
+        for i in 0..at.w() { std.bytes.store_u32_le_slice(mut o, i * 4, s.pixel(wrap(at.x0 + i.to_i32(), cell.x0, cell.x1, .Repeat), y)) }
+    })
+    out.trim()
+    out
+}
+
+fn test_dot(v: u32) -> Surf {
+    let s = Surf.blank(Area { x0: 0, y0: 0, x1: 8, y1: 1 }, false)
+    std.bytes.store_u32_le(mut s.px.items, 0, v)
+    s
+}
+test "a matrix works on plain colors" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let swap: FilterOp = .Matrix { m: [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0, 0.0] }
+        let s = test_dot(0x80402000)
+        let id = kilat.geom.Mat.id()
+        let room = Room { into: id, back: id, own: id, sx: 1.0, sy: 1.0, flat: true }
+        let to = s.at
+        let store = Store.new()
+        // The last step takes the matrix through an opaque stencil, so that its colors are worked out.
+        let ink: FilterOp = .Flood { color: Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } }
+        let nodes: Vec<FilterNode> = [FilterNode { op: swap, a: SOURCE, b: SOURCE, linear: false, crop: [] }, FilterNode { op: ink, a: SOURCE, b: SOURCE, linear: false, crop: [] }, FilterNode { op: .Mix { blend: .SrcIn }, a: 0, b: 1, linear: false, crop: [] }]
+        let r = run_loom(nodes, move s, room, to, true, mut store)
+        assert r.pixel(0, 0) == 0x80800020 && r.pixel(1, 0) == 0
+    }
+}
+test "a flat height map sends back its light" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let flat = Area { x0: 0, y0: 0, x1: 8, y1: 2 }
+        let up: LightFrom = .Far { x: 0.0, y: 0.0, z: 1.0 }
+        assert Surf.blank(flat, false).lit(up, .Diffuse, 2.0, [1.0, 0.5, 0.0], flat).pixel(3, 1) == 0xff0080ff
+        assert Surf.blank(flat, false).lit(up, .Specular { power: 4.0 }, 2.0, [0.5, 0.5, 0.5], flat).pixel(3, 1) == 0x80808080
+        // A slope up to the right turns away from a light on the right.
+        let dot = test_dot(0xff000000)
+        let side: LightFrom = .Far { x: 1.0, y: 0.0, z: 0.0 }
+        assert dot.lit(side, .Diffuse, 1.0, [1.0, 1.0, 1.0], Area { x0: -2, y0: -2, x1: 6, y1: 4 }).pixel(-1, 0) == 0xff000000
+        assert dot.lit(side, .Diffuse, 1.0, [1.0, 1.0, 1.0], Area { x0: -2, y0: -2, x1: 6, y1: 4 }).pixel(1, 0) == 0xff727272
+    }
+}
+test "dilate grows and erode eats" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let d = test_dot(0xff0000ff).morphed(1, 1, true)
+        assert d.pixel(-1, -1) == 0xff0000ff && d.pixel(1, 1) == 0xff0000ff && d.pixel(2, 0) == 0
+        assert test_dot(0xff0000ff).morphed(1, 0, false).pixel(0, 0) == 0
+    }
+}

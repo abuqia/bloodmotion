@@ -1,0 +1,7 @@
+`runtime.js` is the HyperFrames 0.10.69 browser runtime (`hyperframe.runtime.iife.js`, Apache-2.0) with its start call replaced by `globalThis.__grading`, which returns its color grading manager. `dom/build.sh` puts it into the engine. `globalThis.__blur` gives its motion blur (`install`, `paint`, `mute`). Only pages with `data-color-grading` or a root with `data-motion-blur="on"` load it.
+
+`queue.js` is the script the HyperFrames renderer puts at the head of a page. It holds back `to`, `from`, `fromTo`, `set` and `add` of every GSAP timeline until something reads the timeline or the scripts are done, so a page that measures itself while it builds sees the layout before those tweens. `dom/build.sh` puts it into the engine too, and `boot` in the prelude runs it.
+
+`audit.js` holds the page scripts of the HyperFrames 0.10.69 `check` command, unchanged: motion signature, layout audit, blank spans and contrast. `judge.js` holds the functions of the same command that sort what they find: which findings count as one, how grave they are, the contrast maths and the safe zones. `app/check.js` calls both.
+
+`still.js` is ours. HyperFrames asks a timeline for all it holds several times per seek; `dom/build.sh` puts `still.js` before the seek code and lets two of those questions keep their answer while no child was added, removed, moved, or changed in length, speed or repeats.

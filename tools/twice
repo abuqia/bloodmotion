@@ -1,0 +1,10 @@
+#!/bin/sh
+# tools/twice <production or page.html>... [-- more words for render]: makes a film from nothing two times, with all processes and with three, and compares the pictures. Says which frames differ and by how much.
+here=$(cd "$(dirname "$0")/.." && pwd); APP=${APP:-$here/out/bloodmotion}; REF=${REF:-/opt/judge/refs}; T=$(mktemp -d /tmp/bm-XXXXXX); trap 'rm -rf "$T"' EXIT
+more=""; for n in "$@"; do case $n in --) break;; esac
+  case $n in *.html) page=$n;; *) page=$(awk -v n="$n" '$1==n{$1="";sub(/^ /,"");print}' "$REF/list.txt");; esac
+  "$APP" render "$page" --no-cache --quiet -q draft -o "$T/a.mp4" >"$T/a.log" 2>&1 & "$APP" render "$page" --no-cache --quiet -q draft -w 3 -o "$T/b.mp4" >"$T/b.log" 2>&1; wait
+  if cmp -s "$T/a.mp4" "$T/b.mp4"; then echo "$n: same bytes"; continue; fi
+  ffmpeg -v error -i "$T/a.mp4" -i "$T/b.mp4" -lavfi "[0:v][1:v]psnr=f=$T/p.txt" -f null - 2>/dev/null
+  awk -v n="$n" '{split($1,f,":"); for(i=1;i<=NF;i++) if ($i ~ /^psnr_avg:/) {split($i,p,":"); all++; if (p[2]!="inf") {bad++; if (bad<=30) s=s" "(f[2]-1)":"p[2]}}} END {print n": "bad+0" of "all" frames differ"s}' "$T/p.txt"
+done

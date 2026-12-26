@@ -1,0 +1,11 @@
+/// A script engine behind a coroutine: the script runs until it asks the host something, and the host answers and resumes it.
+Package {
+    name: "kilat.js"
+    ffi: Ffi {
+        symbols: ["kjs_*"]
+        common: Link {
+            lib_dirs: ["vendor/lib", "vendor/jsc"]
+            libs: ["kjs", "javascriptcoregtk-4.1", "dl", "m"]
+        }
+    }
+}

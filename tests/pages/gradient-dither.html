@@ -1,0 +1,12 @@
+<html><body style="margin:0;background:#000"><div data-composition-id="main" data-start="0" data-duration="1" data-width="600" data-height="600" style="position:absolute;left:0;top:0;width:600px;height:600px">
+<div style="position:absolute;left:0;top:0;width:300px;height:200px;background:linear-gradient(120deg,#1a1236,#2a3b6e)"></div>
+<canvas id="c" width="300" height="200" style="position:absolute;left:300px;top:0"></canvas>
+<canvas id="d" width="300" height="200" style="position:absolute;left:0px;top:200px"></canvas>
+<canvas id="e" width="300" height="200" style="position:absolute;left:300px;top:200px"></canvas>
+<canvas id="f" width="600" height="200" style="position:absolute;left:0px;top:400px"></canvas></div>
+<script>
+let x=c.getContext('2d'),g=x.createLinearGradient(0,0,300,200);g.addColorStop(0,'#1a1236');g.addColorStop(1,'#2a3b6e');x.fillStyle=g;x.fillRect(0,0,300,200);
+x=d.getContext('2d');g=x.createRadialGradient(150,100,0,150,100,180);g.addColorStop(0,'rgba(80,60,40,.5)');g.addColorStop(1,'rgba(0,0,0,0)');x.fillStyle='#234';x.fillRect(0,0,300,200);x.fillStyle=g;x.fillRect(0,0,300,200);
+x=e.getContext('2d');x.fillStyle='#234';x.fillRect(0,0,300,200);x.globalAlpha=.3;x.fillStyle='#e85';x.beginPath();x.arc(150,100,80,0,7);x.fill();x.globalCompositeOperation='multiply';x.fillStyle='rgba(200,180,120,.4)';x.fillRect(20,20,200,100);
+x=f.getContext('2d');x.fillStyle='#234';x.fillRect(0,0,600,200);x.shadowColor='rgba(0,0,0,.5)';x.shadowBlur=30;x.fillStyle='#456';x.fillRect(50,50,100,100);x.shadowColor='transparent';x.filter='blur(12px)';x.fillStyle='#678';x.fillRect(250,50,100,100);x.filter='none';x.drawImage(c,400,20,200,133);
+</script></body></html>

@@ -1,0 +1,334 @@
+/// The rows of a filter graph: each strand of a `Loom` works out one row at a time from the rows of the strands it reads.
+namespace kilat.gfx
+
+/// Room for one row of each strand. `y` says which row it is, `got` which columns of it were worked out and `span` which of those hold
+/// something, all counted from the left edge of `at`, the picture being finished. What the other columns hold means nothing.
+struct Rack { at: Area, rows: Vec<Vec<u8>>, y: Vec<i32>, got: Vec<(u64, u64)>, span: Vec<(u64, u64)>, noise: Vec<Rows>, spare: Vec<u8> }
+priv const NEVER: i32 = -2147483647
+fn Rack.new(n: u64, at: Area) -> Rack {
+    let rows: Vec<Vec<u8>> = []
+    for _ in 0..n { rows.push([]) }
+    Rack { at, rows, y: Vec.filled<i32>(n, NEVER), got: Vec.filled<(u64, u64)>(n, (0u64, 0u64)), span: Vec.filled<(u64, u64)>(n, (0u64, 0u64)), noise: [], spare: Vec.zeroed_u8((at.w() + 24) * 4 + PAD) }
+}
+/// Eight pixels of a row.
+@inline(always) @overflow(wrap) fn Rack.load(b: Rack, k: u64, thin: bool, x: u64) -> simd<u32, 8> { if thin { load2(b.rows[k], x, 4) << w32(24) } else { std.simd.u32x8.load(b.rows[k], x * 4) } }
+@inline(always) @overflow(wrap) fn Rack.alpha8(b: Rack, k: u64, thin: bool, x: u64) -> simd<u32, 8> { if thin { load2(b.rows[k], x, 4) } else { std.simd.u32x8.load(b.rows[k], x * 4) >> w32(24) } }
+/// Empties a row between `lo` and `hi`, but for the columns `on` that hold something.
+fn Rack.clear(mut b: Rack, k: u64, thin: bool, on: (u64, u64), lo: u64, hi: u64) {
+    let px: u64 = if thin { 1 } else { 4 }
+    if b.rows[k].len() == 0 { b.rows[k] = Vec.zeroed_u8(b.at.w() * px + PAD); return }
+    let (p, q) = if on.0 >= on.1 { (hi, hi) } else { on }
+    if lo < p { std.slice.fill(mut b.rows[k][lo * px..std.num.min(p, hi) * px], 0) }
+    if q < hi { std.slice.fill(mut b.rows[k][std.num.max(q, lo) * px..hi * px], 0) }
+}
+fn meet2(a: (u64, u64), lo: u64, hi: u64) -> (u64, u64) { let (p, q) = (std.num.max(a.0, lo), std.num.min(a.1, hi)); if p < q { (p, q) } else { (0, 0) } }
+fn join2(a: (u64, u64), b: (u64, u64)) -> (u64, u64) { if a.0 >= a.1 { b } else if b.0 >= b.1 { a } else { (std.num.min(a.0, b.0), std.num.max(a.1, b.1)) } }
+
+/// Works out row `y` of a strand between the columns `lo` and `hi`, whole eights. Gives the columns that may hold something.
+fn Loom.row(l: Loom, s: Store, k: u64, y: i32, lo: u64, hi: u64, mut b: Rack) -> (u64, u64) {
+    let t = l.strands[k]
+    if y < t.at.y0 || y >= t.at.y1 || lo >= hi { return (0, 0) }
+    let need = (lo, hi)
+    if b.y[k] == y {
+        let got = b.got[k]
+        if got.0 <= lo && got.1 >= hi { return meet2(b.span[k], lo, hi) }
+        // Another reader needed less of it. The next one finds all of it.
+        need = join2(got, need)
+    }
+    let p = std.num.max(need.0.to_i32(), t.at.x0 - b.at.x0)
+    let q = std.num.min(need.1.to_i32(), t.at.x1 - t.pad - b.at.x0)
+    if p >= q { return (0, 0) }
+    // Its own columns, and the eights around them.
+    let (p, q) = (p.to_u64(), q.to_u64())
+    let px: u64 = if t.thin { 1 } else { 4 }
+    let own = std.mem.replace(mut b.rows[k], [])
+    if own.len() == 0 { own = Vec.zeroed_u8(b.at.w() * px + PAD) }
+    let o = own.view_of_mut()
+    let on = l.spin(s, k, y, p / 8 * 8, (q + 7) / 8 * 8, mut o, mut b)
+    if on.0 < on.1 {
+        if on.0 < p { std.slice.fill(mut o[on.0 * px..std.num.min(p, on.1) * px], 0) }
+        if q < on.1 { std.slice.fill(mut o[std.num.max(q, on.0) * px..on.1 * px], 0) }
+    }
+    b.rows[k] = move own
+    b.y[k] = y
+    b.got[k] = need
+    b.span[k] = on
+    meet2(on, lo, hi)
+}
+/// The pixels of a strand's row, without regard to where it ends.
+fn Loom.spin(l: Loom, s: Store, k: u64, y: i32, lo: u64, hi: u64, mut o: [u8], mut b: Rack) -> (u64, u64) {
+    let t = l.strands[k]
+    let left = b.at.x0
+    match t.yarn {
+        .Held { from, own, x: u, y: v } => {
+            let j = std.num.max(0, std.num.min(y - own.y0, own.y1 - own.y0 - 1)).to_u64()
+            let wide = (own.w() + 7) / 8 * 8
+            let seen = match from { .Mine { i } => l.spans[i][j], .Kept { .. } => Pair { lo: 0, hi: wide.to_i32() } }
+            // The columns of this row that hold something, moved along.
+            let p = std.num.max(own.x0 + seen.lo - u.before - left, lo.to_i32())
+            let q = std.num.min(std.num.min(own.x0 + seen.hi, own.x1) + u.after - left, hi.to_i32())
+            if p >= q { return (0, 0) }
+            let (p, q) = (p.to_u64() / 8 * 8, (q.to_u64() + 7) / 8 * 8)
+            match from {
+                .Mine { i } => fetch(l.held[i].px, j * wide * 4, own.x0 - left, own.x1 - left, u, t.thin, p, q, mut o)
+                .Kept { slot } => fetch(s.keep.slots[slot].px, j * wide * 4, own.x0 - left, own.x1 - left, u, t.thin, p, q, mut o)
+            }
+            dim(mut o, p, q, if t.thin { 1 } else { 4 }, v.share(y - own.y0, own.y1 - own.y0))
+            (p, q)
+        }
+        .Film { i, own, x: u, y: v } => {
+            let j = std.num.max(0, std.num.min(y - own.y0, own.y1 - own.y0 - 1)).to_u64()
+            fetch_film(l.films[i].a, j * l.films[i].at.w(), own.x0 - left, own.x1 - left, u, lo, hi, mut o)
+            dim(mut o, lo, hi, 1, v.share(y - own.y0, own.y1 - own.y0))
+            (lo, hi)
+        }
+        .Shade { i, dx, dy, share, color } => {
+            let f = l.films[i]
+            let (w, rows) = (f.at.w(), f.at.h().to_i32())
+            // A row above and one below, each with a pixel in front and room behind.
+            let wide = b.at.w() + 24
+            let shift = f.at.x0 + dx - left
+            for r in 0..2u64 {
+                std.slice.fill(mut b.spare[r * wide + lo..r * wide + hi + 9], 0)
+                let j = y - dy - f.at.y0 - r.to_i32()
+                if j < 0 || j >= rows { continue }
+                let (p, q) = (std.num.max(lo.to_i32() - 1, shift), std.num.min(hi.to_i32(), shift + w.to_i32()))
+                let row = j.to_u64() * w
+                if p < q { let _ = std.slice.copy_bytes(mut b.spare[r * wide + (p + 1).to_u64()..r * wide + (q + 1).to_u64()], f.a[row + (p - shift).to_u64()..row + (q - shift).to_u64()]) }
+            }
+            shade_row(b.spare[lo..wide], b.spare[wide + lo..wide * 2], share, Px8.of(w32(color)), mut o, lo * 4, hi - lo)
+            (lo, hi)
+        }
+        .Flood { color } => {
+            if color == 0 { return (0, 0) }
+            let x = lo
+            while x < hi { std.simd.u32x8.store(w32(color), mut o, x * 4); x += 8 }
+            (lo, hi)
+        }
+        .Noise { i } => {
+            let g = l.noises[i]
+            while b.noise.len() <= i { b.noise.push(Rows.new()) }
+            g.skein.stretch(g.n, std.f32.abs(g.n.fy / g.m.d), ((y.to_f32() + 0.5 - g.m.f) / g.m.d + 0.5) * g.n.fy, lo, hi, mut b.noise[i], mut o)
+            (lo, hi)
+        }
+        .Same { a } => {
+            let (p, q) = l.row(s, a, y, lo, hi, mut b)
+            if p < q { if t.thin { let _ = std.slice.copy_bytes(mut o[p..q], b.rows[a][p..q]) } else { copy_row(mut o, p * 4, b.rows[a], p * 4, q - p) } }
+            (p, q)
+        }
+        .Toned { a, tail, all } => {
+            let on = l.row(s, a, y, lo, hi, mut b)
+            let thin = l.strands[a].thin
+            let (p, q) = if all { (lo, hi) } else { on }
+            if all { b.clear(a, thin, on, lo, hi) }
+            let x = p
+            while x < q {
+                let v = b.load(a, thin, x)
+                std.simd.u32x8.store(if all || std.simd.u32x8.reduce_max(v) != 0 { toned(tail, s.curves, Px8.of(v)).bytes() } else { w32(0) }, mut o, x * 4)
+                x += 8
+            }
+            (p, q)
+        }
+        .Table { a, lut } => {
+            let on = l.row(s, a, y, lo, hi, mut b)
+            let thin = l.strands[a].thin
+            b.clear(a, thin, on, lo, hi)
+            let x = lo
+            while x < hi { std.simd.u32x8.store(b.load(a, thin, x), mut o, x * 4); x += 8 }
+            look_up(lut, mut o[lo * 4..hi * 4])
+            (lo, hi)
+        }
+        .Mixed { a, b: c, how } => l.mix_row(s, a, c, how, y, lo, hi, t.thin, mut o, mut b)
+        .Put { a, b: c, how } => {
+            let under = l.row(s, c, y, lo, hi, mut b)
+            let above = l.row(s, a, y, lo, hi, mut b)
+            // An empty pixel above changes nothing in most modes.
+            let (p, q) = if unbounded(how) { (lo, hi) } else { above }
+            let (from, end) = join2(under, (p, q))
+            if from >= end { return (0, 0) }
+            let (thin, bare) = (l.strands[a].thin, l.strands[c].thin)
+            b.clear(c, bare, under, from, end)
+            let x = from
+            while x < end { std.simd.u32x8.store(b.load(c, bare, x), mut o, x * 4); x += 8 }
+            if p >= q { return (from, end) }
+            b.clear(a, thin, above, p, q)
+            if thin { widen(b.rows[a], p, mut b.spare, p * 4, q - p); blend_run(how, .New, mut o, p * 4, b.spare, p * 4, q - p, 255, [], 0) } else { blend_run(how, .New, mut o, p * 4, b.rows[a], p * 4, q - p, 255, [], 0) }
+            (from, end)
+        }
+        .Sum { a, b: c, k: by } => {
+            let above = l.row(s, a, y, lo, hi, mut b)
+            let under = l.row(s, c, y, lo, hi, mut b)
+            let (from, end) = if by[3] > 0.0 { (lo, hi) } else { join2(above, under) }
+            if from >= end { return (0, 0) }
+            let (thin, bare) = (l.strands[a].thin, l.strands[c].thin)
+            b.clear(a, thin, above, from, end)
+            b.clear(c, bare, under, from, end)
+            let x = from
+            while x < end {
+                let g = Px8.of(b.load(a, thin, x))
+                let h = Px8.of(b.load(c, bare, x))
+                let al = blend_k(g.a, h.a, by[0], by[1], by[2], by[3])
+                let q = Px8 { r: blend_k(g.r, h.r, by[0], by[1], by[2], by[3]), g: blend_k(g.g, h.g, by[0], by[1], by[2], by[3]), b: blend_k(g.b, h.b, by[0], by[1], by[2], by[3]), a: al }
+                std.simd.u32x8.store(Px8 { r: std.simd.f32x8.min(q.r, al), g: std.simd.f32x8.min(q.g, al), b: std.simd.f32x8.min(q.b, al), a: al }.bytes(), mut o, x * 4)
+                x += 8
+            }
+            (from, end)
+        }
+        .Stack { parts } => {
+            let have: (u64, u64) = (0, 0)
+            for i in parts {
+                let on = l.row(s, i, y, lo, hi, mut b)
+                let (p, q) = on
+                if p >= q { continue }
+                let thin = l.strands[i].thin
+                if have.0 >= have.1 {
+                    // The first one with anything here is laid down as it is.
+                    if thin { widen(b.rows[i], p, mut o, p * 4, q - p) } else { copy_row(mut o, p * 4, b.rows[i], p * 4, q - p) }
+                    have = on
+                    continue
+                }
+                let all = join2(have, on)
+                if all.0 < have.0 { std.slice.fill(mut o[all.0 * 4..have.0 * 4], 0) }
+                if have.1 < all.1 { std.slice.fill(mut o[have.1 * 4..all.1 * 4], 0) }
+                have = all
+                if thin { widen(b.rows[i], p, mut b.spare, p * 4, q - p); old_row(mut o, p * 4, b.spare, p * 4, q - p, Fade { v: 255, mask: [], at: 0 }) } else { old_row(mut o, p * 4, b.rows[i], p * 4, q - p, Fade { v: 255, mask: [], at: 0 }) }
+            }
+            have
+        }
+        .Moved { i, map, sx, sy, cx, cy } => {
+            let f = l.held[i]
+            // Only the columns that a pixel of the picture can reach.
+            let (rx, ry) = (ceil_px(std.f32.abs(sx) * 0.5) + 1, ceil_px(std.f32.abs(sy) * 0.5) + 1)
+            let seen = Pair { lo: 2147483647, hi: -2147483647 }
+            for r in std.num.max(y - ry, f.at.y0)..std.num.min(y + ry + 1, f.at.y1) {
+                let e = l.spans[i][(r - f.at.y0).to_u64()]
+                if e.lo < e.hi { seen = Pair { lo: std.num.min(seen.lo, e.lo), hi: std.num.max(seen.hi, e.hi) } }
+            }
+            if seen.lo >= seen.hi { return (0, 0) }
+            let (p, q) = (std.num.max(f.at.x0 + seen.lo - rx - left, lo.to_i32()), std.num.min(f.at.x0 + seen.hi + rx - left, hi.to_i32()))
+            if p >= q { return (0, 0) }
+            let (p, q) = (p.to_u64() / 8 * 8, (q.to_u64() + 7) / 8 * 8)
+            let on = l.row(s, map, y, p, q, mut b)
+            let thin = l.strands[map].thin
+            b.clear(map, thin, on, p, q)
+            let x = p
+            while x < q {
+                let m = b.load(map, thin, x)
+                let us = std.simd.i32x8.to_array(cut8(steps8(left + x.to_i32()) + f8(sx) * (channel8(m, cx) - f8(0.5))).1)
+                let vs = std.simd.i32x8.to_array(cut8(f8(y.to_f32() + 0.5) + f8(sy) * (channel8(m, cy) - f8(0.5))).1)
+                for n in 0..8u64 { std.bytes.store_u32_le_slice(mut o, (x + n) * 4, f.pixel(us[n], vs[n])) }
+                x += 8
+            }
+            (p, q)
+        }
+    }
+}
+/// `a` onto `c` in floats, with a single rounding at the end.
+fn Loom.mix_row(l: Loom, s: Store, a: u64, c: u64, how: Blend, y: i32, lo: u64, hi: u64, thin: bool, mut o: [u8], mut b: Rack) -> (u64, u64) {
+    let p = l.strands[a]
+    let q = l.strands[c]
+    let above: (u64, u64) = (0, 0)
+    let under: (u64, u64) = (0, 0)
+    // Where both are needed the one without noise is worked out first, and the other only where that has something.
+    if how == .SrcIn && p.slow && !q.slow {
+        under = l.row(s, c, y, lo, hi, mut b)
+        above = l.row(s, a, y, under.0, under.1, mut b)
+    } else {
+        above = l.row(s, a, y, lo, hi, mut b)
+        under = if how == .SrcIn || how == .SrcOut { l.row(s, c, y, above.0, above.1, mut b) } else { l.row(s, c, y, lo, hi, mut b) }
+    }
+    let (from, end) = if how == .SrcIn { meet2(above, under.0, under.1) } else if how == .SrcOut { above } else { join2(above, under) }
+    if from >= end { return (0, 0) }
+    b.clear(c, q.thin, under, from, end)
+    let x = from
+    if how == .SrcIn { if p.yarn is .Flood { color } {
+        // A color through a stencil.
+        let k = Px8.of(w32(color))
+        while x < end {
+            let v = b.alpha8(c, q.thin, x)
+            if std.simd.u32x8.reduce_max(v) == 0 { std.simd.u32x8.store(w32(0), mut o, x * 4) } else {
+                let d = lane8(v)
+                std.simd.u32x8.store(Px8 { r: k.r * d, g: k.g * d, b: k.b * d, a: k.a * d }.bytes(), mut o, x * 4)
+            }
+            x += 8
+        }
+        return (from, end)
+    } }
+    b.clear(a, p.thin, above, from, end)
+    if thin {
+        while x < end {
+            let (g, h) = (lane8(b.alpha8(a, true, x)), lane8(b.alpha8(c, true, x)))
+            bytes8(round8(mode_f(how, g, h, g, h) * f8(255.0)), mut o, x)
+            x += 8
+        }
+        return (from, end)
+    }
+    while x < end {
+        std.simd.u32x8.store(mix8(how, b.load(a, p.thin, x), b.load(c, q.thin, x)), mut o, x * 4)
+        x += 8
+    }
+    (from, end)
+}
+
+/// How much of row `j` out of `n` is left, where the edges count as rows of their own.
+fn Behind.share(b: Behind, j: i32, n: i32) -> f32 { if j + b.before == 0 { b.first } else if j + 1 == n + b.after { b.last } else { 1.0 } }
+/// The columns `lo` to `hi` of a row of a picture, whose own pixels go from column `from` to `end`. `x` adds edges around them.
+@overflow(wrap) fn fetch(px: [u8], row: u64, from: i32, end: i32, x: Behind, thin: bool, lo: u64, hi: u64, mut o: [u8]) {
+    let size: u64 = if thin { 1 } else { 4 }
+    let (p, q) = (std.num.max(from, lo.to_i32()), std.num.min(end, hi.to_i32()))
+    if p > lo.to_i32() || q < hi.to_i32() { std.slice.fill(mut o[lo * size..hi * size], 0) }
+    if p < q {
+        let (at, src, n) = (p.to_u64(), row + (p - from).to_u64() * 4, (q - p).to_u64())
+        if thin {
+            let i: u64 = 0
+            while i + 8 <= n { bytes8(std.simd.u32x8.load(px, src + i * 4) >> w32(24), mut o, at + i); i += 8 }
+            while i < n { o[at + i] = px[src + i * 4 + 3]; i += 1 }
+        } else { copy_row(mut o, at * 4, px, src, n) }
+    }
+    if x == STAYS { return }
+    let last = row + (end - from - 1).to_u64() * 4
+    for (c, src, share, some) in [(from - x.before, row, x.first, x.before > 0 || x.first < 1.0), (end - 1 + x.after, last, x.last, x.after > 0 || x.last < 1.0)] {
+        if !some || c < lo.to_i32() || c >= hi.to_i32() { continue }
+        for n in 0..size { o[c.to_u64() * size + n] = faded(px[src + if thin { 3 } else { n }], share) }
+    }
+}
+fn fetch_film(a: [u8], row: u64, from: i32, end: i32, x: Behind, lo: u64, hi: u64, mut o: [u8]) {
+    let (p, q) = (std.num.max(from, lo.to_i32()), std.num.min(end, hi.to_i32()))
+    if p > lo.to_i32() || q < hi.to_i32() { std.slice.fill(mut o[lo..hi], 0) }
+    if p < q { let _ = std.slice.copy_bytes(mut o[p.to_u64()..q.to_u64()], a[row + (p - from).to_u64()..row + (q - from).to_u64()]) }
+    if x == STAYS { return }
+    for (c, src, share, some) in [(from - x.before, row, x.first, x.before > 0 || x.first < 1.0), (end - 1 + x.after, row + (end - from - 1).to_u64(), x.last, x.after > 0 || x.last < 1.0)] { if some && c >= lo.to_i32() && c < hi.to_i32() { o[c.to_u64()] = faded(a[src], share) } }
+}
+fn faded(v: u8, share: f32) -> u8 { if share < 1.0 { (v.to_f32() * share + 0.5).to_u8() } else { v } }
+fn dim(mut o: [u8], lo: u64, hi: u64, size: u64, share: f32) { if share < 1.0 { for i in lo * size..hi * size { o[i] = faded(o[i], share) } } }
+/// Alpha bytes as pixels.
+@overflow(wrap) fn widen(a: [u8], at: u64, mut o: [u8], to: u64, n: u64) {
+    let x: u64 = 0
+    while x < n { std.simd.u32x8.store(load2(a, at + x, 4) << w32(24), mut o, to + x * 4); x += 8 }
+}
+/// A color times the alpha of a film between four pixels. `on` and `up` hold its rows here and above, each with a pixel in front.
+@overflow(wrap) fn shade_row(on: [u8], up: [u8], share: [u32; 4], q: Px8, mut d: [u8], to: u64, n: u64) {
+    let x: u64 = 0
+    while x < n {
+        let sum = load2(on, x + 1, 4) * w32(share[0]) + load2(on, x, 4) * w32(share[1]) + load2(up, x + 1, 4) * w32(share[2]) + load2(up, x, 4) * w32(share[3])
+        let v = (sum + w32(32768)) >> w32(16)
+        if std.simd.u32x8.reduce_max(v) != 0 {
+            let a = Px8.of(v << w32(24)).a
+            std.simd.u32x8.store(Px8 { r: q.r * a, g: q.g * a, b: q.b * a, a: q.a * a }.bytes(), mut d, to + x * 4)
+        } else { std.simd.u32x8.store(w32(0), mut d, to + x * 4) }
+        x += 8
+    }
+}
+/// The middles of eight pixels.
+fn steps8(x: i32) -> simd<f32, 8> {
+    let o: [f32; 8] = [0.0; 8]
+    for i in 0..8 { o[i] = (x + i.to_i32()).to_f32() + 0.5 }
+    std.simd.f32x8.from_array(o)
+}
+/// A channel of eight pixels, not premultiplied.
+@inline(always) @overflow(wrap) fn channel8(p: simd<u32, 8>, c: u32) -> simd<f32, 8> {
+    let a = float8(p >> w32(24))
+    if c == 3 { return a / f8(255.0) }
+    let v = float8((p >> w32(c * 8)) & w32(255))
+    std.simd.f32x8.select(a > f8(0.0), unit8(v / std.simd.f32x8.max(a, f8(1.0))), f8(0.0))
+}

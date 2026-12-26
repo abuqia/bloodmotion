@@ -1,0 +1,196 @@
+namespace kilat.dom
+
+// `corner-shape`: corners along a superellipse instead of a quarter of an ellipse. Boxes are painted as if their corners were round, and the steps are put on the right shape afterwards.
+
+/// The exponent of a corner: 2 round, 1 bevel, 0.5 scoop, 0 notch, large for square.
+priv fn corner_of(s: str) -> f32 {
+    match s {
+        "round" => 2.0, "squircle" => 4.0, "bevel" => 1.0, "scoop" => 0.5, "notch" => 0.0, "square" => 1000.0
+        _ => {
+            if !s.starts_with("superellipse(") { return 2.0 }
+            let v = s[13..s.len() - 1].trim()
+            if v == "infinity" { 1000.0 } else if v == "-infinity" { 0.0 } else { std.f32.min(1000.0, std.f32.pow(2.0, number(v))) }
+        }
+    }
+}
+/// The four corners of a box, from top left clockwise.
+pub fn put_curve(mut st: Style, prop: str, s: str) {
+    let v: Vec<f32> = []
+    for w in pieces(s) { v.push(corner_of(w)) }
+    if v.len() == 0 { return }
+    let a = v[0]
+    let b = if v.len() > 1 { v[1] } else { a }
+    match prop {
+        "corner-shape" => st.curve = [a, b, if v.len() > 2 { v[2] } else { a }, if v.len() > 3 { v[3] } else { b }]
+        "corner-top-left-shape" | "corner-start-start-shape" => st.curve[0] = a
+        "corner-top-right-shape" | "corner-start-end-shape" => st.curve[1] = a
+        "corner-bottom-right-shape" | "corner-end-end-shape" => st.curve[2] = a
+        "corner-bottom-left-shape" | "corner-end-start-shape" => st.curve[3] = a
+        "corner-top-shape" => { st.curve[0] = a; st.curve[1] = b }
+        "corner-right-shape" => { st.curve[1] = a; st.curve[2] = b }
+        "corner-bottom-shape" => { st.curve[3] = a; st.curve[2] = b }
+        "corner-left-shape" => { st.curve[0] = a; st.curve[3] = b }
+        _ => {}
+    }
+}
+/// Are all corners the usual quarter of an ellipse?
+pub fn is_plain(k: [f32; 4]) -> bool { k == [2.0, 2.0, 2.0, 2.0] }
+
+/// The corner of a box from its left side to its top, as seen at the top left: `rx` and `ry` are the radii of the outer edge, and the line runs `dx` and `dy` inside it.
+priv fn bend(n: f32, rx: f32, ry: f32, dx: f32, dy: f32) -> Vec<(f32, f32)> {
+    if rx <= 0.0 || ry <= 0.0 || n >= 1000.0 { return [(dx, dy)] }
+    if n <= 0.0 { return [(dx, ry + dy), (rx + dx, ry + dy), (rx + dx, dy)] }
+    let hollow = n < 1.0
+    let e = if hollow { 1.0 / n } else { n }
+    let out: Vec<(f32, f32)> = []
+    let steps = 48u64
+    let last: (f32, f32) = (0.0, 0.0)
+    for i in 0..steps + 1 {
+        let a = i.to_f32() / steps.to_f32() * std.f32.PI / 2.0
+        // u and v run from 0 to 1 and lie on the curve u^e + v^e = 1.
+        let u = std.f32.pow(std.f32.max(0.0, std.f32.cos(a)), 2.0 / e)
+        let v = std.f32.pow(std.f32.max(0.0, std.f32.sin(a)), 2.0 / e)
+        if i == 0 { u = 1.0; v = 0.0 }
+        if i == steps { u = 0.0; v = 1.0 }
+        let (gx, gy) = (std.f32.pow(u, e - 1.0) / rx, std.f32.pow(v, e - 1.0) / ry)
+        let g = std.f32.sqrt(gx * gx + gy * gy)
+        if g > 0.0 { gx /= g; gy /= g }
+        let (x, y) = if hollow { (v * rx, u * ry) } else { (rx - u * rx, ry - v * ry) }
+        let (nx, ny) = if hollow { (gy, gx) } else { (gx, gy) }
+        let p = (x + nx * dx, y + ny * dy)
+        // The line goes on straight to the side of the box it belongs to.
+        if i == 0 && ny > 0.001 && std.f32.abs(p.0 - dx) > 0.001 { out.push((dx, p.1 + (p.0 - dx) * nx / ny)) }
+        out.push(p)
+        if i == steps && nx > 0.001 && std.f32.abs(p.1 - dy) > 0.001 { out.push((p.0 + (p.1 - dy) * ny / nx, dy)) }
+    }
+    out
+}
+
+/// The outline of a box whose outer edge is `o`, moved in to `r`.
+fn curved(o: kilat.gfx.RRect, r: kilat.gfx.RRect, k: [f32; 4], mut p: kilat.geom.Path) {
+    let (l, t, ri, b) = (r.x - o.x, r.y - o.y, o.x + o.w - r.x - r.w, o.y + o.h - r.y - r.h)
+    let (x1, y1) = (o.x + o.w, o.y + o.h)
+    let own: [(f32, f32); 4] = [(r.tlx, r.tly), (r.trx, r.try_), (r.brx, r.bry), (r.blx, r.bly)]
+    let outer: [(f32, f32); 4] = [(o.tlx, o.tly), (o.trx, o.try_), (o.brx, o.bry), (o.blx, o.bly)]
+    let by: [(f32, f32); 4] = [(l, t), (ri, t), (ri, b), (l, b)]
+    let pts: Vec<(f32, f32)> = []
+    let start: u64 = 0
+    for c in 0..4u64 {
+        let (dx, dy) = by[c]
+        // A round corner keeps the radii that were worked out for it.
+        let line: Vec<(f32, f32)> = if k[c] == 2.0 { let q: Vec<(f32, f32)> = []; for v in bend(2.0, own[c].0, own[c].1, 0.0, 0.0) { q.push((v.0 + dx, v.1 + dy)) }; q } else { bend(k[c], outer[c].0, outer[c].1, dx, dy) }
+        let n = line.len()
+        for i in 0..n {
+            // Seen from the right and from below the corner runs the other way.
+            let v = if c % 2 == 0 { line[i] } else { line[n - 1 - i] }
+            let x = if c == 0 || c == 3 { o.x + v.0 } else { x1 - v.0 }
+            let y = if c < 2 { o.y + v.1 } else { y1 - v.1 }
+            pts.push((x, y))
+        }
+        if c == 0 { start = pts.len() - 1 }
+    }
+    // It starts where the top side does, for dashes.
+    for i in 0..pts.len() { let q = pts[(start + i) % pts.len()]; if i == 0 { p.move_to(q.0, q.1) } else { p.line_to(q.0, q.1) } }
+    p.close()
+}
+priv fn has_corner(r: kilat.gfx.RRect) -> bool { r.tlx + r.trx + r.brx + r.blx > 0.0 }
+priv fn curved_path(o: kilat.gfx.RRect, r: kilat.gfx.RRect, k: [f32; 4]) -> kilat.geom.Path { let p = kilat.geom.Path.new(); curved(o, r, k, mut p); p }
+
+/// Borders around such corners that are dashed or not alike. False when the usual way does.
+pub fn Painter.curved_sides(mut o: Painter, line: [u8; 4], ink: [kilat.gfx.Color; 4], w: [f32; 4], outer: kilat.gfx.RRect, pad: kilat.gfx.RRect, k: [f32; 4], mat: kilat.geom.Mat) -> bool {
+    let same = true
+    for i in 1..4u64 { if line[i] != line[0] || ink[i] != ink[0] || w[i] <= 0.0 { same = false } }
+    let broken = line[0] == 2 || line[0] == 3
+    if w[0] <= 0.0 { same = false }
+    if same && !broken { return false }
+    let ring = curved_path(outer, outer, k)
+    curved(outer, pad, k, mut ring)
+    o.ops.push(.Clip { path: ring, even_odd: true, mat })
+    let (x0, y0, x1, y1) = (outer.x, outer.y, outer.x + outer.w, outer.y + outer.h)
+    for i in 0..(if same { 1u64 } else { 4u64 }) {
+        if w[i] <= 0.0 || line[i] == 0 { continue }
+        if !same {
+            // Each side holds what lies between the lines through its two corners.
+            let (a, b) = ((i + 3) % 4, (i + 1) % 4)
+            let far = most(outer.w, outer.h)
+            let (ka, kb) = (w[a] / w[i], w[b] / w[i])
+            let deep = least(far, if i % 2 == 0 { outer.w } else { outer.h } / most(0.001, ka + kb))
+            let v: [f32; 8] = match i {
+                0 => [x0, y0, x1, y0, x1 - deep * kb, y0 + deep, x0 + deep * ka, y0 + deep]
+                1 => [x1, y0, x1, y1, x1 - deep, y1 - deep * kb, x1 - deep, y0 + deep * ka]
+                2 => [x1, y1, x0, y1, x0 + deep * kb, y1 - deep, x1 - deep * ka, y1 - deep]
+                _ => [x0, y1, x0, y0, x0 + deep, y0 + deep * kb, x0 + deep, y1 - deep * ka]
+            }
+            o.ops.push(.Clip { path: corners_path(v), even_odd: false, mat })
+        }
+        if line[i] == 2 || line[i] == 3 {
+            let dots = line[i] == 3
+            let p = curved_path(outer, shrink(outer, half_px(w[0]), half_px(w[1]), half_px(w[2]), half_px(w[3])), k)
+            let dash = dash_of(std.f32.floor(kilat.gfx.path_length(p)), w[i], dots, true)
+            o.ops.push(.Line { path: p, stroke: kilat.gfx.Stroke { width: if dots && w[i] > 3.0 { w[i] } else { w[i] * 2.2 }, cap: if dots && w[i] > 3.0 { .Round } else { .Butt }, dash }, mat, paint: .Solid(ink[i]), blend: .Over })
+        } else { o.ops.push(.Box { rect: kilat.gfx.RRect { x: x0, y: y0, w: outer.w, h: outer.h }, mat, paint: .Solid(ink[i]) }) }
+        if !same { o.pop() }
+    }
+    o.pop()
+    true
+}
+
+/// Puts the steps from `from` on, painted for the rounded box `o`, on the curves of its corners.
+pub fn Painter.reshape(mut o: Painter, from: u64, box: kilat.gfx.RRect, k: [f32; 4]) {
+    if is_plain(k) || !has_corner(box) || from >= o.ops.len() { return }
+    let was = o.ops.slice(from, o.ops.len())
+    o.ops.truncate(from)
+    let at: Vec<u64> = []
+    for op in was {
+        at.push(o.ops.len())
+        match op {
+            .Box { rect, mat, paint } => if has_corner(rect) { o.ops.push(.Fill { path: curved_path(box, rect, k), even_odd: false, mat, paint: paint.clone(), blend: .Over }) } else { o.ops.push(op.clone()) }
+            .Ring { outer, inner, mat, paint } => {
+                let p = curved_path(box, outer, k)
+                curved(box, inner, k, mut p)
+                o.ops.push(.Fill { path: p, even_odd: true, mat, paint: paint.clone(), blend: .Over })
+            }
+            .ClipBox { rect, mat } => if has_corner(rect) { o.ops.push(.Clip { path: curved_path(box, rect, k), even_odd: false, mat }) } else { o.ops.push(op.clone()) }
+            .Picture { to, image, sx, sy, sw, sh, smooth, alpha, mat, blend } => if has_corner(to) {
+                o.ops.push(.Clip { path: curved_path(box, to, k), even_odd: false, mat })
+                o.ops.push(.Picture { to: kilat.gfx.RRect { x: to.x, y: to.y, w: to.w, h: to.h }, image, sx, sy, sw, sh, smooth, alpha, mat, blend })
+                o.ops.push(.Pop)
+            } else { o.ops.push(op.clone()) }
+            .Shadow { rect, hole, sigma, inset, color, mat } => {
+                let far = sigma * 3.0 + 4.0
+                // The shadow is the box grown on all sides alike and then moved.
+                let base = if inset { hole } else { box }
+                let (gx, gy) = ((rect.w - base.w) / 2.0, (rect.h - base.h) / 2.0)
+                let (mx, my) = (rect.x + gx - base.x, rect.y + gy - base.y)
+                let still = kilat.gfx.RRect { x: rect.x - mx, y: rect.y - my, ..rect }
+                let moved = kilat.geom.Mat.mul(mat, kilat.geom.Mat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: mx, f: my })
+                let (x0, y0) = (least(rect.x, hole.x) - far, least(rect.y, hole.y) - far)
+                let all = kilat.gfx.RRect { x: x0, y: y0, w: most(rect.x + rect.w, hole.x + hole.w) + far - x0, h: most(rect.y + rect.h, hole.y + hole.h) + far - y0 }
+                if inset { o.ops.push(.Clip { path: curved_path(box, hole, k), even_odd: false, mat }) } else {
+                    let p = rrect_path(all)
+                    curved(box, hole, k, mut p)
+                    o.ops.push(.Clip { path: p, even_odd: true, mat })
+                }
+                if sigma > 0.0 { o.ops.push(.Push(kilat.gfx.Layer { filter: [kilat.gfx.FilterNode { op: .Blur { sx: sigma, sy: sigma } }], mat })) }
+                if inset {
+                    let p = rrect_path(kilat.gfx.RRect { x: all.x - mx - far, y: all.y - my - far, w: all.w + far * 2.0, h: all.h + far * 2.0 })
+                    curved(box, still, k, mut p)
+                    o.ops.push(.Fill { path: p, even_odd: true, mat: moved, paint: .Solid(color), blend: .Over })
+                } else { o.ops.push(.Fill { path: curved_path(box, still, k), even_odd: false, mat: moved, paint: .Solid(color), blend: .Over }) }
+                if sigma > 0.0 { o.ops.push(.Pop) }
+                o.ops.push(.Pop)
+            }
+            _ => o.ops.push(op.clone())
+        }
+    }
+    for s in mut o.notes.signs { if s.at >= from { s.at = if s.at - from < at.len() { at[s.at - from] } else { o.ops.len() } } }
+}
+
+test "corners along a superellipse reach the sides of the box" {
+    let st = Style {}
+    put_curve(mut st, "corner-shape", "bevel scoop")
+    assert st.curve == [1.0, 0.5, 1.0, 0.5] && !is_plain(st.curve)
+    let line = bend(1.0, 10.0, 10.0, 2.0, 2.0)
+    assert std.f32.abs(line[0].0 - 2.0) < 0.01 && std.f32.abs(line[line.len() - 1].1 - 2.0) < 0.01
+    assert bend(0.0, 5.0, 5.0, 0.0, 0.0).len() == 3
+}

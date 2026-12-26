@@ -1,0 +1,3 @@
+#!/bin/bash
+# chrome <script> [args...]: runs tools/<script>.mjs, one of the scripts that ask Chrome or HyperFrames for the truth: ref, rects, bundle.
+. "$(dirname "$0")/env.sh"; s=$1; shift; slot chrome 2 node "$TOP/tools/$s.mjs" "$@"

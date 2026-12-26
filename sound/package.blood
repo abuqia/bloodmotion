@@ -1,0 +1,5 @@
+/// The sound of a film: cuts its tracks, moves their volumes, runs their effects and sums them.
+Package {
+    name: "kilat.sound"
+    deps: [Dep { name: "kilat.media", allow_ffi: true }, Dep { name: "kilat.h264" }]
+}

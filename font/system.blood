@@ -1,0 +1,316 @@
+namespace kilat.font
+
+/// The fonts installed on this machine: their names, weights and, for one face of each family, their characters.
+pub struct System {
+    faces: Vec<Face>
+    /// Faces to try for a missing character, best first.
+    spares: Vec<Spare>
+}
+
+pub struct Found {
+    pub path: str
+    pub index: u32
+    /// The face's own weight. For a variable face it is the wanted one, held to what the axis reaches.
+    pub weight: u32
+    pub italic: bool
+}
+
+struct Face {
+    path: str
+    index: u32
+    /// Lower case. A font has several, such as "unbounded" and "unbounded black".
+    families: Vec<str>
+    light: u32
+    heavy: u32
+    italic: bool
+    color: bool
+    cmap: Span
+}
+
+struct Spare {
+    face: u64
+    data: Vec<u8>
+    cmap: Cmap
+}
+
+/// Reads the fonts under `dirs`, only the tables it needs. Files that are no fonts are passed over.
+pub fn System.scan(dirs: [str]) -> System needs { std.sys.Fs } {
+    let faces: Vec<Face> = []
+    for dir in dirs { scan_dir(dir, 0, mut faces) }
+    let spares = read_spares(faces)
+    System { faces, spares }
+}
+
+priv fn scan_dir(dir: str, depth: u64, mut faces: Vec<Face>) needs { std.sys.Fs } {
+    let none: Vec<std.sys.DirEntry> = []
+    let entries = std.sys.Fs.list(dir) catch { _ => none }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for e in entries {
+        let path = std.path.join(dir, e.name)
+        if e.kind is .Dir {
+            if depth < 8 { scan_dir(path, depth + 1, mut faces) }
+        } else if is_font_name(e.name) {
+            scan_file(path, mut faces) catch { _ => {} }
+        }
+    }
+}
+priv fn is_font_name(name: str) -> bool {
+    let low = std.text.lower(name)
+    low.ends_with(".ttf") || low.ends_with(".otf") || low.ends_with(".ttc")
+}
+
+/// Reads part of a file. A short file answers fewer bytes.
+priv fn read_part(fd: std.os.Fd, s: Span) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, s.at, std.num.min(s.len, MAX_FONT), mut out)?
+    out.into_vec()
+}
+
+priv fn scan_file(path: str, mut faces: Vec<Face>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    scan_faces(fd, path, mut faces) catch { _ => {} }
+    std.sys.Fs.close(move fd)?
+}
+
+priv const MAX_FACES: u64 = 64
+
+priv fn scan_faces(fd: std.os.Fd, path: str, mut faces: Vec<Face>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let head = read_part(fd, Span { at: 0, len: 1024 })?
+    if be32(head, 0) != tag("ttcf") {
+        if scan_face(fd, path, 0, head)? is .Some(face) { faces.push(face) }
+        return
+    }
+    for k in 0..std.num.min(be32(head, 8), MAX_FACES) {
+        let rows = read_part(fd, Span { at: be32(head, 12 + k * 4), len: 1024 })?
+        if scan_face(fd, path, k.to_u32(), rows)? is .Some(face) { faces.push(face) }
+    }
+}
+
+/// `rows` starts with the face's table directory.
+priv fn scan_face(fd: std.os.Fd, path: str, index: u32, rows: [u8]) -> Option<Face> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let t = Tables {}
+    for i in 0..fit(rows, 12, be16(rows, 4), 16) {
+        let row = 12 + i * 16
+        t.set(tag_name(be32(rows, row)), Span { at: be32(rows, row + 8), len: be32(rows, row + 12) })
+    }
+    if !t.cmap.has() || !t.name.has() || !t.os2.has() { return .None }
+    let os2 = read_part(fd, t.os2)?
+    let names = read_part(fd, t.name)?
+    let families: Vec<str> = []
+    for n in Names.read(names, Span { at: 0, len: names.len() }).all { families.push(std.text.lower(n)) }
+    let weight = be16(os2, 4).to_u32()
+    let face = Face {
+        path: path.clone()
+        index
+        families
+        light: weight
+        heavy: weight
+        italic: be16(os2, 62) & 513 != 0
+        color: t.cbdt.has() || t.colr.has()
+        cmap: t.cmap
+    }
+    if t.fvar.has() {
+        let fvar = read_part(fd, t.fvar)?
+        for a in read_axes(fvar, Span { at: 0, len: fvar.len() }) {
+            if a.tag == "wght" {
+                face.light = a.min.to_u32()
+                face.heavy = a.max.to_u32()
+            }
+        }
+    }
+    .Some(face)
+}
+
+/// Families in the order fontconfig ranks them here for text in no particular family.
+/// Families left out come after these, then Unifont, and colour fonts last.
+priv const RANKED: str = "dejavu sans|nimbus sans|wenquanyi zen hei|loma|ipagothic|freesans|freeserif|freemono|dejavu serif"
+
+priv fn spare_rank(face: Face) -> u64 {
+    let ranked = RANKED.split("|")
+    for k in 0..ranked.len() {
+        if face.families.contains(ranked[k]) { return k }
+    }
+    if face.families.len() > 0 && face.families[0].starts_with("unifont") { return 1001 }
+    if face.color { 1002 } else { 1000 }
+}
+
+/// The characters of each family's regular face. Bold text falls back to it as well, as Chrome does.
+priv fn read_spares(faces: [Face]) -> Vec<Spare> needs { std.sys.Fs } {
+    let order: Vec<(u64, u64)> = []
+    for k in 0..faces.len() {
+        if regular_of_family(faces, k) { order.push((spare_rank(faces[k]), k)) }
+    }
+    order.sort()
+    let out: Vec<Spare> = []
+    for o in order {
+        let none: Vec<u8> = []
+        let data = read_cmap(faces[o.1]) catch { _ => none }
+        out.push(Spare { face: o.1, data, cmap: Cmap.read(data, Span { at: 0, len: data.len() }) })
+    }
+    out
+}
+
+priv fn read_cmap(face: Face) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(face.path, .Read)?
+    let empty: Vec<u8> = []
+    let data = read_part(fd, face.cmap) catch { _ => empty }
+    std.sys.Fs.close(move fd)?
+    data
+}
+
+priv fn regular_of_family(faces: [Face], k: u64) -> bool {
+    if faces[k].families.is_empty() { return false }
+    let name = faces[k].families[0].clone()
+    let best = MISS
+    for q in 0..faces.len() {
+        if faces[q].families.is_empty() || faces[q].families[0] != name { continue }
+        if best == MISS || closer(faces[q], faces[best], 400, false) { best = q }
+    }
+    best == k
+}
+
+/// Whether `a` suits a wanted style better than `b`: the slant counts first, then the weight.
+priv fn closer(a: Face, b: Face, weight: u32, italic: bool) -> bool {
+    if a.italic != b.italic { return a.italic == italic }
+    weight_gap(a, weight) < weight_gap(b, weight)
+}
+priv fn weight_gap(f: Face, weight: u32) -> i32 {
+    let own = fc_weight(std.num.clamp(weight, f.light, std.num.max(f.light, f.heavy)))
+    let gap = own - fc_weight(weight)
+    std.num.max(gap, 0 - gap)
+}
+
+/// CSS weights on fontconfig's scale, on which it measures how close two weights are.
+priv const FC_WEIGHTS: [(u32, i32); 12] = [
+    (0, 0), (100, 0), (200, 40), (300, 50), (350, 55), (380, 75), (400, 80), (500, 100), (600, 180), (700, 200), (800, 205), (900, 210)
+]
+priv fn fc_weight(css: u32) -> i32 {
+    for k in 1u64..FC_WEIGHTS.len() {
+        let (high, to) = FC_WEIGHTS[k]
+        let (low, from) = FC_WEIGHTS[k - 1]
+        if css <= high { return from + (to - from) * (css - low).to_i32() / (high - low).to_i32() }
+    }
+    215
+}
+
+/// What fontconfig makes of a name here, best first.
+priv const ALIASES: [(str, str); 11] = [
+    ("serif", "dejavu serif|liberation serif")
+    ("sans-serif", "dejavu sans|liberation sans")
+    ("monospace", "dejavu sans mono|liberation mono")
+    ("system-ui", "dejavu sans|liberation sans")
+    ("cursive", "z003")
+    ("fantasy", "dejavu sans")
+    ("arial", "liberation sans|nimbus sans")
+    ("helvetica", "nimbus sans|liberation sans")
+    ("georgia", "gelasio|dejavu serif")
+    ("courier new", "liberation mono|nimbus mono ps")
+    ("times new roman", "liberation serif|nimbus roman")
+]
+
+/// What Chrome makes of a CSS name. Its generic families are settings (Times New Roman, Arial, Monospace)
+/// and not fontconfig's, and it takes a substitute only when that has the metrics of the font asked for.
+priv const CSS_ALIASES: [(str, str); 10] = [
+    ("serif", "times new roman|liberation serif|nimbus roman")
+    ("sans-serif", "arial|liberation sans|nimbus sans")
+    ("monospace", "liberation mono|dejavu sans mono")
+    ("system-ui", "dejavu sans|liberation sans")
+    ("arial", "liberation sans|nimbus sans")
+    ("helvetica", "liberation sans|nimbus sans")
+    ("courier new", "liberation mono|nimbus mono ps")
+    ("courier", "liberation mono|nimbus mono ps")
+    ("times new roman", "liberation serif|nimbus roman")
+    ("times", "liberation serif|nimbus roman")
+]
+
+/// The face fontconfig picks for a family or one of its aliases. `None` when the family is not installed.
+pub fn System.find(s: System, family: str, weight: u32, italic: bool) -> Option<Found> { s.search(family, weight, italic, ALIASES) }
+
+/// The face Chrome picks for a CSS `font-family` name. It differs from `find` for the generic families,
+/// Helvetica and Georgia, and answers `None` where Chrome goes on to the next name in the list.
+pub fn System.find_css(s: System, family: str, weight: u32, italic: bool) -> Option<Found> { s.search(family, weight, italic, CSS_ALIASES) }
+
+priv fn System.search(s: System, family: str, weight: u32, italic: bool, aliases: [(str, str)]) -> Option<Found> {
+    let name = std.text.lower(family)
+    if s.best_face(name, weight, italic) is .Some(f) { return .Some(f) }
+    for a in aliases {
+        if a.0 != name { continue }
+        for real in a.1.split("|") {
+            if s.best_face(real, weight, italic) is .Some(f) { return .Some(f) }
+        }
+    }
+    .None
+}
+
+priv fn System.best_face(s: System, name: str, weight: u32, italic: bool) -> Option<Found> {
+    let best = MISS
+    for k in 0..s.faces.len() {
+        if !s.faces[k].families.contains(name) { continue }
+        if best == MISS || closer(s.faces[k], s.faces[best], weight, italic) { best = k }
+    }
+    if best == MISS { .None } else { .Some(s.found(best, weight)) }
+}
+
+priv fn System.found(s: System, k: u64, weight: u32) -> Found {
+    let f: view Face = s.faces[k]
+    let own = std.num.clamp(weight, f.light, std.num.max(f.light, f.heavy))
+    Found { path: f.path.clone(), index: f.index, weight: own, italic: f.italic }
+}
+
+/// A face that has the character, for text whose own fonts lack it. `emoji` asks for a colour font first.
+/// This answers a regular face, to be slanted and emboldened by the caller. For bold or slanted text Chrome first
+/// tries the regular face of the first family in the list, and there `serif` and `monospace` are fontconfig's names.
+pub fn System.fallback(s: System, cp: u32, first: str, weight: u32, italic: bool, emoji: bool) -> Option<Found> {
+    if !emoji && (italic || weight >= 600) {
+        let generic = first == "serif" || first == "sans-serif" || first == "monospace"
+        let plain = if generic { s.find(first, 400, false) } else { s.find_css(first, 400, false) }
+        if plain is .Some(hit) {
+            for p in s.spares {
+                let f: view Face = s.faces[p.face]
+                if f.path == hit.path && f.index == hit.index && p.cmap.search(p.data, cp) != 0 { return .Some(s.found(p.face, weight)) }
+            }
+        }
+    }
+    let second = MISS
+    for p in s.spares {
+        if p.cmap.search(p.data, cp) == 0 { continue }
+        if !emoji || s.faces[p.face].color { return .Some(s.found(p.face, weight)) }
+        if second == MISS { second = p.face }
+    }
+    if second == MISS { .None } else { .Some(s.found(second, weight)) }
+}
+
+/// A face that has the character as an outline.
+pub fn System.fallback_plain(s: System, cp: u32, weight: u32) -> Option<Found> {
+    for p in s.spares { if !s.faces[p.face].color && p.cmap.search(p.data, cp) != 0 { return .Some(s.found(p.face, weight)) } }
+    .None
+}
+
+/// Whether a character is drawn as a picture unless a selector says otherwise.
+pub fn is_emoji(cp: u32) -> bool { cp <= range_at(EMOJI_RANGES, cp.to_u64()) & 0xFFFFFFFF }
+
+/// Unicode's Emoji_Presentation characters, as first << 32 | last.
+priv const EMOJI_RANGES: [u64; 81] = [
+    0x231a0000231b, 0x23e9000023ec, 0x23f0000023f0, 0x23f3000023f3, 0x25fd000025fe, 0x261400002615,
+    0x264800002653, 0x267f0000267f, 0x269300002693, 0x26a1000026a1, 0x26aa000026ab, 0x26bd000026be,
+    0x26c4000026c5, 0x26ce000026ce, 0x26d4000026d4, 0x26ea000026ea, 0x26f2000026f3, 0x26f5000026f5,
+    0x26fa000026fa, 0x26fd000026fd, 0x270500002705, 0x270a0000270b, 0x272800002728, 0x274c0000274c,
+    0x274e0000274e, 0x275300002755, 0x275700002757, 0x279500002797, 0x27b0000027b0, 0x27bf000027bf,
+    0x2b1b00002b1c, 0x2b5000002b50, 0x2b5500002b55, 0x1f0040001f004, 0x1f0cf0001f0cf, 0x1f18e0001f18e,
+    0x1f1910001f19a, 0x1f1e60001f1ff, 0x1f2010001f201, 0x1f21a0001f21a, 0x1f22f0001f22f, 0x1f2320001f236,
+    0x1f2380001f23a, 0x1f2500001f251, 0x1f3000001f320, 0x1f32d0001f335, 0x1f3370001f37c, 0x1f37e0001f393,
+    0x1f3a00001f3ca, 0x1f3cf0001f3d3, 0x1f3e00001f3f0, 0x1f3f40001f3f4, 0x1f3f80001f43e, 0x1f4400001f440,
+    0x1f4420001f4fc, 0x1f4ff0001f53d, 0x1f54b0001f54e, 0x1f5500001f567, 0x1f57a0001f57a, 0x1f5950001f596,
+    0x1f5a40001f5a4, 0x1f5fb0001f64f, 0x1f6800001f6c5, 0x1f6cc0001f6cc, 0x1f6d00001f6d2, 0x1f6d50001f6d8,
+    0x1f6dc0001f6df, 0x1f6eb0001f6ec, 0x1f6f40001f6fc, 0x1f7e00001f7eb, 0x1f7f00001f7f0, 0x1f90c0001f93a,
+    0x1f93c0001f945, 0x1f9470001f9ff, 0x1fa700001fa7c, 0x1fa800001fa8a, 0x1fa8e0001fac6, 0x1fac80001fac8,
+    0x1facd0001fadc, 0x1fadf0001faea, 0x1faef0001faf8
+]
+
+test "weights compare on fontconfig's scale" {
+    assert fc_weight(400) == 80 && fc_weight(650) == 190 && fc_weight(1000) == 215
+}
+
+test "emoji are told from symbols" {
+    assert is_emoji(0x1F600) && is_emoji(0x2B50) && !is_emoji(0x2764) && !is_emoji('1')
+}

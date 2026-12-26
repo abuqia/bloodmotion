@@ -1,0 +1,246 @@
+/// The command line of `render`, `check` and `snapshot`: the words of the HyperFrames command, with the same meaning, limits and messages.
+namespace kilat.app
+
+/// Words with a value, words without one, and both kinds of words that only make sense for a browser. A word with `no-` in front turns one without a value off.
+priv const TAKES: str = " composition output out output-dir fps quality format start end crf video-bitrate max-bitrate buffer-size keyframe-interval chroma-subsampling prores-profile resolution variables variables-file batch batch-concurrency gif-loop workers vp9-cpu-used page-motion-blur codec work seat crew at range samples tolerance frames max-frames timeout "
+priv const PLAIN: str = " strict strict-all contrast lint-verbose strict-variables quiet json batch-fail-fast first keep-sound review keep no-end full verbose cache "
+priv const IDLE_TAKES: str = " skill video-frame-format browser-timeout protocol-timeout player-ready-timeout frames-cache-dir max-concurrent-renders hls-segment-seconds port budget max-issues max-transition-samples safe-zone layout frame-check "
+priv const IDLE_PLAIN: str = " docker sdr gpu browser-gpu debug faces craft collapse-static snapshots include-unmounted at-transitions proxy end prepare-media best-effort wait include-outside-files refuse-outside-files resume keep-segments low-memory-mode experimental-fast-capture page-side-compositing "
+
+/// What the user asked for. Numbers below zero and empty texts mean that nothing was said.
+pub struct Order {
+    /// The command itself.
+    kind: str = ""
+    file: str = "", dir: str = "", out: str = "", format: str = "mp4", quality: str = "looks", codec: str = "", num: u64 = 0, den: u64 = 1
+    start: f64 = 0.0, end: f64 = -1.0, crf: i64 = -1, rate: str = "", cap: str = "", buffer: str = "", key_every: f64 = 0.0, chroma: str = "420", prores: str = "4444"
+    size: str = "", vars: str = "", batch: str = "", batch_jobs: u64 = 1, fail_fast: bool = false, loops: str = "0", cpu_used: str = "4", still: bool = false
+    strict: bool = false, strict_vars: bool = false, quiet: bool = false, json: bool = false, jobs: u64 = 0, work: str = "", first: bool = false, seat: u64 = 0, crew: u64 = 0, cache: bool = true, keep: bool = false
+    /// Pictures go through the encoder of this program and not through x264. `BM_ENCODER=x264` forbids it.
+    native: bool = true
+    at: str = "", range: str = "", samples: str = "", frames: str = "", tolerance: str = "", vars_file: bool = false, contrast: bool = true, lint: bool = false, review: bool = false, keep_names: bool = false, no_end: bool = false, idle: Vec<str> = []
+}
+
+/// Why an order cannot be carried out: a title, and what to do about it.
+pub struct Wrong { title: str, hint: str }
+
+/// How a wrong order is told: HyperFrames prints a box for people, or one JSON document.
+fn Wrong.tell(w: Wrong, json: bool) needs { std.sys.Stdio } {
+    if json { say("{\"ok\":false,\"error\":{\"title\":${json_text(w.title)},\"message\":${json_text(w.hint)}}}") }
+    std.sys.Stdio.eprintln("\n✗  ${w.title}\n\n   ${w.hint}\n")
+}
+pub fn json_text(s: str) -> str {
+    let v: Vec<u8> = [34u8]
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 || b == 92 { v.push(92u8); v.push(b) } else if b == 10 { v.push(92u8); v.push(110u8) } else if b < 32 { v.push(32u8) } else { v.push(b) }
+    }
+    v.push(34u8)
+    std.text.from_utf8(v) ?? ""
+}
+/// Prints a line for whoever reads the result.
+fn say(s: str) needs { std.sys.Stdio } { let _ = (try std.sys.Stdio.write_out("$s\n")).ok() }
+
+fn number_of(s: str) -> Option<f64> { if s.trim() == "" { .None } else { (try std.num.parse_f64(s.trim())).ok() } }
+fn whole(s: str) -> Option<i64> { let .Some(v) = number_of(s) else { return .None }; if v == std.f64.floor(v) && std.f64.abs(v) < 1000000000.0 { .Some(v.to_i64()) } else { .None } }
+/// Bits per second of `8M`, `500k` or a plain number. Zero when it is something else.
+pub fn bits_of(s: str) -> f64 {
+    if s == "" { return 0.0 }
+    let last = kilat.dom.lower(s[s.len() - 1..].clone())
+    let by: f64 = if last == "g" { 1000000000.0 } else if last == "m" { 1000000.0 } else if last == "k" { 1000.0 } else { 1.0 }
+    (number_of(if by > 1.0 { s[0..s.len() - 1].clone() } else { s.clone() }) ?? 0.0) * by
+}
+fn got(v: str, title: str, hint: str) -> Wrong { Wrong { title: title.clone(), hint: "Got \"$v\". $hint" } }
+fn odd_rate(s: str, why: str) -> Wrong { Wrong { title: "Invalid fps", hint: "Got \"$s\". Frame rate $why" } }
+/// A frame rate as a fraction: `30`, or `30000/1001`.
+pub fn rate_of(s: str) -> (u64, u64) fails { Wrong } {
+    let t = s.trim().clone()
+    if t == "" { fail Wrong { title: "Invalid fps", hint: "Frame rate must not be empty." } }
+    let p: Vec<str> = []
+    for x in t.split("/") { p.push(x.trim().clone()) }
+    if p.len() == 2 {
+        let (a, b) = ((try std.text.parse_u64(p[0])).ok() ?? 0, (try std.text.parse_u64(p[1])).ok() ?? 0)
+        if a == 0 || b == 0 { fail odd_rate(s, "must be two positive integers separated by '/' (e.g. 30000/1001).") }
+        let v = a.to_f64() / b.to_f64()
+        if v < 1.0 || v > 240.0 { fail odd_rate(s, "must be in the range 1–240.") }
+        return (a, b)
+    }
+    let .Some(v) = number_of(t) else { fail odd_rate(s, "must be an integer (e.g. 30) or a rational (e.g. 30000/1001 for NTSC).") }
+    if v <= 0.0 { fail odd_rate(s, "must be greater than zero.") }
+    if v != std.f64.floor(v) { fail odd_rate(s, "is ambiguous as a decimal. Use the exact rational form instead (e.g. 30000/1001 for 29.97).") }
+    if v < 1.0 || v > 240.0 { fail odd_rate(s, "must be in the range 1–240.") }
+    (v.to_u64(), 1)
+}
+fn file_name(p: str) -> str { let t = if p.ends_with("/") { p[0..p.len() - 1].clone() } else { p.clone() }; let k = (try std.text.rfind(t, "/")).ok(); if k is .Some(i) { t[i + 1..].clone() } else { t } }
+fn folder_of(p: str) -> str { let k = (try std.text.rfind(p, "/")).ok(); if k is .Some(i) { if i == 0 { "/" } else { p[0..i].clone() } } else { "." } }
+
+/// Reads the words after the command. `args[0]` is the command itself.
+pub fn order(args: Vec<str>) -> Order needs { std.sys.Fs, std.sys.Env, kilat.media.Pipe } fails { Wrong } {
+    let o = Order {}
+    o.kind = args[0].clone()
+    let names: Vec<str> = []
+    let entry: str = ""
+    let var_text: str = ""
+    let var_file: str = ""
+    let has_vars = false
+    let has_file = false
+    let k: u64 = 1
+    let q_said = false
+    while k < args.len() {
+        let a = args[k].clone()
+        k += 1
+        if !a.starts_with("-") || a == "-" { names.push(a); continue }
+        let name: str = if a.starts_with("--") { a[2..].clone() } else { a[1..].clone() }
+        let value: Option<str> = .None
+        let eq = (try std.text.find(name, "=")).ok()
+        if eq is .Some(i) { value = .Some(name[i + 1..].clone()); name = name[0..i].clone() }
+        if !a.starts_with("--") { name = match name { "o" => "output", "c" => "composition", "f" => "fps", "q" => "quality", "w" => "workers", _ => "-$name" } }
+        let word: str = " $name "
+        if TAKES.contains(word) || IDLE_TAKES.contains(word) {
+            let v: str = ""
+            if value is .Some(x) { v = x } else if k < args.len() { v = args[k].clone(); k += 1 } else { fail Wrong { title: "Missing value", hint: "--$name needs a value." } }
+            if IDLE_TAKES.contains(word) { o.idle.push("--$name"); continue }
+            match name {
+                "composition" => { entry = v }
+                "output" | "out" | "output-dir" => { o.out = v }
+                "fps" => { let (a, b) = rate_of(v)?; o.num = a; o.den = b }
+                "quality" => { if !" draft looks delivery standard high ".contains(" $v ") { fail got(v, "Invalid quality", "Must be draft, looks, delivery, standard, or high.") }; o.quality = v; q_said = true }
+                "format" => {
+                    if v == "hls" { fail Wrong { title: "Unsupported format", hint: "bloodmotion does not write HLS. Render mp4 and cut it with ffmpeg -f hls." } }
+                    if !" mp4 webm mov png-sequence gif ".contains(" $v ") { fail got(v, "Invalid format", "Must be mp4, webm, mov, png-sequence, or gif.") }
+                    o.format = v
+                }
+                "start" | "end" => {
+                    let x = number_of(v) ?? -1.0
+                    if x < 0.0 { fail got(v, "Invalid --$name", "Must be a number of seconds, 0 or more.") }
+                    if name == "start" { o.start = x } else { o.end = x }
+                }
+                "crf" => { o.crf = whole(v) ?? -1; if o.crf < 0 { fail got(v, "Invalid crf", "Must be a non-negative integer.") } }
+                "video-bitrate" => { if bits_of(v.trim().clone()) <= 0.0 { fail got(v, "Invalid video-bitrate", "Must be a non-empty bitrate such as \"10M\".") }; o.rate = v.trim().clone() }
+                "max-bitrate" => { if bits_of(v.trim().clone()) <= 0.0 { fail got(v, "Invalid delivery option", "--max-bitrate must be a bitrate such as \"8M\".") }; o.cap = v.trim().clone() }
+                "buffer-size" => { if bits_of(v.trim().clone()) <= 0.0 { fail got(v, "Invalid delivery option", "--buffer-size must be a size such as \"16M\".") }; o.buffer = v.trim().clone() }
+                "keyframe-interval" => { o.key_every = number_of(v) ?? 0.0; if o.key_every <= 0.0 { fail got(v, "Invalid keyframe-interval", "Must be a positive number of seconds.") } }
+                "chroma-subsampling" => { if v != "420" && v != "444" { fail got(v, "Invalid chroma-subsampling", "Must be 420 or 444.") }; o.chroma = v }
+                "prores-profile" => { if !" 4444 hq 422 lt proxy ".contains(" $v ") { fail got(v, "Invalid prores-profile", "Must be one of 4444, hq, 422, lt, proxy.") }; o.prores = "=$v" }
+                "codec" => { if v != "h264" && v != "h265" { fail got(v, "Invalid codec", "Must be h264 or h265.") }; o.codec = v }
+                "resolution" => { o.size = kilat.dom.lower(v); if canvas_of(o.size) is .None { fail got(v, "Invalid resolution", "Must be one of: landscape, portrait, square, each also with -4k, -1440p, -720p or -480p (or aliases 1080p, hd, 4k, uhd, 1440p, qhd, 720p, 480p).") } }
+                "variables" => { var_text = v; has_vars = true }
+                "variables-file" => { var_file = v; has_file = true }
+                "batch" => { o.batch = v.trim().clone() }
+                "batch-concurrency" => { let n = whole(v) ?? 0; if n < 1 { fail got(v, "Invalid batch-concurrency", "Must be a positive integer.") }; o.batch_jobs = n.to_u64(); if o.batch == "" && !has_word(args, "batch") { fail Wrong { title: "Invalid batch-concurrency", hint: "--batch-concurrency requires --batch." } } }
+                "gif-loop" => { let n = whole(v) ?? -1; if n < 0 || n > 65535 { fail got(v, "Invalid gif-loop", "Must be an integer between 0 and 65535.") }; o.loops = "$n" }
+                "workers" => { if v != "auto" { let n = whole(v) ?? 0; if n < 1 { fail got(v, "Invalid workers", "Must be a positive number or \"auto\".") }; o.jobs = n.to_u64() } }
+                "vp9-cpu-used" => { let n = whole(v) ?? 99; if n < -8 || n > 8 { fail got(v, "Invalid vp9-cpu-used", "Must be an integer between -8 and 8.") }; o.cpu_used = "$n" }
+                "page-motion-blur" => { if v != "off" { fail got(v, "Invalid page-motion-blur", "Must be off.") }; o.still = true }
+                "work" => { o.work = v }
+                "seat" => { o.seat = (whole(v) ?? 0).to_u64() }
+                "crew" => { o.crew = (whole(v) ?? 0).to_u64() }
+                "at" => { o.at = v }
+                "frames" => { o.frames = v }
+                "tolerance" => { if (number_of(v) ?? -1.0) < 0.0 { fail got(v, "Invalid tolerance", "Must be a number of pixels, 0 or more.") }; o.tolerance = v }
+                "range" => { o.range = v }
+                "samples" => { o.samples = v }
+                _ => { o.idle.push("--$name") }
+            }
+            continue
+        }
+        let on = true
+        if value is .Some(v) { on = v != "false" }
+        if !PLAIN.contains(word) && name.starts_with("no-") { on = !on; name = name[3..].clone(); word = " $name " }
+        if IDLE_PLAIN.contains(word) { o.idle.push("--$name"); continue }
+        if name == "hdr" { if on { fail Wrong { title: "Unsupported option", hint: "bloodmotion writes SDR films only. Render HDR with HyperFrames." } }; continue }
+        if !PLAIN.contains(word) { fail Wrong { title: "Unknown option", hint: "$a is not an option of ${args[0]}. Run bloodmotion --help for the list." } }
+        match name {
+            "strict" | "strict-all" => { o.strict = on }
+            "strict-variables" => { o.strict_vars = on }
+            "quiet" => { o.quiet = on }
+            "json" => { o.json = on }
+            "batch-fail-fast" => { o.fail_fast = on; if on && !has_word(args, "batch") { fail Wrong { title: "Invalid batch-fail-fast", hint: "--batch-fail-fast requires --batch." } } }
+            "first" => { o.first = on }
+            "cache" => { o.cache = on }
+            "keep-sound" => { o.keep = on }
+            "keep" => { o.keep_names = on }
+            "no-end" => { o.no_end = on }
+            "review" => { o.review = on }
+            "contrast" => { o.contrast = on }
+            "lint-verbose" => { o.lint = on }
+            _ => {}
+        }
+    }
+    // The page: a folder with an index.html, a page file, or a page inside the folder.
+    if names.len() > 1 { fail Wrong { title: "Unknown argument", hint: "${args[0]} takes one folder or page, and got ${names.len()}: ${std.text.join(names, ", ")}." } }
+    let place: str = if names.len() == 1 { names[0].clone() } else { "." }
+    let real = (try std.sys.Fs.resolve(place)).ok() ?? ""
+    if real == "" { fail Wrong { title: "Not a directory: $place", hint: "There is no such folder or page." } }
+    if real.ends_with(".html") || real.ends_with(".htm") { o.file = real.clone(); o.dir = folder_of(real) } else { o.dir = real.clone(); o.file = "$real/index.html" }
+    if entry == "." { entry = "" }
+    if entry != "" {
+        if args[0] == "snapshot" { fail Wrong { title: "Unsupported option", hint: "snapshot --composition takes a composition id in HyperFrames, which bloodmotion does not do. Use --range START,END with the seconds of that composition." } }
+        let e = if entry.starts_with("/") { entry.clone() } else { "${o.dir}/$entry" }
+        let found = (try std.sys.Fs.resolve(e)).ok() ?? ""
+        if found == "" { fail Wrong { title: "Composition not found", hint: "$entry is not in ${o.dir}." } }
+        o.file = found
+    }
+    if !((try std.sys.Fs.exists(o.file)).ok() ?? false) { fail Wrong { title: "No composition found", hint: "No index.html in ${o.dir}." } }
+    // What cannot go together.
+    if has_vars && has_file { fail Wrong { title: "Conflicting variables flags", hint: "Use either --variables or --variables-file, not both." } }
+    if o.batch != "" && (has_vars || has_file) { fail Wrong { title: "Conflicting variables flags", hint: "Use either --batch or --variables/--variables-file, not both." } }
+    if o.crf >= 0 && o.rate != "" { fail Wrong { title: "Conflicting encoder settings", hint: "Use either --crf or --video-bitrate, not both." } }
+    if o.format == "mov" && (o.crf >= 0 || o.rate != "") { let f = if o.crf >= 0 { "--crf" } else { "--video-bitrate" }; fail Wrong { title: "Unsupported ProRes rate control", hint: "$f does not apply to MOV. MOV rate is set by the ProRes profile; see --prores-profile." } }
+    if o.prores.starts_with("=") { if o.format != "mov" { fail Wrong { title: "ProRes profile applies to MOV", hint: "--prores-profile sets the ProRes profile of a MOV file, not ${o.format}." } }; o.prores = o.prores[1..].clone() }
+    if o.format != "mp4" && (o.key_every > 0.0 || o.cap != "" || o.buffer != "") { fail Wrong { title: "Delivery options apply to MP4", hint: "--keyframe-interval, --max-bitrate and --buffer-size set how the MP4 encoder delivers the file." } }
+    if o.buffer != "" && o.cap == "" { fail Wrong { title: "Invalid delivery option", hint: "--buffer-size requires --max-bitrate." } }
+    if o.chroma == "444" && o.format != "mp4" { fail Wrong { title: "Unsupported 4:4:4 output", hint: "--chroma-subsampling 444 cannot be combined with --format ${o.format}. 4:4:4 needs MP4." } }
+    if o.codec == "h265" && o.format != "mp4" { fail Wrong { title: "H.265 needs MP4", hint: "--codec h265 cannot be combined with --format ${o.format}." } }
+    if o.end >= 0.0 && o.end <= o.start { fail Wrong { title: "Invalid range", hint: "--end (${o.end}) must be after --start (${o.start})." } }
+    if o.format == "gif" && o.num > 30 * o.den { o.num = 30; o.den = 1 }
+    if o.format == "mov" { o.codec = "prores" } else if o.format == "webm" { o.codec = "vp9" } else if o.format == "gif" || o.format == "png-sequence" { o.codec = o.format.clone() } else if o.codec == "" { o.codec = "h264" }
+    if o.crf < 0 && o.rate == "" && o.quality == "looks" { o.crf = 16 }
+    if has_vars {
+        // A path or - for stdin is taken as well, as HyperFrames does it.
+        let t = var_text.trim().clone()
+        if t.starts_with("{") || t.starts_with("[") || t.starts_with("\"") { o.vars = t } else if t == "-" { o.vars = kilat.media.output("cat") } else { var_file = t; has_file = true }
+    }
+    if has_file {
+        let .Some(b) = (try std.sys.Fs.read(var_file)).ok() else { fail Wrong { title: "Could not read --variables-file", hint: "$var_file cannot be read." } }
+        o.vars = std.text.from_utf8(b) ?? ""
+        o.vars_file = true
+    }
+    o
+}
+fn has_word(args: Vec<str>, name: str) -> bool { for a in args { if a == "--$name" || a.starts_with("--$name=") { return true } }; false }
+
+/// Width and height of a named resolution, and whether it may be turned to fit the page.
+pub fn canvas_of(name: str) -> Option<(u64, u64, bool)> {
+    let loose = " 1080p hd 4k uhd 1440p qhd 720p 480p ".contains(" $name ")
+    let t: str = name.replace("uhd", "4k").replace("qhd", "1440p").replace("hd", "1080p")
+    let shape: str = ""
+    let size: str = ""
+    for w in t.split("-") {
+        if " landscape portrait square ".contains(" $w ") { if shape != "" { return .None }; shape = w.clone() }
+        else if " 1080p 4k 1440p 720p 480p ".contains(" $w ") { if size != "" { return .None }; size = w.clone() }
+        else { return .None }
+    }
+    let (long, short): (u64, u64) = match size { "4k" => (3840, 2160), "1440p" => (2560, 1440), "720p" => (1280, 720), "480p" => (854, 480), _ => (1920, 1080) }
+    if shape == "square" { .Some((short, short, loose)) } else if shape == "portrait" { .Some((short, long, loose)) } else { .Some((long, short, loose)) }
+}
+/// How much larger than the page the film is, and its size.
+pub fn scale_for(name: str, w: f64, h: f64) -> (f64, u64, u64) fails { Wrong } {
+    let .Some((a, b, loose)) = canvas_of(name) else { return (1.0, w.to_u64(), h.to_u64()) }
+    let (tw, th) = (a.to_f64(), b.to_f64())
+    if loose { if w == h { tw = std.f64.min(tw, th); th = tw } else if (w < h) != (tw < th) { let q = tw; tw = th; th = q } }
+    let drift = std.f64.abs(tw * h - th * w)
+    if drift != 0.0 && !(tw < w && drift < std.f64.min(w, h)) { fail Wrong { title: "Output resolution incompatible with composition", hint: "--resolution $name (${tw}x$th) does not match the aspect ratio of the composition (${w}x$h). Pick one whose shape matches, or omit --resolution." } }
+    (std.f64.max(tw / w, th / h), tw.to_u64(), th.to_u64())
+}
+
+test "named sizes" {
+    assert canvas_of("4k") is .Some(v) && v == (3840u64, 2160u64, true)
+    assert canvas_of("portrait-4k") is .Some(v) && v == (2160u64, 3840u64, false)
+    assert canvas_of("square-1080p") is .Some(v) && v == (1080u64, 1080u64, false)
+    assert canvas_of("big") is .None
+}
+test "bit rates" {
+    assert bits_of("8M") == 8000000.0
+    assert bits_of("500k") == 500000.0
+    assert bits_of("fast") == 0.0
+}

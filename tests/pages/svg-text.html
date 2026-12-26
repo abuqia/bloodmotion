@@ -1,0 +1,34 @@
+<html><body style="margin:0"><div data-composition-id="main" data-start="0" data-duration="4" data-width="720" data-height="480" style="position:absolute;left:0;top:0;width:720px;height:480px;overflow:hidden;background:#fff">
+<style>#g>*{position:absolute;width:120px;height:120px} </style>
+
+<div id="g">
+<svg style="left:0px;top:0px"><text font-family="serif" font-size="16" fill="#124" x="10 30 50 70" y="30 40 50 60">abcdefg</text></svg>
+<svg style="left:120px;top:0px"><text font-family="serif" font-size="16" fill="#124" x="10" y="40" dx="0 5 10 -3" dy="0 8 -8 12">shifted</text></svg>
+<svg style="left:240px;top:0px"><text font-family="serif" font-size="16" fill="#124" x="10" y="60" rotate="0 20 -20 45">rotated on</text></svg>
+<svg style="left:360px;top:0px"><text font-family="serif" font-size="16" fill="#124" x="10" y="60" rotate="30">all of it</text></svg>
+<svg style="left:480px;top:0px"><text font-family="serif" font-size="16" fill="#124" x="10" y="30">one<tspan x="10" dy="20">two</tspan><tspan x="10" dy="1.2em" fill="#c20">three</tspan></text></svg>
+<svg style="left:600px;top:0px"><text font-family="serif" font-size="16" fill="#124" y="40" x="10" textLength="100">stretched</text><text font-family="serif" font-size="16" fill="#124" y="80" x="10" textLength="100" lengthAdjust="spacingAndGlyphs">glyphs</text></svg>
+<svg style="left:0px;top:120px"><text font-family="serif" font-size="16" fill="#124" x="110" y="40" textLength="60" text-anchor="end">squeezed text</text><text font-family="serif" font-size="16" fill="#124" x="60" y="80" text-anchor="middle">a<tspan font-size="26" font-weight="700">B</tspan>c</text></svg>
+<svg style="left:120px;top:120px"><path id="t1" d="M10 80Q60 10 110 80" fill="none" stroke="#ccc"/><text font-family="serif" font-size="16" fill="#124"><textPath href="#t1">along a curve</textPath></text></svg>
+<svg style="left:240px;top:120px"><path id="t2" d="M10 80Q60 10 110 80" fill="none" stroke="#ccc"/><text font-family="serif" font-size="16" fill="#124" text-anchor="middle"><textPath href="#t2" startOffset="50%">middle</textPath></text></svg>
+<svg style="left:360px;top:120px"><path id="t3" d="M10 60H110" fill="none" stroke="#ccc"/><text font-family="serif" font-size="16" fill="#124"><textPath href="#t3" startOffset="20">a<tspan dy="-8" fill="red">up</tspan><tspan dy="8">down</tspan></textPath></text></svg>
+<svg style="left:480px;top:120px"><path id="t4" d="M60 20A40 40 0 1 1 59 20" fill="none" stroke="#ccc"/><text font-family="serif" font-size="16" fill="#124" letter-spacing="3"><textPath href="#t4">round and round we go</textPath></text></svg>
+<svg style="left:600px;top:120px"><path id="t5" d="M10 80Q60 10 110 80" fill="none" stroke="#ccc"/><text font-family="serif" font-size="16" fill="#124"><textPath href="#t5" side="right">other side</textPath></text></svg>
+<svg style="left:0px;top:240px"><text font-family="serif" font-size="16" fill="#124" x="10" y="60" dominant-baseline="middle">mid</text><text font-family="serif" font-size="16" fill="#124" x="45" y="60" dominant-baseline="hanging">hang</text><text font-family="serif" font-size="16" fill="#124" x="85" y="60" dominant-baseline="central">cen</text><line x2="120" y1="60" y2="60" stroke="red" stroke-width=".5"/></svg>
+<svg style="left:120px;top:240px"><text font-family="serif" font-size="16" fill="#124" x="10" y="50">H<tspan baseline-shift="sub" font-size="10">2</tspan>O x<tspan baseline-shift="super" font-size="10">2</tspan></text></svg>
+<svg style="left:240px;top:240px"><text font-family="serif" font-size="16" fill="#124" x="10" y="40" text-decoration="underline">under</text><text font-family="serif" font-size="16" fill="#124" x="10" y="80" text-decoration="line-through" style="text-decoration-color:red">strike</text></svg>
+<svg style="left:360px;top:240px"><text font-family="serif" font-size="16" fill="#124" x="10" y="50" letter-spacing="4" word-spacing="10">a b cd</text></svg>
+<svg style="left:480px;top:240px"><text font-family="serif" font-size="16" fill="#124" x="10" y="30" xml:space="preserve">a   b</text><text font-family="serif" font-size="16" fill="#124" x="10" y="60" style="white-space:pre">a   b</text><text font-family="serif" font-size="16" fill="#124" x="10" y="90">a   b</text></svg>
+<svg style="left:600px;top:240px"><text font-family="serif" font-size="16" fill="#124" x="50%" y="50%" text-anchor="middle">percent</text></svg>
+<svg style="left:0px;top:360px"><text font-family="serif" font-size="16" fill="#124" class="box" x="10" y="50">Boxed gy</text></svg>
+<svg style="left:120px;top:360px"><text font-family="serif" font-size="16" fill="#124" class="box" x="10" y="50" font-size="33">Agj</text></svg>
+<svg style="left:240px;top:360px"><text font-family="serif" font-size="16" fill="#124" class="box" x="10" y="70">a<tspan font-size="30">B</tspan><tspan dy="10">c</tspan></text></svg>
+<svg style="left:360px;top:360px"><text font-family="serif" font-size="16" fill="#124" class="len" x="10" y="50">measured</text></svg>
+<svg style="left:480px;top:360px"><text font-family="serif" font-size="16" fill="#124" class="char" x="10" y="50">charAt</text></svg>
+<svg style="left:600px;top:360px"><g transform="scale(2)"><text font-family="serif" font-size="16" fill="#124" class="box" x="5" y="30" font-size="11.3">small</text></g></svg>
+</div>
+<script>for (const t of document.querySelectorAll('.box')) { const b = t.getBBox(), r = document.createElementNS('http://www.w3.org/2000/svg', 'rect'); for (const k of ['x', 'y', 'width', 'height']) r.setAttribute(k, b[k]); r.setAttribute('style', 'fill:none;stroke:#e08;stroke-width:1'); t.parentNode.appendChild(r); }
+const S = 'http://www.w3.org/2000/svg', line = (t, x1, y1, x2, y2) => { const l = document.createElementNS(S, 'line'); l.setAttribute('x1', x1); l.setAttribute('y1', y1); l.setAttribute('x2', x2); l.setAttribute('y2', y2); l.setAttribute('stroke', '#e08'); t.parentNode.appendChild(l); };
+const a = document.querySelector('.len'); line(a, 10, 55, 10 + a.getComputedTextLength(), 55); line(a, 10, 60, 10 + a.getSubStringLength(1, 3), 60);
+const c = document.querySelector('.char'); for (let i = 0; i < c.getNumberOfChars(); i++) { const p = c.getStartPositionOfChar(i), q = c.getEndPositionOfChar(i), e = c.getExtentOfChar(i); line(c, p.x, 60 + i * 3, q.x, 60 + i * 3); line(c, e.x, e.y, e.x, e.y + e.height); }</script>
+</div></body></html>

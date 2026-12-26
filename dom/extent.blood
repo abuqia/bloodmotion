@@ -1,0 +1,129 @@
+namespace kilat.dom
+
+/// The smallest box around some points. It starts out empty.
+@derive(Copy)
+pub struct Hull { pub x0: f32 = 1000000000.0, pub y0: f32 = 1000000000.0, pub x1: f32 = -1000000000.0, pub y1: f32 = -1000000000.0 }
+
+pub fn Hull.empty(h: Hull) -> bool { h.x1 < h.x0 || h.y1 < h.y0 }
+pub fn Hull.dot(mut h: Hull, m: kilat.geom.Mat, x: f32, y: f32) {
+    if kilat.geom.Mat.w(m, x, y) <= 0.0 { return }
+    let (px, py) = (kilat.geom.Mat.x(m, x, y), kilat.geom.Mat.y(m, x, y))
+    h.x0 = least(h.x0, px); h.y0 = least(h.y0, py); h.x1 = most(h.x1, px); h.y1 = most(h.y1, py)
+}
+pub fn Hull.rect(mut h: Hull, m: kilat.geom.Mat, x: f32, y: f32, w: f32, t: f32) {
+    if w <= 0.0 || t <= 0.0 { return }
+    h.dot(m, x, y); h.dot(m, x + w, y); h.dot(m, x, y + t); h.dot(m, x + w, y + t)
+    if kilat.geom.Mat.affine(m) { return }
+    // An edge that goes on behind the eye is seen until just before it.
+    let at: [(f32, f32); 4] = [(x, y), (x + w, y), (x + w, y + t), (x, y + t)]
+    for k in 0..4u64 {
+        let (p, q) = (at[k], at[(k + 1) % 4])
+        let (u, v) = (kilat.geom.Mat.w(m, p.0, p.1), kilat.geom.Mat.w(m, q.0, q.1))
+        if (u > 0.0) == (v > 0.0) { continue }
+        let s = (0.00001 - u) / (v - u)
+        let (px, py) = (p.0 + (q.0 - p.0) * s, p.1 + (q.1 - p.1) * s)
+        let (ex, ey) = ((m.a * px + m.c * py + m.e) * 100000.0, (m.b * px + m.d * py + m.f) * 100000.0)
+        h.x0 = least(h.x0, ex); h.y0 = least(h.y0, ey); h.x1 = most(h.x1, ex); h.y1 = most(h.y1, ey)
+    }
+}
+pub fn Hull.path(mut h: Hull, m: kilat.geom.Mat, p: kilat.geom.Path, pad: f32) {
+    let q = path_area(p)
+    if q.empty() { return }
+    let b = Hull { x0: q.l, y0: q.t, x1: q.r, y1: q.b }
+    if !b.empty() { h.rect(m, b.x0 - pad, b.y0 - pad, b.x1 - b.x0 + pad * 2.0, b.y1 - b.y0 + pad * 2.0) }
+}
+/// The box a filter's result lies in, for a source that lies in `h`. `k` takes the filter's lengths to the space of `h`.
+pub fn Hull.through(h: Hull, steps: Vec<kilat.gfx.FilterNode>, k: f32) -> Hull {
+    if steps.len() == 0 { return h }
+    let out: Vec<Hull> = []
+    for n in steps {
+        let a = if n.a < 0 { h } else { out[n.a.to_u64()] }
+        let b = if n.b < 0 { h } else { out[n.b.to_u64()] }
+        let all = Hull { x0: -100000.0, y0: -100000.0, x1: 100000.0, y1: 100000.0 }
+        let o = match n.op {
+            .Blur { sx, sy } => a.grow(sx * 3.0 * k, sy * 3.0 * k)
+            .Offset { dx, dy } => a.slide(dx * k, dy * k)
+            .DropShadow { dx, dy, sx, sy, color: _ } => a.join(a.slide(dx * k, dy * k).grow(sx * 3.0 * k, sy * 3.0 * k))
+            .Morph { rx, ry, dilate } => if dilate { a.grow(rx * k, ry * k) } else { a.grow(-rx * k, -ry * k) }
+            .Displace { scale, .. } => { let v = std.f32.abs(scale) / 2.0 * k; a.grow(v, v) }
+            .Mix { blend } => match blend { .SrcIn => a.cut(b), .DstIn => a.cut(b), .SrcOut => a, .SrcAtop => b, .DstOut => b, .DstAtop => a, _ => a.join(b) }
+            .Arithmetic { .. } => a.join(b)
+            .Merge { more } => { let q = a.join(b); for m in more { q = q.join(if m < 0 { h } else { out[m.to_u64()] }) }; q }
+            .Flood { .. } => all
+            .Turbulence { .. } => all
+            .Light { .. } => all
+            .Image { image: _, x, y, w, h: t } => if k == 1.0 { Hull { x0: x, y0: y, x1: x + w, y1: y + t } } else { all }
+            .Tile { .. } => all
+            _ => a
+        }
+        if n.crop.len() == 4 && k == 1.0 { o = o.cut(Hull { x0: n.crop[0], y0: n.crop[1], x1: n.crop[0] + n.crop[2], y1: n.crop[1] + n.crop[3] }) }
+        out.push(o)
+    }
+    out[out.len() - 1]
+}
+/// Can the filter draw something when it is given nothing?
+pub fn from_nothing(steps: Vec<kilat.gfx.FilterNode>) -> bool {
+    for n in steps { if n.op is .Turbulence { .. } || n.op is .Light { .. } || n.op is .Flood { .. } || n.op is .Image { .. } { return true } }
+    false
+}
+pub fn Hull.grow(h: Hull, x: f32, y: f32) -> Hull {
+    if h.empty() { return h }
+    let o = Hull { x0: h.x0 - x, y0: h.y0 - y, x1: h.x1 + x, y1: h.y1 + y }
+    if o.empty() { Hull {} } else { o }
+}
+pub fn Hull.slide(h: Hull, x: f32, y: f32) -> Hull { if h.empty() { h } else { Hull { x0: h.x0 + x, y0: h.y0 + y, x1: h.x1 + x, y1: h.y1 + y } } }
+pub fn Hull.join(a: Hull, b: Hull) -> Hull {
+    if a.empty() { return b }
+    if b.empty() { return a }
+    Hull { x0: least(a.x0, b.x0), y0: least(a.y0, b.y0), x1: most(a.x1, b.x1), y1: most(a.y1, b.y1) }
+}
+pub fn Hull.cut(a: Hull, b: Hull) -> Hull {
+    let h = Hull { x0: most(a.x0, b.x0), y0: most(a.y0, b.y0), x1: least(a.x1, b.x1), y1: least(a.y1, b.y1) }
+    if h.x1 <= h.x0 || h.y1 <= h.y0 { Hull {} } else { h }
+}
+
+/// The way from a step's own map to a space, of which `back` is the inverse.
+priv fn seen_in(space: kilat.geom.Mat, back: kilat.geom.Mat, mat: kilat.geom.Mat) -> kilat.geom.Mat { if mat == space { kilat.geom.Mat {} } else { kilat.geom.Mat.mul(back, mat) } }
+/// The box around everything drawn since step `from`, in the space of `space`. Clips do not make it smaller, as in Chrome.
+pub fn Painter.extent(o: Painter, from: u64, space: kilat.geom.Mat) -> Hull { span_of(o.ops, from, o.ops.len(), space, -1.0, 0.0) }
+/// The box around the steps `from` to `end`. `pad` is how far a stroke may reach, when that is known better than by its width. `size` is the font size, or 0.
+pub fn span_of(ops: Vec<kilat.gfx.Op>, from: u64, end: u64, space: kilat.geom.Mat, pad: f32, size: f32) -> Hull {
+    let now = Hull {}
+    let .Some(back) = kilat.geom.Mat.invert(space) else { return now }
+    let held: Vec<Hull> = []
+    let marks: Vec<u64> = []
+    let i = from
+    while i < end {
+        match ops[i] {
+            .Fill { path, even_odd: _, mat, paint: _, blend: _ } => now.path(seen_in(space, back, mat), path, 0.0)
+            .Line { path, stroke, mat, paint: _, blend: _ } => now.path(seen_in(space, back, mat), path, if pad >= 0.0 { pad } else { stroke.width / 2.0 })
+            .Box { rect, mat, paint: _ } => now.rect(seen_in(space, back, mat), rect.x, rect.y, rect.w, rect.h)
+            .Ring { outer, inner: _, mat, paint: _ } => now.rect(seen_in(space, back, mat), outer.x, outer.y, outer.w, outer.h)
+            .Text { glyphs, scale, mat, paint: _ } => {
+                let m = seen_in(space, back, mat)
+                let em = if size > 0.0 { size } else { scale * 1000.0 }
+                for g in glyphs { now.rect(m, g.x, g.y - em * 0.97, em * 0.7, em * 1.22) }
+            }
+            .Picture { image: _, sx: _, sy: _, sw: _, sh: _, to, smooth: _, alpha: _, mat, blend: _ } => now.rect(seen_in(space, back, mat), to.x, to.y, to.w, to.h)
+            .Shadow { rect, hole: _, sigma, inset, color: _, mat } => if !inset { let p = sigma * 3.0; now.rect(seen_in(space, back, mat), rect.x - p, rect.y - p, rect.w + p * 2.0, rect.h + p * 2.0) }
+            .Clip { path: _, even_odd: _, mat: _, crisp: _ } => marks.push(0)
+            .ClipBox { rect: _, mat: _ } => marks.push(0)
+            .Push { layer } => { marks.push(i + 1); held.push(now); now = Hull {} }
+            .Pop => {
+                if marks.len() == 0 { break }
+                let at = marks.pop() ?? 0
+                if at > 0 {
+                    let up = held.pop() ?? Hull {}
+                    if ops[at - 1] is .Push { layer } && !now.empty() {
+                        let m = kilat.geom.Mat.mul(back, layer.mat)
+                        now = now.through(layer.filter, std.f32.sqrt(std.f32.abs(kilat.geom.Mat.det(m))))
+                    }
+                    if !now.empty() { up.x0 = least(up.x0, now.x0); up.y0 = least(up.y0, now.y0); up.x1 = most(up.x1, now.x1); up.y1 = most(up.y1, now.y1) }
+                    now = up
+                }
+            }
+        }
+        i += 1
+    }
+    now
+}

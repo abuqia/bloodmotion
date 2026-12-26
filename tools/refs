@@ -1,0 +1,4 @@
+#!/bin/bash
+# refs <list> <dir>: collects Chrome's pictures for a whole list of "name page" lines, three browsers at a time.
+. "$(dirname "$0")/env.sh"; export D=$2 T=$TOP
+slot chrome 1 xargs -P "${JOBS:-3}" -L 1 bash -c 'timeout -k 2 ${LIMIT:-55} node "$T/tools/ref.mjs" "$0" "$1" "$D" || echo "$0 failed $?"' < "$1"

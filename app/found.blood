@@ -1,0 +1,43 @@
+/// What a page asks for and this engine does not do: collected from the report script (dom/audit.js) and from the engine itself, one line per finding.
+namespace kilat.app
+
+/// One finding. `effect` is `picture differs`, `sound differs` or `harmless`.
+pub struct Found { kind: str, name: str, effect: str, count: u64, place: str }
+
+fn Found.line(f: Found) -> str { "${f.kind}\t${f.name}\t${f.effect}\t${f.count}\t${f.place}" }
+fn Found.bad(f: Found) -> bool { f.effect != "harmless" }
+fn Found.told(f: Found) -> str { "not supported: ${f.kind} ${f.name}${if f.place == "" { "" } else { " (${f.place})" }}${if f.count > 1 { ", ${f.count} times" } else { "" }}, ${f.effect}" }
+fn Found.json(f: Found) -> str { "{\"kind\":${json_text(f.kind)},\"name\":${json_text(f.name)},\"where\":${json_text(f.place)},\"count\":${f.count},\"effect\":${json_text(f.effect)}}" }
+
+/// Adds the findings of `text` to a list. The same finding of two processes counts once, with the higher count.
+fn add_found(mut list: Vec<Found>, text: str) {
+    for l in text.split("\n") {
+        let v: Vec<str> = []
+        for x in l.split("\t") { v.push(x.clone()) }
+        if v.len() < 5 { continue }
+        let n = std.text.parse_u64(v[3]) ?? 1
+        let at: Option<u64> = .None
+        for i in 0..list.len() { if list[i].kind == v[0] && list[i].name == v[1] { at = .Some(i) } }
+        if at is .Some(i) { if n > list[i].count { list[i].count = n }; if v[2] != "harmless" { list[i].effect = v[2].clone() } } else { list.push(Found { kind: v[0].clone(), name: v[1].clone(), effect: v[2].clone(), count: n, place: v[4].clone() }) }
+    }
+}
+/// Looks at the page as it stands now.
+fn look_for(mut p: kilat.dom.Page) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, kilat.js.Vm, kilat.media.Pipe, kilat.gl.Gl } { p.call("__kilat.audit()", "report") }
+/// Everything found so far, as lines.
+fn found_in(mut p: kilat.dom.Page) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, kilat.js.Vm, kilat.media.Pipe, kilat.gl.Gl } {
+    p.gave = ""
+    p.call("__kilat.findings()", "report")
+    let out = p.gave.clone()
+    for l in p.log { if l.starts_with("video not readable: ") { out.push("\nfile\t${l[7..]}\tpicture differs\t1\tvideo") } }
+    for w in p.wrong { out.push("\nscript error\t${w.replace("\n", " ").replace("\t", " ")}\tpicture differs\t1\t") }
+    out
+}
+fn found_list(list: Vec<Found>) -> str { let v: Vec<str> = []; for f in list { v.push(f.json()) }; "[${std.text.join(v, ",")}]" }
+
+test "findings of two processes are one" {
+    let l: Vec<Found> = []
+    add_found(mut l, "css property\tzoom: 2\tharmless\t1\tdiv")
+    add_found(mut l, "css property\tzoom: 2\tpicture differs\t3\tdiv\nelement\tmeter\tpicture differs\t1\tmeter")
+    assert l.len() == 2
+    assert l[0].count == 3 && l[0].bad()
+}

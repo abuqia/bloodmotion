@@ -1,0 +1,30 @@
+<!doctype html>
+<!-- A film of four scenes for `tools/again`, which fills in the words between @ signs. Every scene moves with its own clock, so that later scenes look the same when an earlier one gets longer. -->
+<html><head><meta charset="utf-8"><style>
+html, body { margin: 0; background: #101820; }
+#root { position: relative; width: 360px; height: 640px; overflow: hidden; }
+.clip { position: absolute; inset: 0; }
+.clip h1 { position: absolute; left: 30px; top: 200px; margin: 0; font: 700 40px Inter, sans-serif; color: #fff; will-change: transform; text-shadow: 0 4px 12px #0008; }
+.tiles { position: absolute; left: 30px; bottom: 80px; width: 300px; height: 90px; border-radius: 12px; background: repeating-linear-gradient(45deg, #2a8 0 8px, #175 8px 16px); }
+canvas, video, svg { position: absolute; left: 30px; top: 340px; width: 300px; height: 80px; }
+#four { background: #7a1f12; }
+</style></head>
+<body><div id="root" data-composition-id="main" data-start="0" data-width="360" data-height="640" data-duration="@ALL@">
+<div class="clip" id="one" data-start="0" data-duration="2.5" data-track-index="0"><h1>Scene one</h1><canvas id="sky" width="300" height="80"></canvas></div>
+<div class="clip" id="two" data-start="2.5" data-duration="@LONG@" data-track-index="0"><h1>@WORD@</h1><div class="tiles"></div></div>
+<div class="clip" id="three" data-start="@THREE@" data-duration="2" data-track-index="0"><h1>Scene three</h1></div>
+<video id="film" class="clip" src="clip.mp4" data-start="@THREE@" data-duration="2" data-media-start="0" data-track-index="1" muted playsinline style="inset:auto;left:30px;top:340px"></video>
+<div class="clip" id="four" data-start="@FOUR@" data-duration="1.5" data-track-index="0"><h1>Scene four</h1>
+<svg viewBox="0 0 300 80"><defs><pattern id="dots" width="12" height="12" patternUnits="userSpaceOnUse"><circle cx="6" cy="6" r="4" fill="#fc3"/></pattern></defs><rect id="band" width="300" height="80" fill="url(#dots)"/></svg></div>
+<audio id="tone" src="tone.wav" data-start="0" data-duration="@ALL@" data-track-index="9" data-volume="@LOUD@"></audio>
+</div>
+<script src="gsap.min.js"></script>
+<script>
+const tl = gsap.timeline({ paused: true });
+[['#one', 0], ['#two', 2.5], ['#three', @THREE@], ['#four', @FOUR@]].forEach(([s, t]) => tl.fromTo(s + ' h1', { x: 0 }, { x: 60, duration: 1.5, ease: 'power2.out' }, t));
+tl.fromTo('.tiles', { y: 40, opacity: 0 }, { y: 0, opacity: 1, duration: 0.6 }, 2.6);
+tl.fromTo('#band', { attr: { width: 0 } }, { attr: { width: 300 }, duration: 1 }, @FOUR@);
+const c = document.getElementById('sky').getContext('2d'), sky = { v: 0 };
+tl.to(sky, { v: 1, duration: 2.5, ease: 'none', onUpdate() { c.clearRect(0, 0, 300, 80); for (let i = 0; i < 40; i++) { c.fillStyle = `hsl(${i * 9} 80% 60%)`; c.beginPath(); c.arc(i * 8, 40 + 30 * Math.sin(i / 3 + sky.v * 9), 5, 0, 7); c.fill(); } } }, 0);
+window.__timelines = { main: tl };
+</script></body></html>

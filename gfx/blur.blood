@@ -1,0 +1,225 @@
+/// Blurs like Skia's processor path: three box averages in a row, or two wide ones when the sums would not fit.
+namespace kilat.gfx
+
+/// One direction of a blur. `reach` is how far it carries color. A window of 1 changes nothing.
+@derive(Copy, Eq)
+struct Boxes { window: u64, tent: bool, reach: i32, k: f32, half: u32 }
+
+fn Boxes.of(sigma: f32) -> Boxes {
+    let w = std.num.max(1, std.f32.floor(sigma * 3.0 * std.f32.sqrt(6.2831855) / 4.0 + 0.5).to_u64())
+    if w < 255 {
+        let whole = if w % 2 == 1 { w * w * w } else { w * w * w + w * w }
+        return Boxes { window: w, tent: false, reach: (if w % 2 == 1 { 3 * (w / 2) } else { 3 * (w / 2) - 1 }).to_i32(), k: 2.0 / whole.to_f32(), half: ((whole + 1) / 2).to_u32() }
+    }
+    let wide = std.num.min(3 * w / 2, 4096)
+    Boxes { window: wide, tent: true, reach: (wide - 1).to_i32(), k: 2.0 / (wide * wide).to_f32(), half: ((wide * wide + 1) / 2).to_u32() }
+}
+
+/// Samples along four lines: `n` of them, `step` bytes apart from `at`. The other lines run `b`, `c` and `d` bytes beside the first.
+@derive(Copy)
+struct Lines { at: u64, step: u64, b: u64, c: u64, d: u64, n: i64 }
+/// Lines `beside` bytes from each other, of which only `count` are there. The last one stands in for those that are missing.
+fn Lines.of(at: u64, step: u64, beside: u64, count: u64, n: u64) -> Lines { Lines { at, step, b: std.num.min(count - 1, 1) * beside, c: std.num.min(count - 1, 2) * beside, d: std.num.min(count - 1, 3) * beside, n: n.to_i64() } }
+
+@inline(always) @overflow(wrap) fn load2(s: [u8], at: u64, next: u64) -> simd<u32, 8> {
+    let a = std.bytes.load_u32_le(s, at)
+    let b = std.bytes.load_u32_le(s, at + next)
+    (std.simd.u32x8.from_array([a, a, a, a, b, b, b, b]) >> std.simd.u32x8.from_array([0, 8, 16, 24, 0, 8, 16, 24])) & w32(255)
+}
+@inline(always) @overflow(wrap) fn store2(v: simd<u32, 8>, mut o: [u8], at: u64, next: u64) {
+    let t: [u8; 8] = [0; 8]
+    bytes8(v, mut t, 0)
+    std.bytes.store_u32_le_slice(mut o, at, std.bytes.load_u32_le(t, 0))
+    std.bytes.store_u32_le_slice(mut o, at + next, std.bytes.load_u32_le(t, 4))
+}
+/// A running sum over the halved divisor. The half that rounds is already in the sum.
+@inline(always) @overflow(wrap) fn Boxes.share(b: Boxes, sum: simd<u32, 8>) -> simd<u32, 8> { whole8(float8_any(sum >> w32(1)) * f8(b.k)) }
+
+/// The running sums of two lines.
+@derive(Copy)
+struct Sums { a: simd<u32, 8>, b: simd<u32, 8>, c: simd<u32, 8> }
+/// Where the sums keep what they must forget later: each has its own part of a ring, with `size` bytes for a sample of all lines.
+@derive(Copy)
+struct Wheel { size: u64, a: u64, b: u64, c: u64, end_a: u64, end_b: u64, end_c: u64 }
+fn Boxes.ring(b: Boxes, size: u64) -> Vec<u8> { Vec.zeroed_u8(b.window * size * 3) }
+fn Boxes.start(b: Boxes, size: u64, mut ring: [u8]) -> (Sums, Wheel) {
+    let pass = (b.window - 1) * size
+    let end_c = pass * 2 + if !b.tent && b.window % 2 == 0 { pass + size } else { pass }
+    std.slice.fill(mut ring[0..end_c], 0)
+    (Sums { a: w32(0), b: if b.tent { w32(b.half) } else { w32(0) }, c: w32(b.half) }, Wheel { size, a: 0, b: pass, c: pass * 2, end_a: pass, end_b: pass * 2, end_c })
+}
+@inline(always) fn Wheel.step(mut t: Wheel) {
+    let (a, b, c) = (t.a + t.size, t.b + t.size, t.c + t.size)
+    t.a = if a < t.end_a { a } else { 0 }
+    t.b = if b < t.end_b { b } else { t.end_a }
+    t.c = if c < t.end_c { c } else { t.end_b }
+}
+/// Takes the next sample of two lines and gives the sum over the window `reach` samples back. `side` is where theirs begins in each place of the ring.
+@inline(always) @overflow(wrap) fn Sums.next(mut s: Sums, tent: bool, t: Wheel, side: u64, v: simd<u32, 8>, mut ring: [u8]) -> simd<u32, 8> {
+    s.a = s.a + v
+    s.b = s.b + s.a
+    let total = s.b
+    if !tent {
+        s.c = s.c + s.b
+        total = s.c
+        s.c = s.c - std.simd.u32x8.load(ring, t.c + side)
+        std.simd.u32x8.store(s.b, mut ring, t.c + side)
+    }
+    s.b = s.b - std.simd.u32x8.load(ring, t.b + side)
+    std.simd.u32x8.store(s.a, mut ring, t.b + side)
+    s.a = s.a - std.simd.u32x8.load(ring, t.a + side)
+    std.simd.u32x8.store(v, mut ring, t.a + side)
+    total
+}
+
+/// Blurs four lines at once. Sample 0 of `from` lies at place `lead` of the output.
+fn Boxes.run(b: Boxes, s: [u8], from: Lines, lead: i64, mut o: [u8], to: Lines, mut ring: [u8]) {
+    let (one, wheel) = b.start(64, mut ring)
+    let two = one
+    let reach = b.reach.to_i64()
+    let t = std.num.max(lead, -reach)
+    let stop = std.num.min(to.n + reach, lead + from.n + reach * 2)
+    while t < stop {
+        let i = t - lead
+        let (v, w) = (w32(0), w32(0))
+        if i >= 0 && i < from.n {
+            let at = from.at + i.to_u64() * from.step
+            v = load2(s, at, from.b)
+            w = load2(s, at + from.c, from.d - from.c)
+        }
+        let p = one.next(b.tent, wheel, 0, v, mut ring)
+        let q = two.next(b.tent, wheel, 32, w, mut ring)
+        wheel.step()
+        if t >= reach {
+            let at = to.at + (t - reach).to_u64() * to.step
+            store2(b.share(p), mut o, at, to.b)
+            store2(b.share(q), mut o, at + to.c, to.d - to.c)
+        }
+        t += 1
+    }
+}
+
+/// Blurs along rows (`across`) or columns into `want`. Columns come out lying down: a row per column.
+fn Surf.smear(s: Surf, b: Boxes, across: bool, want: Area) -> Vec<u8> needs { std.tasks.Tasks } {
+    let lines = if across { want.h() } else { want.w() }
+    let n = if across { want.w() } else { want.h() }
+    let out: Vec<u8> = Vec.zeroed_u8(lines * n * 4)
+    let sheet = s.sheet()
+    let lead = (if across { s.at.x0 - want.x0 } else { s.at.y0 - want.y0 }).to_i64()
+    let o = out.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut o, n * 4 * STRIP, |i: u64, mut d: [u8]| -> () {
+        let ring = b.ring(64)
+        let r = ring.view_of_mut()
+        let count = d.len() / (n * 4)
+        let j: u64 = 0
+        while j < count {
+            let left = std.num.min(count - j, 4)
+            let k = (i * STRIP + j).to_i32()
+            let from = if across { Lines.of(sheet.byte(s.at.x0, want.y0 + k), 4, sheet.stride, left, s.at.w()) } else { Lines.of(sheet.byte(want.x0 + k, s.at.y0), sheet.stride, 4, left, s.at.h()) }
+            b.run(s.px, from, lead, mut d, Lines.of(j * n * 4, 4, n * 4, left, n), mut r)
+            j += 4
+        }
+    })
+    out
+}
+/// Stands a surface that lies down up again. `px` holds a row per column of `at`.
+fn stand_up(px: [u8], at: Area, linear: bool) -> Surf needs { std.tasks.Tasks } {
+    let out = Surf.blank(at, linear)
+    let (tall, wide, line) = (at.h(), at.w(), out.at.w())
+    let to = out.px.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut to, line * 4 * STRIP, |k: u64, mut o: [u8]| -> () {
+        let top = k * STRIP
+        let rows = o.len() / (line * 4)
+        let (x, y) = (0u64, 0u64)
+        while x + 8 <= wide {
+            y = 0
+            while y + 8 <= rows { turn_block(px, (x * tall + top + y) * 4, tall * 4, mut o, (y * line + x) * 4, line * 4); y += 8 }
+            for r in y..rows { for i in x..x + 8 { std.bytes.store_u32_le_slice(mut o, (r * line + i) * 4, std.bytes.load_u32_le(px, (i * tall + top + r) * 4)) } }
+            x += 8
+        }
+        for r in 0..rows { for i in x..wide { std.bytes.store_u32_le_slice(mut o, (r * line + i) * 4, std.bytes.load_u32_le(px, (i * tall + top + r) * 4)) } }
+    })
+    out
+}
+/// Writes the columns of eight by eight pixels as rows.
+@inline(always) fn turn_block(s: [u8], at: u64, stride: u64, mut o: [u8], to: u64, line: u64) {
+    let (a, b) = (std.simd.u32x8.load(s, at), std.simd.u32x8.load(s, at + stride))
+    let (c, d) = (std.simd.u32x8.load(s, at + stride * 2), std.simd.u32x8.load(s, at + stride * 3))
+    let (e, f) = (std.simd.u32x8.load(s, at + stride * 4), std.simd.u32x8.load(s, at + stride * 5))
+    let (g, h) = (std.simd.u32x8.load(s, at + stride * 6), std.simd.u32x8.load(s, at + stride * 7))
+    let (a0, a1, c0, c1) = four_turned(a, b, c, d)
+    let (e0, e1, g0, g1) = four_turned(e, f, g, h)
+    for (n, p, q) in [(0u64, a0, e0), (1, a1, e1), (2, c0, g0), (3, c1, g1)] {
+        let (x, y) = (std.simd.u32x8.to_array(p), std.simd.u32x8.to_array(q))
+        std.simd.u32x8.store(std.simd.u32x8.from_array([x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]]), mut o, to + n * line)
+        std.simd.u32x8.store(std.simd.u32x8.from_array([x[4], x[5], x[6], x[7], y[4], y[5], y[6], y[7]]), mut o, to + (n + 4) * line)
+    }
+}
+/// The columns of both halves of four rows: the first and the fifth beside each other, then the second and the sixth, and so on.
+@inline(always) fn four_turned(a: simd<u32, 8>, b: simd<u32, 8>, c: simd<u32, 8>, d: simd<u32, 8>) -> (simd<u32, 8>, simd<u32, 8>, simd<u32, 8>, simd<u32, 8>) {
+    let (a, b, c, d) = (std.simd.u32x8.to_array(a), std.simd.u32x8.to_array(b), std.simd.u32x8.to_array(c), std.simd.u32x8.to_array(d))
+    (std.simd.u32x8.from_array([a[0], b[0], c[0], d[0], a[4], b[4], c[4], d[4]]), std.simd.u32x8.from_array([a[1], b[1], c[1], d[1], a[5], b[5], c[5], d[5]])
+        std.simd.u32x8.from_array([a[2], b[2], c[2], d[2], a[6], b[6], c[6], d[6]]), std.simd.u32x8.from_array([a[3], b[3], c[3], d[3], a[7], b[7], c[7], d[7]]))
+}
+
+/// A surface blurred by two sigmas in pixels, inside `want`.
+fn Surf.blur(s: Surf, sx: f32, sy: f32, want: Area) -> Surf needs { std.tasks.Tasks } {
+    let bx = Boxes.of(sx)
+    let by = Boxes.of(sy)
+    let to = eights(s.at.grow(bx.reach, by.reach).meet(want))
+    if to.empty() { return Surf.blank(NOWHERE, s.linear) }
+    if bx.window <= 1 { return if by.window <= 1 { s.clone() } else { s.blur_down(by, to) } }
+    let part = s.at.meet(Area { y0: to.y0 - by.reach, y1: to.y1 + by.reach, ..s.at })
+    let at = Area { x0: to.x0, y0: part.y0, x1: to.x1, y1: part.y1 }
+    if at.empty() { return Surf.blank(NOWHERE, s.linear) }
+    let across = Surf { at, px: s.smear(bx, true, at), linear: s.linear }
+    if by.window <= 1 { across } else { across.blur_down(by, to) }
+}
+fn Surf.blur_down(s: Surf, b: Boxes, to: Area) -> Surf needs { std.tasks.Tasks } {
+    let part = Area { x0: std.num.max(to.x0, s.at.x0), y0: to.y0, x1: std.num.min(to.x1, s.at.x1), y1: to.y1 }
+    if part.empty() { return Surf.blank(NOWHERE, s.linear) }
+    let flat = s.smear(b, false, part)
+    stand_up(flat, part, s.linear)
+}
+
+test "box windows and reaches follow sigma" {
+    assert Boxes.of(0.2).window == 1 && Boxes.of(0.2).reach == 0
+    assert Boxes.of(2.0).window == 4 && Boxes.of(2.0).reach == 5
+    assert Boxes.of(10.0).window == 19 && Boxes.of(10.0).reach == 27
+    assert Boxes.of(150.0).tent && Boxes.of(150.0).window == 423
+}
+test "a blur of one pixel spreads as its window says" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = Surf { at: Area { x0: 0, y0: 0, x1: 1, y1: 1 }, px: [255, 255, 255, 255], linear: false }
+        let b = s.blur(1.6, 0.0, Area { x0: -9, y0: 0, x1: 9, y1: 1 })
+        // Three boxes of 3: 1 3 6 7 6 3 1 out of 27.
+        let row: Vec<u8> = []
+        for i in 0..b.at.w() { row.push(b.px[i * 4]) }
+        assert b.at.x0 == -3 && row[0..7] == [9u8, 28, 57, 66, 57, 28, 9]
+        let t = Surf { at: Area { x0: 0, y0: 0, x1: 1, y1: 1 }, px: [255, 255, 255, 255], linear: false }
+        let v = t.blur(0.0, 1.6, Area { x0: 0, y0: -9, x1: 1, y1: 9 })
+        assert v.at.y0 == -3 && v.at.h() == 7 && v.px[0] == 9 && v.px[3 * 32] == 66
+    }
+}
+test "lines blur together as they do alone, and columns as rows" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let seed: u32 = 99
+        for (w, h) in [(40i32, 21i32), (200, 18), (8, 3)] { for sigma in [1.6f32, 2.0, 6.0, 25.0, 130.0] {
+            let at = Area { x0: 5, y0: -7, x1: 5 + w, y1: h - 7 }
+            let px = dice_row(at.w() * at.h(), mut seed)
+            let _ = px.truncate(at.w() * at.h() * 4)
+            let s = Surf { at, px, linear: false }
+            let want = Area { x0: -90, y0: at.y0, x1: 278, y1: at.y1 }
+            let all = s.blur(sigma, 0.0, want)
+            for y in at.y0..at.y1 {
+                let one = s.cut(Area { y0: y, y1: y + 1, ..at }).blur(sigma, 0.0, Area { y0: y, y1: y + 1, ..want })
+                assert one.at.x0 == all.at.x0 && all.px[all.sheet().byte(all.at.x0, y)..all.sheet().byte(all.at.x0, y + 1)] == one.px[0..one.px.len()]
+            }
+            // The same picture on its side.
+            let side = Surf.blank(Area { x0: 0, y0: 5, x1: h, y1: 5 + w }, false)
+            for y in 0..w { for x in 0..h { std.bytes.store_u32_le(mut side.px.items, side.sheet().byte(x, 5 + y), std.bytes.load_u32_le(s.px, s.sheet().byte(5 + y, x - 7))) } }
+            let down = side.blur(0.0, sigma, Area { x0: 0, y0: -90, x1: h, y1: 278 })
+            for y in down.at.y0..down.at.y1 { for x in 0..h { assert std.bytes.load_u32_le(down.px, down.sheet().byte(x, y)) == std.bytes.load_u32_le(all.px, all.sheet().byte(y, x - 7)) } }
+        } }
+    }
+}

@@ -1,0 +1,109 @@
+/// `check`: opens a page, looks at it at many moments, and tells what is wrong with the page and what this engine cannot do.
+namespace kilat.app
+
+pub fn check(o: Order) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, kilat.js.Vm, kilat.media.Pipe, kilat.gl.Gl } fails { std.sys.IoError, Wrong } {
+    for i in o.idle { std.sys.Stdio.eprintln("$i has no meaning here and is ignored") }
+    let s = Stage.open(o)?
+    let d = s.page.info[2]
+    let hits = if o.tolerance == "" { "2" } else { "${number_of(o.tolerance) ?? 2.0}" }
+    let moments = look(mut s, "moments({duration:$d,at:${json_text(o.at)},range:${json_text(o.range)},samples:${json_text(o.samples)},tolerance:$hits,contrast:${o.contrast},strict:${o.strict}})")?
+    let px: Vec<u8> = []
+    let w = s.w.to_u64()
+    let spent: Vec<u64> = [0, 0, 0, 0, 0]
+    for l in moments.split("\n") {
+        let cut = std.text.find(l, "\t") ?? 0
+        if cut == 0 { continue }
+        let t = std.num.parse_f64(l[0..cut]) ?? 0.0
+        let what = l[cut + 1..].clone()
+        let t0 = std.perf.now_ns()
+        s.page.seek(t)
+        let t1 = std.perf.now_ns()
+        spent[0] += t1 - t0
+        if what.contains("l") || what.contains("p") {
+            s.shoot(mut px)
+            let (hash, flat) = sum_of(px)
+            s.page.call("__look.frame($t,'$what','$hash',$flat)", "check")
+            let t2 = std.perf.now_ns()
+            look_for(mut s.page)
+            spent[1] += t2 - t1
+            spent[2] += std.perf.now_ns() - t2
+        }
+        let t3 = std.perf.now_ns()
+        if what.contains("l") || what.contains("o") || what.contains("s") { s.page.call("__look.visit($t,'$what')", "check") }
+        let t4 = std.perf.now_ns()
+        spent[3] += t4 - t3
+        if what.contains("c") {
+            let points = look(mut s, "letters($t)")?
+            s.page.record()
+            s.shoot(mut px)
+            let grounds: Vec<str> = []
+            for q in points.split("\n") { grounds.push(ground_of(px, w, q)) }
+            s.page.call("__look.grounds(${json_text(std.text.join(grounds, "\n"))})", "check")
+            spent[4] += std.perf.now_ns() - t4
+        }
+    }
+    if (std.sys.Env.var("BM_TIME") ?? "") != "" { std.sys.Stdio.eprintln("ms: seek ${spent[0] / 1000000}, draw ${spent[1] / 1000000}, report ${spent[2] / 1000000}, layout ${spent[3] / 1000000}, contrast ${spent[4] / 1000000}, moments ${moments.split("\n").len()}") }
+    s.page.call("__kilat.sounds()", "sounds")
+    let list: Vec<Found> = []
+    add_found(mut list, found_in(mut s.page))
+    for x in s.page.sound.1.split(", ") { if x.trim() != "" { add_found(mut list, "sound effect\t${x.trim()}\tsound differs\t1\t") } }
+    let wrong: Vec<str> = []
+    for x in s.page.wrong { wrong.push(json_text(x)) }
+    let told = look(mut s, "report({unsupported:${found_list(list)},wrong:[${std.text.join(wrong, ",")}]})")?
+    let ok = told.starts_with("{\n  \"ok\": true")
+    if o.json { say(told); return ok }
+    for f in list { if f.bad() || o.lint { say(f.told()) } }
+    let lines = look(mut s, "lines()")?
+    if lines != "" { say(lines) }
+    say(if ok { "ok" } else { "not ok" })
+    ok
+}
+/// Asks the script of `check` or `snapshot` for something. What it throws with `usage:` is the fault of the order.
+fn look(mut s: Stage, what: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, kilat.js.Vm, kilat.media.Pipe, kilat.gl.Gl } fails { Wrong } {
+    s.page.gave = ""
+    if s.page.run("__look.$what", "check") is .Some(e) { let i = std.text.find(e, "usage: ") ?? e.len(); fail if i < e.len() { Wrong { title: "Invalid option", hint: e[i + 7..].clone() } } else { Wrong { title: "Check failed", hint: e.clone() } } }
+    s.page.gave.clone()
+}
+/// A number for a picture, and whether it has one color.
+fn sum_of(px: Vec<u8>) -> (u64, bool) {
+    let h: u64 = 1469598103934665603
+    let flat = true
+    let i: u64 = 0
+    let apart: u32 = 0
+    while i + 3 < px.len() {
+        let v = px[i].to_u64() | (px[i + 1].to_u64() << 8) | (px[i + 2].to_u64() << 16)
+        h = (h ^ v).wrapping_mul(1099511628211)
+        if flat && (far(px[i], px[0]) || far(px[i + 1], px[1]) || far(px[i + 2], px[2])) { apart += 1; if apart >= 16 { flat = false } }
+        i += 4
+    }
+    (h, flat)
+}
+fn far(a: u8, b: u8) -> bool { (if a > b { a - b } else { b - a }) > 24 }
+/// The middle value of the pixels at `x y x y ...`.
+fn ground_of(px: Vec<u8>, w: u64, points: str) -> str {
+    if points == "" { return "" }
+    let v: Vec<u64> = []
+    for x in points.split(" ") { v.push(std.text.parse_u64(x) ?? 0) }
+    let out: Vec<str> = []
+    for c in 0..3u64 {
+        let seen: Vec<u32> = []
+        for _ in 0..256u32 { seen.push(0) }
+        let n: u64 = 0
+        let i: u64 = 0
+        while i + 1 < v.len() { let at = (v[i + 1] * w + v[i]) * 4 + c; if at < px.len() { seen[px[at].to_u64()] += 1; n += 1 }; i += 2 }
+        let k: u64 = 0
+        let sum: u64 = 0
+        for z in 0..256u64 { sum += seen[z].to_u64(); if sum > n / 2 { k = z; break } }
+        out.push("$k")
+    }
+    std.text.join(out, " ")
+}
+
+test "one color, or not" {
+    let px: Vec<u8> = []
+    for _ in 0..100u32 { px.push(10); px.push(20); px.push(30); px.push(255) }
+    assert sum_of(px).1
+    for i in 0..20u64 { px[i * 4] = 200 }
+    assert !sum_of(px).1
+    assert ground_of(px, 10, "0 9 1 9 2 9") == "10 20 30"
+}

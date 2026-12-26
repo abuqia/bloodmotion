@@ -1,0 +1,24 @@
+<!doctype html><html><!-- at 0.3 --><head><meta charset="utf-8"><title>What keeps the fraction of a pixel a box stands at, and what drops it</title><style>
+@font-face{font-family:Mono;src:url(jetbrains-mono.woff2)}
+body{margin:0;background:#fff}#r{position:relative;width:640px;height:800px;font:16.6px/1 Mono}
+i{position:absolute;box-sizing:border-box;display:flex;align-items:center;justify-content:center;width:70.3px;height:34.56px;font-style:normal;border-radius:20px;box-shadow:inset 0 0 0 2px #06c}
+.k0{will-change:transform;transform:translate(3px,2px)}
+.k1{animation:k1 1s infinite}@keyframes k1{0%,60%{transform:none}100%{transform:translateY(9px)}}
+.k2{animation:k2 1s infinite}@keyframes k2{0%,60%{transform:translateY(4px)}100%{transform:scale(2)}}
+.k3{animation:k3 1s infinite}@keyframes k3{0%,60%{transform:rotate(0deg)}100%{transform:rotate(9deg)}}
+.k4{animation:k4 1s infinite}@keyframes k4{0%,60%{translate:0 4px}100%{translate:0 0}}
+.k5{animation:k5 1s infinite}@keyframes k5{0%,60%{scale:1}100%{scale:2}}
+.k6{will-change:opacity}
+.k7{animation:k7 1s infinite}@keyframes k7{0%,60%{transform:translateY(4px) scale(1)}100%{transform:none}}
+.k8{will-change:translate}
+.k9{backface-visibility:hidden}
+.k10{transform:translateZ(0)}
+.k11{transform:translate3d(3px,2.25px,0)}
+.k12{transform:translate(3.3px,2.25px)}
+.k13{will-change:transform;transform:translate(3.3px,2.25px)}
+.k14{animation:k14 1s infinite}@keyframes k14{0%,60%{transform:translate(3.3px,2.25px)}100%{transform:none}}
+.k15{will-change:filter}
+</style></head><body><div id="r" data-composition-id="main" data-width="640" data-height="800" data-duration="1"></div><script>
+const r = document.getElementById('r');
+for (let y = 0; y < 16; y++) for (let x = 0; x < 8; x++) { const e = document.createElement('i'); e.className = 'k' + y; e.textContent = 'Hxg'; e.style.left = 6 + x * 78 + x / 8 + 'px'; e.style.top = 6 + y * 48 + x / 8 + 'px'; r.append(e); }
+</script></body></html>

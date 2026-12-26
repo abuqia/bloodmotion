@@ -1,0 +1,104 @@
+/// Blurred shadows of anything. Only the alpha of a shape makes its shadow, so eight pixels are worked on where a picture has two.
+namespace kilat.gfx
+
+/// The alpha of an area, one byte for a pixel, without gaps.
+struct Film { at: Area, a: Vec<u8> }
+
+/// Blocks of eight columns or rows handed to one core at a time.
+priv const BLOCKS: u64 = 4
+
+fn Surf.film(s: Surf) -> Film needs { std.tasks.Tasks } {
+    let a: Vec<u8> = Vec.zeroed_u8(s.at.w() * s.at.h())
+    let px = s.px.view_of()
+    let to = a.view_of_mut()
+    if !s.at.empty() {
+        std.tasks.par_for_chunks_mut(mut to, s.at.w() * 16, |i: u64, mut o: [u8]| -> () {
+            let from = i * s.at.w() * 16
+            let k: u64 = 0
+            while k + 8 <= o.len() { bytes8(std.simd.u32x8.load(px, (from + k) * 4) >> w32(24), mut o, k); k += 8 }
+            while k < o.len() { o[k] = px[(from + k) * 4 + 3]; k += 1 }
+        })
+    }
+    Film { at: s.at, a }
+}
+
+/// Eight lanes from rows `gap` bytes apart. Past `n` rows the last one is read again.
+@inline(always) fn lanes8(s: [u8], at: u64, gap: u64, n: u64) -> simd<u32, 8> {
+    if n == 8 { return std.simd.u32x8.from_array([s[at].to_u32(), s[at + gap].to_u32(), s[at + gap * 2].to_u32(), s[at + gap * 3].to_u32(), s[at + gap * 4].to_u32(), s[at + gap * 5].to_u32(), s[at + gap * 6].to_u32(), s[at + gap * 7].to_u32()]) }
+    let v: [u32; 8] = [0; 8]
+    for i in 0..n { v[i] = s[at + gap * i].to_u32() }
+    std.simd.u32x8.from_array(v)
+}
+/// Samples along eight lines: `n` of them, `step` bytes apart from `at`. The lines follow each other `next` bytes apart.
+@derive(Copy)
+struct Along { at: u64, step: u64, next: u64, n: i64 }
+/// Runs eight lines at once. The averages come out in rows of eight.
+@overflow(wrap) fn Boxes.run8(b: Boxes, s: [u8], from: Along, lanes: u64, lead: i64, n: i64, mut o: [u8], to: u64, mut ring: [u8]) {
+    let (sums, wheel) = b.start(32, mut ring)
+    let reach = b.reach.to_i64()
+    let t = std.num.max(lead, -reach)
+    let stop = std.num.min(n + reach, lead + from.n + reach * 2)
+    while t < stop {
+        let i = t - lead
+        let v = if i < 0 || i >= from.n { w32(0) } else if from.next == 1 && lanes == 8 { load2(s, from.at + i.to_u64() * from.step, 4) } else { lanes8(s, from.at + i.to_u64() * from.step, from.next, lanes) }
+        let sum = sums.next(b.tent, wheel, 0, v, mut ring)
+        wheel.step()
+        if t >= reach { bytes8(b.share(sum), mut o, to + (t - reach).to_u64() * 8) }
+        t += 1
+    }
+}
+/// Blurs along rows (`across`) or columns into `want`. The result is blocks of eight lines, a row of eight for each place along them.
+fn Film.smear(f: Film, b: Boxes, across: bool, want: Area) -> Vec<u8> needs { std.tasks.Tasks } {
+    let lines = if across { want.h() } else { want.w() }
+    let n = if across { want.w() } else { want.h() }
+    let out: Vec<u8> = Vec.zeroed_u8((lines + 7) / 8 * n * 8)
+    let wide = f.at.w()
+    let lead = (if across { f.at.x0 - want.x0 } else { f.at.y0 - want.y0 }).to_i64()
+    let first = if across { (want.y0 - f.at.y0).to_u64() * wide } else { (want.x0 - f.at.x0).to_u64() }
+    let long = (if across { f.at.w() } else { f.at.h() }).to_i64()
+    let o = out.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut o, n * 8 * BLOCKS, |i: u64, mut d: [u8]| -> () {
+        let ring = b.ring(32)
+        let r = ring.view_of_mut()
+        for j in 0..d.len() / (n * 8) {
+            let k = (i * BLOCKS + j) * 8
+            let from = if across { Along { at: first + k * wide, step: 1, next: wide, n: long } } else { Along { at: first + k, step: wide, next: 1, n: long } }
+            b.run8(f.a, from, std.num.min(8, lines - k), lead, n.to_i64(), mut d, j * n * 8, mut r)
+        }
+    })
+    out
+}
+/// Puts blocks of eight rows (`across`) or columns back in order.
+fn film_of(px: [u8], at: Area, across: bool) -> Film needs { std.tasks.Tasks } {
+    let (w, h) = (at.w(), at.h())
+    let a: Vec<u8> = Vec.zeroed_u8(w * h)
+    let to = a.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut to, w * 8, |i: u64, mut o: [u8]| -> () {
+        for y in 0..o.len() / w {
+            if across { for x in 0..w { o[y * w + x] = px[i * w * 8 + x * 8 + y] } } else {
+                let x: u64 = 0
+                while x + 8 <= w { std.bytes.store_u64_le_slice(mut o, y * w + x, std.bytes.load_u64_le(px, x * h + (i * 8 + y) * 8)); x += 8 }
+                while x < w { o[y * w + x] = px[x / 8 * h * 8 + (i * 8 + y) * 8 + x % 8]; x += 1 }
+            }
+        }
+    })
+    Film { at, a }
+}
+/// The same steps as `Surf.blur`.
+fn Film.blur(f: Film, sx: f32, sy: f32, want: Area) -> Film needs { std.tasks.Tasks } {
+    let bx = Boxes.of(sx)
+    let by = Boxes.of(sy)
+    let to = eights(f.at.grow(bx.reach, by.reach).meet(want))
+    if to.empty() { return Film { at: NOWHERE, a: [] } }
+    if bx.window <= 1 { return if by.window <= 1 { f.clone() } else { f.blur_down(by, to) } }
+    let part = f.at.meet(Area { y0: to.y0 - by.reach, y1: to.y1 + by.reach, ..f.at })
+    let at = Area { x0: to.x0, y0: part.y0, x1: to.x1, y1: part.y1 }
+    if at.empty() { return Film { at: NOWHERE, a: [] } }
+    let across = film_of(f.smear(bx, true, at), at, true)
+    if by.window <= 1 { across } else { across.blur_down(by, to) }
+}
+fn Film.blur_down(f: Film, b: Boxes, to: Area) -> Film needs { std.tasks.Tasks } {
+    let part = Area { x0: std.num.max(to.x0, f.at.x0), y0: to.y0, x1: std.num.min(to.x1, f.at.x1), y1: to.y1 }
+    if part.empty() { return Film { at: NOWHERE, a: [] } }
+    film_of(f.smear(b, false, part), part, false)
+}

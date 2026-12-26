@@ -1,0 +1,26 @@
+<!doctype html>
+<html data-composition-variables='[{"id":"word","type":"string","label":"Word","default":"Halo"},{"id":"tint","type":"color","label":"Tint","default":"#e0452c"},{"id":"size","type":"number","label":"Size","default":44},{"id":"side","type":"enum","label":"Side","default":"left","options":[{"value":"left","label":"Left"},{"value":"right","label":"Right"}]}]'>
+<!-- A small page for tests/export: a white ground that has to vanish in formats with alpha, soft edges, half-transparent things, and variables. -->
+<head><meta charset="utf-8"><style>
+html, body { margin: 0; background: #fff; }
+#root { position: relative; width: 320px; height: 180px; overflow: hidden; }
+#root div { position: absolute; }
+.disc { left: 24px; top: 40px; width: 100px; height: 100px; border-radius: 50%; background: radial-gradient(circle at 35% 35%, #ffd9a0, var(--tint) 70%); }
+.glass { left: 90px; top: 64px; width: 150px; height: 84px; border-radius: 14px; background: rgba(30, 90, 220, .5); box-shadow: 0 8px 18px rgba(0, 0, 0, .35); }
+.word { left: 150px; top: 14px; font: 700 44px Inter, sans-serif; color: #12304a; }
+.fade { right: 10px; bottom: 10px; width: 60px; height: 30px; background: linear-gradient(90deg, rgba(20, 160, 90, 0), rgb(20, 160, 90)); }
+</style></head>
+<body><div id="root" data-composition-id="main" data-start="0" data-width="320" data-height="180" data-duration="0.8">
+<div class="disc"></div><div class="glass"></div><div class="word"></div><div class="fade"></div>
+</div>
+<script src="gsap.min.js"></script>
+<script>
+const v = window.__hyperframes.getVariables();
+document.querySelector('.word').textContent = v.word;
+document.querySelector('.word').style.fontSize = v.size + 'px';
+document.documentElement.style.setProperty('--tint', v.tint);
+if (v.side === 'right') document.querySelector('.disc').style.left = '196px';
+const tl = gsap.timeline({ paused: true });
+tl.to('.disc', { x: 90, duration: 0.8, ease: 'none' }, 0).to('.glass', { rotation: 24, duration: 0.8, ease: 'power1.inOut' }, 0).from('.word', { opacity: 0, y: 12, duration: 0.4 }, 0.1);
+window.__timelines = { main: tl };
+</script></body></html>

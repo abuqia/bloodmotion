@@ -1,0 +1,15 @@
+#!/bin/bash
+# look <out.png> <name:k>...: ours, Chrome and the difference x3 side by side, for picture k (0 to 3) of a production.
+. "$(dirname "$0")/env.sh"; out=$(realpath "$1"); shift; d=$(mktemp -d /tmp/bm-look-XXXXXX); trap 'rm -rf "$d"' EXIT; all=()
+for q in "$@"; do
+  n=${q%:*}; k=${q#*:}; t=$(sed 's/.*"times":\[\([^]]*\)\].*/\1/' "$REF/sx/$n.json" | cut -d, -f$((k+1)))
+  timeout 100 "${APP:-$TOP/out/bloodmotion}" "$(grep "^$n " "$REF/list.txt" | cut -d' ' -f2-)" --at "$t" --out "$d/$n-$k" > "$d/log" 2>&1 || tail -1 "$d/log"; all+=("$d/$n-$k-0.ppm" "$REF/sx/$n-r$k.png")
+done
+uv run -q --with pillow --with numpy python - "$out" "${all[@]}" <<'P'
+import sys, numpy as np; from PIL import Image
+o, a = [], sys.argv[2:]
+for i in range(0, len(a), 2):
+    x, y = [Image.open(p).convert('RGB') for p in a[i:i+2]]; e = Image.fromarray(np.clip(abs(np.asarray(x).astype(int) - np.asarray(y).astype(int)) * 3, 0, 255).astype('uint8'))
+    o += [np.asarray(q.resize((int(q.width * 620 / q.height), 620))) for q in (x, y, e)]
+Image.fromarray(np.hstack(o)).save(sys.argv[1])
+P

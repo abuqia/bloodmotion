@@ -1,0 +1,222 @@
+/// Pieces of films kept for the next time. The look of every frame is known (`Raster.look`), so a piece fits wherever the same frames
+/// follow each other again: in the same film after a change, in another row of a batch, in a copy of the page.
+namespace kilat.app
+
+/// A kept piece: what its frames show. Its file is named after all of them.
+struct Kept { name: u64, looks: Vec<kilat.gfx.Look> }
+/// The pieces that the same program made with the same settings. `index` in their folder has a record for each: how many frames, the name, the looks.
+/// `by_first` finds them by what their first frame shows, `known` has all frames.
+struct Shelf { dir: str, ext: str, kept: Vec<Kept>, by_first: Map<u64, Vec<u64>>, known: Map<u64, Vec<kilat.gfx.Look>> }
+/// A stretch of the film in one file, new or from the shelf.
+struct Part { at: u64, n: u64, kept: Option<u64> }
+
+/// Frames in the shortest piece worth taking from the shelf, unless the film ends there: every piece starts with a whole picture, and those are large.
+priv const SHORT: u64 = 12
+
+/// Where films leave their pieces. Nowhere when that is turned off.
+fn shelf_home(o: Order) -> str needs { std.sys.Env } {
+    let own = std.sys.Env.var("BLOODMOTION_CACHE") ?? ""
+    if !o.cache || own == "off" { return "" }
+    if own != "" { return own }
+    let x = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if x != "" { return "$x/bloodmotion" }
+    let h = std.sys.Env.var("HOME") ?? ""
+    if h == "" { "" } else { "$h/.cache/bloodmotion" }
+}
+/// Can pieces of this film be used in another one? Not when the settings steer the whole film, or say where whole pictures come.
+fn Order.keeps(o: Order) -> bool { !o.in_one_go() && o.key_every <= 0.0 && o.codec != "png-sequence" }
+
+/// Where the processes of a render share what ffprobe says about video files: on the shelf, or next to the film while it is made. Another ffmpeg may say something else.
+fn Order.lore(o: Order) -> str needs { std.sys.Fs } {
+    let said = std.text.from_utf8((try std.sys.Fs.read("${o.work}/shelf")).ok() ?? []) ?? ""
+    let l: Vec<str> = []
+    for x in said.split("\n") { l.push(x.clone()) }
+    if l.len() < 3 { "${o.work}/lore" } else { "${l[0]}/lore-${hex(text_key("${l[l.len() - 1]} ${kilat.media.ASKED}"))}" }
+}
+
+/// A number for a text.
+@overflow(wrap) fn text_key(s: str) -> u64 { let h: u64 = 0xcbf29ce484222325; for i in 0..s.len() { h = (h ^ s.byte(i).to_u64()) * 1099511628211; h = h ^ (h >> 29) }; h }
+@overflow(wrap) fn chain(keys: [u64]) -> u64 { let h: u64 = 0x9e3779b97f4a7c15; for k in keys { h = ((h ^ k) * 0xbf58476d1ce4e5b9).rotate_left(31) + k }; h }
+fn hex(k: u64) -> str {
+    let v: Vec<u8> = []
+    for i in 0..16u64 { let d = ((k >> ((15 - i) * 4).to_u32()) & 15).to_u8(); v.push(if d < 10 { 48 + d } else { 87 + d }) }
+    std.text.from_utf8(v) ?? ""
+}
+/// What a file is, as far as its place, size and time tell.
+fn file_facts(path: str) -> str needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)).ok() is .Some(s) { "$path ${s.len} ${s.modified.ns}" } else { "$path -" } }
+/// The programs that make the film. A piece made by others may look different.
+fn makers() -> str needs { std.sys.Fs, kilat.media.Pipe } {
+    let coder = kilat.media.output("command -v ffmpeg").trim().clone()
+    "${file_facts((try std.sys.Fs.read_link("/proc/self/exe")).ok() ?? "")}\n${file_facts((try std.sys.Fs.resolve(coder)).ok() ?? coder)}"
+}
+/// The folder for pieces of this kind.
+fn shelf_dir(home: str, makers: str, o: Order, s: Shape) -> str { "$home/${hex(text_key("$makers\n${o.encoder(s, "1")}\n${o.planar(s)} ${o.piece_name()} ${s.w} ${s.h} ${s.num} ${s.den}"))}" }
+
+fn words_of(b: [u8]) -> Vec<u64> { let v: Vec<u64> = Vec.with_capacity<u64>(b.len() / 8); let i: u64 = 0; while i + 8 <= b.len() { v.push(std.bytes.load_u64_le(b, i)); i += 8 }; v }
+fn words_of_looks(v: [kilat.gfx.Look]) -> Vec<u64> { let w: Vec<u64> = Vec.with_capacity<u64>(v.len() * 3); for x in v { w.push(x.form); w.push(x.ab); w.push(x.cd) }; w }
+fn looks_of(v: [u64]) -> Vec<kilat.gfx.Look> { let out: Vec<kilat.gfx.Look> = Vec.with_capacity<kilat.gfx.Look>(v.len() / 3); let i: u64 = 0; while i + 3 <= v.len() { out.push(kilat.gfx.Look { form: v[i], ab: v[i + 1], cd: v[i + 2] }); i += 3 }; out }
+fn bytes_of_words(v: [u64]) -> Vec<u8> { let b: Vec<u8> = Vec.with_capacity<u8>(v.len() * 8); for x in v { for k in 0..8u32 { b.push(((x >> (k * 8)) & 255).to_u8()) } }; b }
+
+fn Shelf.none() -> Shelf { Shelf { dir: "", ext: "", kept: [], by_first: Map.new(), known: Map.new() } }
+/// The shelf in a folder, as its index tells.
+fn Shelf.read(dir: str, ext: str, v: [u64]) -> Shelf {
+    let s = Shelf { dir: dir.clone(), ext: ext.clone(), ..Shelf.none() }
+    let i: u64 = 0
+    while i + 2 < v.len() && v[i] > 0 && v[i] < 100000 && i + 2 + v[i] * 3 <= v.len() {
+        s.put(Kept { name: v[i + 1], looks: looks_of(v[i + 2..i + 2 + v[i] * 3]) })
+        i += 2 + v[i] * 3
+    }
+    s
+}
+fn Shelf.put(mut s: Shelf, move k: Kept) {
+    for x in k.looks { if !s.knows(x) { let at = x.places()[0]; let list = s.known.remove(at) ?? []; list.push(x); s.known.insert(at, list) } }
+    let at = k.looks[0].places()[0]
+    let list = s.by_first.remove(at) ?? []
+    list.push(s.kept.len())
+    s.by_first.insert(at, list)
+    s.kept.push(move k)
+}
+/// Is a frame like this one on the shelf?
+fn Shelf.knows(s: Shelf, x: kilat.gfx.Look) -> bool {
+    for at in x.places() { if s.known.get_view(at) is .Some(list) { for i in 0..list.len() { if list[i].like(x) { return true } } } }
+    false
+}
+fn Shelf.file(s: Shelf, k: u64) -> str { "${s.dir}/${hex(s.kept[k].name)}.${s.ext}" }
+/// The longest kept piece that shows the frames from `at` on.
+fn Shelf.fit(s: Shelf, film: [kilat.gfx.Look], at: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let most: u64 = 0
+    for p in film[at].places() {
+        for k in s.by_first.lookup(p) ?? [] {
+            let n = s.kept[k].looks.len()
+            if n <= most || at + n > film.len() || (n < SHORT && at + n < film.len()) { continue }
+            if all_like(s.kept[k].looks, film[at..at + n]) { best = .Some(k); most = n }
+        }
+    }
+    best
+}
+fn all_like(a: [kilat.gfx.Look], b: [kilat.gfx.Look]) -> bool { for i in 0..a.len() { if !a[i].like(b[i]) { return false } }; true }
+/// Cuts a film into kept pieces wherever they fit, and into new ones of `len` frames in between.
+fn Shelf.plan(s: Shelf, film: [kilat.gfx.Look], len: u64) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let (i, open) = (0u64, 0u64)
+    while i < film.len() {
+        if s.fit(film, i) is .Some(k) {
+            cut(mut out, open, i, len, SHORT)
+            let n = s.kept[k].looks.len()
+            out.push(Part { at: i, n, kept: .Some(k) })
+            i += n
+            open = i
+        } else { i += 1 }
+    }
+    cut(mut out, open, film.len(), len, 1)
+    out
+}
+/// Adds new pieces of `len` frames for the frames `from` to `to`. A rest under `least` frames joins the piece before.
+fn cut(mut out: Vec<Part>, from: u64, to: u64, len: u64, least: u64) {
+    let i = from
+    while i < to {
+        let n = std.num.min(len, to - i)
+        if to - i - n < least { n = to - i }
+        out.push(Part { at: i, n, kept: .None })
+        i += n
+    }
+}
+/// Takes a piece from the shelf into the folder of the job. It counts as used, so that it stays.
+fn Shelf.take(s: Shelf, k: u64, to: str) -> bool needs { std.sys.Fs } {
+    let from = s.file(k)
+    if (try std.sys.Fs.set_times(from, .Omit, .Now)).ok() is .None { return false }
+    link_or_copy(from, to)
+}
+fn link_or_copy(from: str, to: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))).ok() is .Some(_) { return true }
+    (try std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions {})).ok() is .Some(_)
+}
+/// Leaves a new piece on the shelf: `from` is its file, `looks` are what its frames show, as words.
+fn Shelf.leave(s: Shelf, from: str, looks: Vec<u64>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let name = chain(looks)
+    let to = "${s.dir}/${hex(name)}.${s.ext}"
+    if !there(to) {
+        let part = "$to.${std.sys.Process.pid()}"
+        if !link_or_copy(from, part) { return }
+        std.sys.Fs.rename(part, to)?
+    }
+    let v: Vec<u64> = [looks.len() / 3, name]
+    for k in looks { v.push(k) }
+    add_to("${s.dir}/index", bytes_of_words(v))
+}
+fn add_to(path: str, b: [u8]) needs { std.sys.Fs } {
+    let .Some(f) = (try std.sys.Fs.open(path, .Append)).ok() else { return }
+    if (try std.sys.Fs.lock(f, .Exclusive)).ok() is .Some(_) { let _ = (try std.sys.Fs.write_all(f, b)).ok() }
+    let _ = (try std.sys.Fs.close(move f)).ok()
+}
+
+/// Everything a folder of pieces holds: path, size and when it was used last.
+struct Held { path: str, len: u64, used: i64 }
+/// Keeps the whole shelf below `most` bytes. What nobody used for the longest time goes first.
+fn trim_shelf(home: str, most: u64) needs { std.sys.Fs } {
+    let all: Vec<Held> = []
+    let sum: u64 = 0
+    for d in (try std.sys.Fs.list(home)).ok() ?? [] {
+        for e in (try std.sys.Fs.list("$home/${d.name}")).ok() ?? [] {
+            let path = "$home/${d.name}/${e.name}"
+            if e.name == "index" { continue }
+            if (try std.sys.Fs.stat(path)).ok() is .Some(s) { all.push(Held { path, len: s.len, used: s.modified.ns }); sum += s.len }
+        }
+    }
+    if sum <= most { return }
+    all.sort_by_key(|h: Held| -> i64 { h.used })
+    let dirs: Vec<str> = []
+    for h in all {
+        if sum <= most / 5 * 4 { break }
+        let _ = (try std.sys.Fs.remove(h.path)).ok()
+        sum -= h.len
+        let d = folder_of(h.path)
+        if !dirs.contains(d) { dirs.push(d) }
+    }
+    for d in dirs { weed(d) }
+}
+/// Writes the index of a folder again without the pieces that are gone.
+fn weed(dir: str) needs { std.sys.Fs } {
+    let have: Set<str> = Set.new()
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] { let _ = have.insert(e.name.clone()) }
+    let ext: str = ""
+    for e in have.items() { let at = (try std.text.find(e, ".")).ok() ?? 0; if at == 16 { ext = e[17..].clone() } }
+    let s = Shelf.read(dir, ext, words_of((try std.sys.Fs.read("$dir/index")).ok() ?? []))
+    if s.kept.len() == 0 { return }
+    let v: Vec<u64> = []
+    let had: Set<u64> = Set.new()
+    for k in s.kept { if have.contains("${hex(k.name)}.$ext") && had.insert(k.name) { v.push(k.looks.len()); v.push(k.name); for x in words_of_looks(k.looks) { v.push(x) } } }
+    if v.len() == 0 { let _ = (try std.sys.Fs.remove_tree(dir)).ok() } else { let _ = (try std.sys.Fs.write_atomic("$dir/index", bytes_of_words(v))).ok() }
+}
+
+fn shows(k: u64) -> kilat.gfx.Look { kilat.gfx.Look { form: 7, ab: k * 70000, cd: k * 90000 } }
+fn laid_out(v: Vec<Part>) -> str { let t: str = ""; for p in v { t.push("${p.at}+${p.n}${if p.kept is .Some(_) { "k" } else { "" }} ") }; t }
+test "a film is cut into kept pieces where they fit" {
+    let film: Vec<kilat.gfx.Look> = []
+    for i in 0..200u64 { film.push(shows(1000 + i)) }
+    let s = Shelf.none()
+    for at in [0u64, 60, 120, 180] { let n = std.num.min(60u64, 200 - at); s.put(Kept { name: at + 1, looks: film[at..at + n].to_vec() }) }
+    // Nothing changed, and nothing known.
+    assert laid_out(s.plan(film, 60)) == "0+60k 60+60k 120+60k 180+20k "
+    assert laid_out(Shelf.none().plan(film, 60)) == "0+60 60+60 120+60 180+20 "
+    // Nearly the same is the same.
+    let shaky = film.clone()
+    for i in 0..200u64 { shaky[i].cd += 300 }
+    assert laid_out(s.plan(shaky, 60)) == "0+60k 60+60k 120+60k 180+20k "
+    // A change in the second piece draws that piece again, with the same borders as in a film made from nothing.
+    let changed = film.clone()
+    for i in 70..95u64 { changed[i] = shows(5) }
+    assert laid_out(s.plan(changed, 60)) == "0+60k 60+60 120+60k 180+20k "
+    // Fifteen frames more in the middle: what follows them still fits.
+    let longer: Vec<kilat.gfx.Look> = film[0..100].to_vec()
+    for i in 0..15u64 { longer.push(shows(7 + i)) }
+    for i in 100..200u64 { longer.push(film[i]) }
+    assert laid_out(s.plan(longer, 60)) == "0+60k 60+60 120+15 135+60k 195+20k "
+    let index: Vec<u64> = []
+    for k in s.kept { index.push(k.looks.len()); index.push(k.name); for x in words_of_looks(k.looks) { index.push(x) } }
+    index.push(9); index.push(9)
+    let again = Shelf.read("", "", words_of(bytes_of_words(index)))
+    assert laid_out(again.plan(film, 60)) == "0+60k 60+60k 120+60k 180+20k "
+}
+test "numbers as text" { assert hex(0x0123456789abcdef) == "0123456789abcdef"; assert text_key("a") != text_key("b"); assert chain([1, 2]) != chain([2, 1]) }

@@ -1,0 +1,12 @@
+<!doctype html><html><!-- at 0.3 --><head><meta charset="utf-8"><title>Boxes at fractions of a pixel whose animation stands still for now</title><style>
+@font-face{font-family:Mono;src:url(jetbrains-mono.woff2)}
+body{margin:0;background:#fff}#r{position:relative;width:640px;height:330px;font:16.6px/1 Mono}
+i{position:absolute;box-sizing:border-box;display:flex;align-items:center;justify-content:center;width:70.3px;height:34.56px;font-style:normal;border-radius:20px;box-shadow:inset 0 0 0 2px #06c}
+.a,.b{animation:s 1s infinite}.b{overflow:hidden}.c{animation:u 1s infinite}.d{animation:o 1s infinite}.e{animation:p 1s infinite}.f{animation:n 1s infinite}
+.g{will-change:transform}
+@keyframes s{0%,63%{transform:none}65%{transform:scale(1.04)}70%,100%{transform:none}}@keyframes u{0%,63%{transform:scale(1)}65%{transform:scale(1.04)}70%,100%{transform:none}}
+@keyframes o{0%,60%{opacity:1}100%{opacity:0}}@keyframes p{0%,60%{clip-path:inset(0 0 0 0)}100%{clip-path:inset(0 100% 0 0)}}@keyframes n{0%,60%{transform:translateY(4px)}100%{transform:none}}
+</style></head><body><div id="r" data-composition-id="main" data-width="640" data-height="330" data-duration="1"></div><script>
+const r = document.getElementById('r');
+['a', 'b', 'c', 'd', 'e', 'f', 'g'].forEach((c, y) => { for (let x = 0; x < 8; x++) { const e = document.createElement('i'); e.className = c; e.textContent = 'Hxg'; e.style.left = 6 + x * 78 + x / 8 + 'px'; e.style.top = 6 + y * 46 + x / 8 + 'px'; r.append(e); } });
+</script></body></html>

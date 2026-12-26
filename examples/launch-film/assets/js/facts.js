@@ -1,0 +1,2 @@
+// Measured on this film. change: tools/change.sh on the machine of the race (new frames, seconds of the fastest second render, the seconds of film that differ). pairs: tools/pairs.sh, SSIM against Chrome, cut after four digits.
+window.FACTS = { cores: 8, change: { frames: 300, seconds: 8.5, cells: [39, 40, 41, 42, 43] }, pairs: [[157, .9991], [765, .9994], [873, .9994], [1020, .9998], [1173, .9999], [1278, .9999], [1392, .9997], [1536, .9998]] };

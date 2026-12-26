@@ -1,0 +1,34 @@
+<html><body style="margin:0"><div data-composition-id="main" data-start="0" data-duration="1" data-width="720" data-height="480" style="position:absolute;left:0;top:0;width:720px;height:480px;overflow:hidden;background:#fff">
+<style>#g>svg{position:absolute;width:120px;height:120px} #g path,#g line,#g polyline,#g polygon{fill:none;stroke:#234;stroke-width:3}</style>
+<svg width="0" height="0" style="position:absolute"><defs>
+<marker id="a" markerWidth="6" markerHeight="6" refX="3" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" style="fill:red;stroke:none"/></marker>
+<marker id="b" markerWidth="4" markerHeight="4" refX="2" refY="2"><circle cx="2" cy="2" r="2" fill="#06f"/></marker>
+<marker id="c" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" style="fill:context-stroke;stroke:none"/></marker>
+<marker id="d" markerUnits="userSpaceOnUse" markerWidth="20" markerHeight="14" refX="10" refY="7" orient="30"><rect width="30" height="30" fill="#0a5" opacity=".6"/></marker>
+<marker id="e" viewBox="-5 -5 10 10" markerWidth="8" markerHeight="4" preserveAspectRatio="none" orient="auto" overflow="visible"><circle r="7" style="fill:context-fill;stroke:context-stroke;stroke-width:2"/></marker>
+<linearGradient id="q"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+</defs></svg>
+<div id="g">
+<svg style="left:0;top:0"><path d="M20 90L60 30L100 80" marker-start="url(#a)" marker-mid="url(#b)" marker-end="url(#a)"/></svg>
+<svg style="left:120px;top:0"><path d="M20 90L60 30L100 80L70 100Z" marker-start="url(#a)" marker-mid="url(#a)" marker-end="url(#b)"/></svg>
+<svg style="left:240px;top:0"><path d="M20 90C20 20 60 20 60 60S100 100 100 30" marker-start="url(#c)" marker-mid="url(#a)" marker-end="url(#c)" style="stroke:#c0f"/></svg>
+<svg style="left:360px;top:0"><line x1="20" y1="100" x2="100" y2="20" marker-start="url(#c)" marker-end="url(#c)"/></svg>
+<svg style="left:480px;top:0"><polyline points="15,60 40,20 60,90 85,25 105,60" style="marker:url(#a)"/></svg>
+<svg style="left:600px;top:0"><polygon points="25,30 95,30 60,95" style="marker:url(#a)"/></svg>
+<svg style="left:0;top:120px"><path d="M20 90L60 30L100 80" marker-start="url(#d)" marker-mid="url(#d)" marker-end="url(#d)"/></svg>
+<svg style="left:120px;top:120px"><path d="M30 90L60 30L95 80" style="fill:gold;marker:url(#e)"/></svg>
+<svg style="left:240px;top:120px"><path d="M20 90L60 30L100 80" style="stroke:url(#q);stroke-width:5" marker-start="url(#c)" marker-end="url(#c)"/></svg>
+<svg style="left:360px;top:120px"><g marker-end="url(#a)" opacity=".5"><path d="M20 30H90"/><path d="M20 60H90" marker-end="none"/><path d="M20 90H90"/></g></svg>
+<svg style="left:480px;top:120px"><path d="M20 80Q60 10 100 80" opacity=".5" marker-mid="url(#a)" marker-end="url(#a)" marker-start="url(#b)" style="stroke-width:6"/></svg>
+<svg style="left:600px;top:120px"><path d="M20 60A40 40 0 1 1 90 80" marker-mid="url(#b)" marker-end="url(#a)" marker-start="url(#a)"/></svg>
+<svg style="left:0;top:240px"><path d="M20 30H50V60ZM70 30H100V60M20 80L50 100L80 80" marker-mid="url(#a)" marker-end="url(#a)" marker-start="url(#b)"/></svg>
+<svg style="left:120px;top:240px"><path d="M30 60L60 30L95 80" style="paint-order:markers;stroke-width:8;stroke:#0008;fill:#fc08" marker-start="url(#b)" marker-mid="url(#b)" marker-end="url(#b)"/></svg>
+<svg style="left:240px;top:240px"><path d="M30 60L60 30L95 80" style="paint-order:stroke markers fill;stroke-width:8;stroke:#0008;fill:#fc08" marker-start="url(#b)" marker-mid="url(#b)" marker-end="url(#b)"/></svg>
+<svg style="left:360px;top:240px" viewBox="0 0 60 60"><path transform="rotate(20 30 30)" d="M10 30H50" marker-end="url(#c)" style="stroke-width:2"/></svg>
+<svg style="left:480px;top:240px"><path d="M60 60" marker-start="url(#a)"/><path d="M20 20L20 20L70 20" marker-start="url(#a)" marker-mid="url(#a)"/><rect x="20" y="70" width="60" height="30" fill="none" stroke="#000" marker-start="url(#a)"/></svg>
+<svg style="left:600px;top:240px"><path d="M20 20L90 20L20 22L90 60L60 60L95 60" marker-mid="url(#a)" marker-start="url(#nothing)"/></svg>
+<svg style="left:0;top:360px"><path d="M20 60C20 60 60 20 100 60" marker-start="url(#a)" marker-end="url(#a)"/><path d="M20 90C60 50 100 90 100 90" marker-start="url(#a)" marker-end="url(#a)"/></svg>
+<svg style="left:120px;top:360px"><path d="M20 90L60 30L100 80" marker-end="url(#c)" style="stroke-width:0;fill:#ccc"/></svg>
+<svg style="left:240px;top:360px"><path d="M20 90L60 30L100 80" marker-end="url(#c)" style="stroke:none;fill:#ccc"/></svg>
+<svg style="left:360px;top:360px"><path d="M20 20h30v30h-30zh60" marker-mid="url(#a)" marker-end="url(#b)"/><path d="M20 90h60" stroke-dasharray="4 4" marker-end="url(#c)" stroke-opacity=".4"/></svg>
+</div></div></body></html>

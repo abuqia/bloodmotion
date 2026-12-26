@@ -1,0 +1,327 @@
+/// Box shadows: blurred coverage of a box, made small and stretched along its straight sides.
+namespace kilat.gfx
+
+/// A kept mask at a pixel position, with `wide` more copies of its column `cut_x` and `tall` more of its row `cut_y`.
+/// `out` covers what the mask does not, over all of `area`.
+@derive(Copy)
+struct Shade { slot: u32, x: i32, y: i32, cut_x: i32, cut_y: i32, wide: i32, tall: i32, out: bool, area: Area }
+
+/// Largest sigma Skia blurs a mask with.
+priv const SIGMA_MAX: f32 = 128.0
+
+fn Planner.shadow(mut p: Planner, rect: RRect, hole: RRect, sigma: f32, inset: bool, mat: kilat.geom.Mat, ink: Ink, key: u64, mut s: Store) {
+    let s_px = std.f32.min(sigma * std.f32.sqrt(hypot(mat.a, mat.b) * hypot(mat.c, mat.d)) / std.f32.max(std.f32.abs(mat.i), 0.0001), SIGMA_MAX)
+    let held = hole.w > 0.0 && hole.h > 0.0
+    if inset && !held { return }
+    if held {
+        // Chrome cuts at a square box by whole pixels.
+        let form = if hole.square() { p.crisp_box(hole, mat) } else { p.boxed(hole, mat) }
+        p.clip_to(form, !inset, key)
+    }
+    if !p.room().empty() { p.shade(rect, s_px, inset, if inset { round_hole(rect, hole, sigma) } else { rect }, mat, ink, key, mut s) }
+    if held { p.pop() }
+}
+/// What Chrome fills around the hole of an inset shadow: the box itself, longer where the hole moves to. Its edge is soft on top of the soft cut around it.
+fn round_hole(hole: RRect, all: RRect, sigma: f32) -> RRect {
+    let (sx, sy) = ((all.w - hole.w) * 0.5, (all.h - hole.h) * 0.5)
+    let (dx, dy) = (hole.x - all.x - sx, hole.y - all.y - sy)
+    let px = sigma * 2.0 + std.f32.max(-sx, 0.0)
+    let py = sigma * 2.0 + std.f32.max(-sy, 0.0)
+    RRect { x: all.x - px + std.f32.min(dx, 0.0), y: all.y - py + std.f32.min(dy, 0.0), w: all.w + px * 2.0 + std.f32.abs(dx), h: all.h + py * 2.0 + std.f32.abs(dy) }
+}
+fn Planner.shade(mut p: Planner, rect: RRect, sigma: f32, out: bool, around: RRect, mat: kilat.geom.Mat, ink: Ink, key: u64, mut s: Store) {
+    let bare = rect.w <= 0.0 || rect.h <= 0.0
+    if bare && !out { return }
+    if bare || sigma * 3.0 <= 1.0 {
+        let form: Form = if bare { .Whole } else { p.boxed(rect, mat) }
+        if out && !bare {
+            if on_pixels(form) && on_pixels(box_form(around, mat)) {
+                p.clip_to(form, true, key)
+                p.draw(.Whole, ink, .Over, key)
+                p.pop()
+            } else { p.draw(p.frame(around, rect, mat), ink, .Over, key) }
+        } else { p.draw(form, ink, .Over, key) }
+        return
+    }
+    // Skia blurs plain rectangles by formula. An inset one is a frame around a hole, not a rectangle.
+    let shade = if !out && rect.square() && upright(mat) && roomy(rect, sigma, mat) { p.veil(rect, sigma, mat, mut s) } else { p.soft_box(rect, sigma, mat, mut s) }
+    shade.out = out
+    if out { shade.area = p.room() }
+    p.plan.shades.push(shade)
+    p.draw(.Shade { i: p.plan.shades.len() - 1 }, ink, .Over, key)
+}
+fn on_pixels(f: Form) -> bool {
+    let .Box { x0, y0, x1, y1 } = f else { return false }
+    x0 == std.f32.floor(x0) && y0 == std.f32.floor(y0) && x1 == std.f32.floor(x1) && y1 == std.f32.floor(y1)
+}
+/// The formula needs a straight stretch between the soft edges. Skia blurs the drawn mask of anything smaller.
+fn roomy(rect: RRect, sigma: f32, mat: kilat.geom.Mat) -> bool {
+    let .Box { x0, y0, x1, y1 } = box_form(rect, mat) else { return true }
+    let pad = (ceil_px(sigma * 6.0) / 2).to_f32()
+    let w = ceil_px(x1) - floor_px(x0)
+    let h = ceil_px(y1) - floor_px(y0)
+    w * 2 >= floor_px(x1 + pad + 0.5) - floor_px(x0 - pad + 0.5) + 3 && h * 2 >= floor_px(y1 + pad + 0.5) - floor_px(y0 - pad + 0.5) + 3
+}
+fn Planner.kept_mask(mut p: Planner, key: u64, make: Make, mut s: Store) -> u32 {
+    if s.keep.find(key) is .Some(slot) { return slot }
+    let slot = s.keep.put(key, 0, 0, 0, 0, [])
+    p.jobs.push(Job { slot, make })
+    slot
+}
+
+/// A box with square corners. Its mask sits on whole pixels.
+fn Planner.veil(mut p: Planner, rect: RRect, sigma: f32, mat: kilat.geom.Mat, mut s: Store) -> Shade {
+    let .Box { x0, y0, x1, y1 } = box_form(rect, mat) else { return Shade { slot: 0, x: 0, y: 0, cut_x: 0, cut_y: 0, wide: 0, tall: 0, out: false, area: NOWHERE } }
+    let size = ceil_px(sigma * 6.0)
+    let pad = (size / 2).to_f32()
+    let at = Area { x0: floor_px(x0 - pad + 0.5), y0: floor_px(y0 - pad + 0.5), x1: floor_px(x1 + pad + 0.5), y1: floor_px(y1 + pad + 0.5) }
+    let full = size * 2 + 4
+    let wide = std.num.max(at.x1 - at.x0 - full, 0)
+    let tall = std.num.max(at.y1 - at.y0 - full, 0)
+    let w = at.x1 - at.x0 - wide
+    let h = at.y1 - at.y0 - tall
+    let slot = p.kept_mask(mixf(mix(mix(23, w.to_u32().to_u64()), h.to_u32().to_u64()), sigma), .Veil { w, h, sigma }, mut s)
+    Shade { slot, x: at.x0, y: at.y0, cut_x: size + 1, cut_y: size + 1, wide, tall, out: false, area: at }
+}
+/// Any other box. Only an upright one can be made small.
+fn Planner.soft_box(mut p: Planner, raw: RRect, sigma: f32, mat: kilat.geom.Mat, mut s: Store) -> Shade {
+    let b = raw.fit()
+    let far = far_of(sigma)
+    if !(upright(mat) && mat.a > 0.0 && mat.d > 0.0) {
+        let segs: Vec<Seg> = []
+        let list: Vec<Mono> = []
+        outline_box(b, mat, false, mut list)
+        cut_lines(list, mut segs)
+        // Only what the clip can show, and what blurs into it.
+        let at = seg_area(segs).meet(p.room().grow(far + 1, far + 1))
+        if at.empty() { return Shade { slot: p.kept_mask(26, .Shade { box: b, mat, sigma, at: Area { x0: 0, y0: 0, x1: 1, y1: 1 } }, mut s), x: 0, y: 0, cut_x: 0, cut_y: 0, wide: 0, tall: 0, out: false, area: NOWHERE } }
+        let spot = mix(mix(at.x0.to_u32().to_u64(), at.y0.to_u32().to_u64()), mix(at.x1.to_u32().to_u64(), at.y1.to_u32().to_u64()))
+        let slot = p.kept_mask(mix(mixf(mix_mat(mix_box(24, b), mat), sigma), spot), .Shade { box: b, mat, sigma, at }, mut s)
+        return Shade { slot, x: 0, y: 0, cut_x: 0, cut_y: 0, wide: 0, tall: 0, out: false, area: at.grow(far, far) }
+    }
+    let left = rough(kilat.geom.Mat.x(mat, b.x, b.y), 1024.0)
+    let top = rough(kilat.geom.Mat.y(mat, b.x, b.y), 1024.0)
+    let ix = floor_px(left)
+    let iy = floor_px(top)
+    let own = RRect {
+        x: left - ix.to_f32(), y: top - iy.to_f32(), w: rough(b.w * mat.a, 1024.0), h: rough(b.h * mat.d, 1024.0)
+        tlx: b.tlx * mat.a, tly: b.tly * mat.d, trx: b.trx * mat.a, try_: b.try_ * mat.d, brx: b.brx * mat.a, bry: b.bry * mat.d, blx: b.blx * mat.a, bly: b.bly * mat.d
+    }
+    let l = ceil_px(own.x + std.f32.max(own.tlx, own.blx)) + far + 1
+    let t = ceil_px(own.y + std.f32.max(own.tly, own.try_)) + far + 1
+    let r = ceil_px(std.f32.max(own.trx, own.brx)) + far + 2
+    let d = ceil_px(std.f32.max(own.bly, own.bry)) + far + 2
+    let wide = std.num.max(floor_px(own.x + own.w) - l - r, 0)
+    let tall = std.num.max(floor_px(own.y + own.h) - t - d, 0)
+    let whole = Area { x0: ix, y0: iy, x1: ix + ceil_px(own.x + own.w), y1: iy + ceil_px(own.y + own.h) }
+    own.w -= wide.to_f32()
+    own.h -= tall.to_f32()
+    let at = Area { x0: 0, y0: 0, x1: ceil_px(own.x + own.w), y1: ceil_px(own.y + own.h) }
+    let slot = p.kept_mask(mixf(mix_box(25, own), sigma), .Shade { box: own, mat: kilat.geom.Mat.id(), sigma, at }, mut s)
+    Shade { slot, x: ix, y: iy, cut_x: l, cut_y: t, wide, tall, out: false, area: whole.grow(far, far) }
+}
+
+/// The coverage of a shade over `at`.
+fn scan_shade(m: Kept, s: Shade, at: Area, mut c: Cover) {
+    c.reset(at)
+    let left = s.x + m.x
+    let top = s.y + m.y
+    let cut = s.x + s.cut_x
+    let right = left + m.w.to_i32() + s.wide
+    let low = top + m.h.to_i32() + s.tall
+    for y in at.y0..at.y1 {
+        c.start_row()
+        if y < top || y >= low {
+            if s.out { c.add(at.x0, at.x1, 255) }
+            continue
+        }
+        let row = s.y + s.cut_y
+        let v = if y < row { y } else if y < row + s.tall { row } else { y - s.tall }
+        let line = Line { from: (v - top).to_u64() * m.w.to_u64(), left, out: s.out }
+        if s.out { c.add(at.x0, std.num.min(left, at.x1), 255) }
+        c.lay(m.px, line, 0, y, std.num.max(left, at.x0), std.num.min(cut, at.x1))
+        if s.wide > 0 {
+            let mid = m.px[line.from + (cut - left).to_u64()].to_u32()
+            c.add(std.num.max(cut, at.x0), std.num.min(cut + s.wide, at.x1), if s.out { 255 - mid } else { mid })
+        }
+        c.lay(m.px, line, s.wide, y, std.num.max(cut + s.wide, at.x0), std.num.min(right, at.x1))
+        if s.out { c.add(std.num.max(right, at.x0), at.x1, 255) }
+    }
+}
+/// A row of a kept mask: where it starts and the column it starts at.
+@derive(Copy)
+struct Line { from: u64, left: i32, out: bool }
+/// Adds the mask bytes of columns `x0` to `x1`, taken `skip` columns further left.
+fn Cover.lay(mut c: Cover, px: [u8], l: Line, skip: i32, y: i32, x0: i32, x1: i32) {
+    if x0 >= x1 { return }
+    let from = l.from + (x0 - skip - l.left).to_u64()
+    let to = c.byte(x0, y)
+    let n = (x1 - x0).to_u64()
+    if l.out { for i in 0..n { c.mask[to + i] = 255 - px[from + i] } } else {
+        let o = c.mask.view_of_mut()
+        let _ = std.slice.copy_bytes(mut o[to..to + n], px[from..from + n])
+    }
+    c.add(x0, x1, MASK)
+}
+
+/// How far the blur of a mask reaches.
+fn far_of(sigma: f32) -> i32 { if sigma < 2.0 { gauss_weights(sigma).len().to_i32() - 1 } else { Boxes.of(sigma).reach } }
+
+fn shade_mask(box: RRect, mat: kilat.geom.Mat, sigma: f32, at: Area) -> Made {
+    let segs: Vec<Seg> = []
+    let list: Vec<Mono> = []
+    outline_box(box, mat, false, mut list)
+    cut_lines(list, mut segs)
+    let m = mask_of(segs, at)
+    let far = far_of(sigma)
+    let r = at.grow(far, far)
+    let px = if sigma < 2.0 { gauss(m.px, at.w(), at.h(), gauss_weights(sigma)) } else {
+        let b = Boxes.of(sigma)
+        let lying = soften(m.px, at.w(), at.h(), b)
+        soften(lying, at.h(), at.w() + (far * 2).to_u64(), b)
+    }
+    Made { x: r.x0, y: r.y0, w: r.w().to_u32(), h: r.h().to_u32(), px: move px }
+}
+
+/// Blurs every row and turns the picture on its side: row `y` becomes column `y`.
+fn soften(px: [u8], w: u64, h: u64, b: Boxes) -> Vec<u8> {
+    let n = w + b.reach.to_u64() * 2
+    let out: Vec<u8> = Vec.zeroed_u8(n * h + PAD)
+    let ring = b.ring(32)
+    let r = ring.view_of_mut()
+    let y: u64 = 0
+    while y < h {
+        let (sums, wheel) = b.start(32, mut r)
+        let rows = std.num.min(8, h - y)
+        for x in 0..n {
+            let v: [u32; 8] = [0; 8]
+            if x < w { for k in 0..rows { v[k] = px[(y + k) * w + x].to_u32() } }
+            let sum = sums.next(b.tent, wheel, 0, std.simd.u32x8.from_array(v), mut r)
+            wheel.step()
+            let t: [u8; 8] = [0; 8]
+            bytes8(b.share(sum), mut t, 0)
+            for k in 0..rows { out[x * h + y + k] = t[k] }
+        }
+        y += 8
+    }
+    let _ = out.truncate(n * h)
+    out
+}
+
+/// Weights of Skia's exact blur for small sigmas, in 1/65536: the middle one, then outward.
+fn gauss_weights(sigma: f32) -> Vec<u32> {
+    let v = sigma.to_f64() * sigma.to_f64()
+    let b: Vec<f64> = [bessel(v, 0), bessel(v, 1)]
+    let g: Vec<f64> = []
+    let d = std.f64.exp(v)
+    let n: u64 = 1
+    while b[n] / d > 0.01 {
+        b.push(b[n - 1] - 2.0 * n.to_f64() / v * b[n])
+        n += 1
+    }
+    let sum: f64 = b[0] / d
+    for i in 1..n { sum += 2.0 * b[i] / d }
+    let rest: f64 = 0.0
+    for i in 1..n { rest += 2.0 * b[i] / d / sum }
+    g.push(1.0 - rest)
+    for i in 1..n { g.push(b[i] / d / sum) }
+    let out: Vec<u32> = []
+    for x in g { out.push(std.f64.floor(x * 65536.0 + 0.5).to_u32()) }
+    out
+}
+/// The modified Bessel function of order 0 or 1.
+fn bessel(t: f64, order: u32) -> f64 {
+    let q = t * t / 4.0
+    let factor: f64 = if order == 0 { 1.0 } else { t / 2.0 }
+    let sum = factor
+    let k: u32 = 1
+    while factor > 0.000001 {
+        factor *= q / (k * (k + order)).to_f64()
+        sum += factor
+        k += 1
+    }
+    sum
+}
+fn gauss(px: [u8], w: u64, h: u64, weights: [u32]) -> Vec<u8> {
+    let far = weights.len() - 1
+    let tall = h + far * 2
+    let up: Vec<u8> = Vec.zeroed_u8(w * tall)
+    for y in 0..tall { for x in 0..w {
+        let sum: u32 = 128
+        for k in 0..far * 2 + 1 { if y >= k && y - k < h { sum += (px[(y - k) * w + x].to_u32() << 8) * weights[away(k, far)] >> 16 } }
+        up[y * w + x] = std.num.min(sum >> 8, 255).to_u8()
+    } }
+    let wide = w + far * 2
+    let out: Vec<u8> = Vec.zeroed_u8(wide * tall)
+    for y in 0..tall { for x in 0..wide {
+        let sum: u32 = 128
+        for k in 0..far * 2 + 1 { if x >= k && x - k < w { sum += (up[y * w + x - k].to_u32() << 8) * weights[away(k, far)] >> 16 } }
+        out[y * wide + x] = std.num.min(sum >> 8, 255).to_u8()
+    } }
+    out
+}
+fn away(k: u64, far: u64) -> u64 { if k > far { k - far } else { far - k } }
+
+/// Skia's blurred rectangle: the product of a profile across and one down.
+fn veil_mask(w: i32, h: i32, sigma: f32) -> Made {
+    let across = veil_line(w, sigma)
+    let down = veil_line(h, sigma)
+    let px: Vec<u8> = []
+    for b in down { for a in across { px.push(mul255(a, b).to_u8()) } }
+    Made { x: 0, y: 0, w: w.to_u32(), h: h.to_u32(), px: move px }
+}
+fn veil_line(w: i32, sigma: f32) -> Vec<u32> {
+    let size = ceil_px(sigma * 6.0)
+    let inner = w - size
+    let k = 1.0 / (2.0 * sigma)
+    let out: Vec<u32> = []
+    for x in 0..w {
+        if size > inner {
+            let g = 1.5 - (x.to_f32() + 0.5) * k
+            out.push((255.0 * (half_plane(g) - half_plane(g + inner.to_f32() * k))).to_u32())
+        } else {
+            let sharp = inner - ((size & ~1) - 1)
+            let o = std.num.max((size_of(x * 2 + 1 - w) - sharp) >> 1, 0)
+            out.push(if o == 0 { 255 } else { 255 - (255.0 * half_plane(((size >> 1) - o).to_f32() * k - 0.5 * k)).to_u32() })
+        }
+    }
+    out
+}
+/// The blur of a half plane at a distance of `x` double sigmas.
+fn half_plane(x: f32) -> f32 {
+    if x > 1.5 { return 0.0 }
+    if x < -1.5 { return 1.0 }
+    let x2 = x * x
+    let x3 = x2 * x
+    if x > 0.5 { return 0.5625 - (x3 / 6.0 - 3.0 * x2 * 0.25 + 1.125 * x) }
+    if x > -0.5 { return 0.5 - (0.75 * x - x3 / 3.0) }
+    0.4375 + (-x3 / 6.0 - 3.0 * x2 * 0.25 - 1.125 * x)
+}
+
+test "small blur weights sum to one" {
+    for sigma in [0.4f32, 1.0, 1.9] {
+        let g = gauss_weights(sigma)
+        let sum = g[0]
+        for i in 1..g.len() { sum += g[i] * 2 }
+        assert sum >= 65534 && sum <= 65538 && g.len() <= 5
+    }
+    assert gauss_weights(1.0).len() == 3 && gauss_weights(1.9).len() == 5
+}
+test "a soft box is even on both sides" {
+    let m = shade_mask(RRect { x: 0.0, y: 0.0, w: 9.0, h: 5.0 }, kilat.geom.Mat.id(), 2.5, Area { x0: 0, y0: 0, x1: 9, y1: 5 })
+    let n = m.px.len()
+    for i in 0..n { assert m.px[i] == m.px[n - 1 - i] }
+}
+test "a stretched shade is the shade of the longer box" {
+    let whole = shade_mask(RRect { x: 0.0, y: 0.0, w: 60.0, h: 40.0, tlx: 4.0, tly: 4.0 }, kilat.geom.Mat.id(), 2.5, Area { x0: 0, y0: 0, x1: 60, y1: 40 })
+    let part = shade_mask(RRect { x: 0.0, y: 0.0, w: 40.0, h: 40.0, tlx: 4.0, tly: 4.0 }, kilat.geom.Mat.id(), 2.5, Area { x0: 0, y0: 0, x1: 40, y1: 40 })
+    let c = Cover.new()
+    let kept = Kept { key: 0, used: 0, x: part.x, y: part.y, w: part.w, h: part.h, px: part.px.clone() }
+    let at = Area { x0: -9, y0: -9, x1: 70, y1: 50 }
+    scan_shade(kept, Shade { slot: 0, x: 0, y: 0, cut_x: 15, cut_y: 15, wide: 20, tall: 0, out: false, area: at }, at, mut c)
+    for y in whole.y..whole.y + whole.h.to_i32() { for x in whole.x..whole.x + whole.w.to_i32() { assert test_at(c, x, y) == whole.px[((y - whole.y).to_u32() * whole.w + (x - whole.x).to_u32()).to_u64()].to_u32() } }
+}
+test "the middle of a wide veil is full and its edge is half" {
+    let l = veil_line(80, 4.0)
+    assert l[40] == 255 && l[0] < 3 && l[12] > 128 && l[11] < 128 && l[79] == l[0]
+}

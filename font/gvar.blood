@@ -1,0 +1,206 @@
+namespace kilat.font
+
+/// Fills `w.sum_x` and `w.sum_y` with the deltas of a glyph's points and its four phantom points.
+/// `base` and `ends` say where the glyph starts in `p`. The sums stay empty when nothing varies.
+fn Font.vary(f: Font, coords: [i32], glyph: u64, mut p: Points, base: u64, ends: u64, mut w: Work) {
+    w.sum_x.clear()
+    w.sum_y.clear()
+    let s = f.variation_span(glyph)
+    if coords.len() == 0 || !s.has() { return }
+    let d: [u8] = f.data
+    let total = p.xs.len() - base + 4
+    let tuples = be16(d, s.at) & 0xFFF
+    if !w.spend(total * (tuples + 1)) { return }
+    clear_to(mut w.sum_x, total, 0.0)
+    clear_to(mut w.sum_y, total, 0.0)
+    let axes = f.axes.len()
+    let head = s.at + 4
+    let c = Cursor { at: s.at + be16(d, s.at + 2), end: s.at + s.len }
+    let shared: Vec<u64> = []
+    let shared_all = true
+    if be16(d, s.at) & 0x8000 != 0 { shared_all = read_points(d, mut c, total, mut shared) }
+    let at = c.at
+    for _ in 0..tuples {
+        if head + 4 > s.at + s.len { break }
+        let size = be16(d, head)
+        let index = be16(d, head + 2)
+        let k = f.tuple_scalar(coords, head + 4, index)
+        head += 4 + tuple_axes(index) * axes * 2
+        if k != 0.0 {
+            let body = Cursor { at, end: std.num.min(at + size, s.at + s.len) }
+            w.points.clear()
+            let all = if index & 0x2000 != 0 { read_points(d, mut body, total, mut w.points) } else { shared_all }
+            if index & 0x2000 == 0 { w.points.append_copy(shared) }
+            w.add_tuple(d, mut body, p, base, ends, k, all)
+        }
+        at += size
+    }
+}
+
+priv fn clear_to<T: std.Copy>(mut v: Vec<T>, n: u64, move x: T) {
+    v.clear()
+    for _ in 0..n { v.push(x) }
+}
+
+/// How many axis tuples a header carries inline: a peak, and the start and end of an intermediate region.
+priv fn tuple_axes(index: u64) -> u64 { if index & 0x8000 != 0 { 1 } else { 0 } + if index & 0x4000 != 0 { 2 } else { 0 } }
+
+fn Font.variation_span(f: Font, glyph: u64) -> Span {
+    let d: [u8] = f.data
+    let t = f.t.gvar
+    if !t.has() || glyph >= be16(d, t.at + 12) || be16(d, t.at + 4) != f.axes.len() { return Span {} }
+    let long = be16(d, t.at + 14) & 1 != 0
+    let rows = t.at + 20
+    let from = if long { be32(d, rows + glyph * 4) } else { be16(d, rows + glyph * 2) * 2 }
+    let to = if long { be32(d, rows + glyph * 4 + 4) } else { be16(d, rows + glyph * 2 + 2) * 2 }
+    let data = be32(d, t.at + 16)
+    if to < from + 4 || data + to > t.len { return Span {} }
+    Span { at: t.at + data + from, len: to - from }
+}
+
+fn Font.tuple_scalar(f: Font, coords: [i32], at: u64, index: u64) -> f32 {
+    let d: [u8] = f.data
+    let axes = coords.len()
+    let inline = index & 0x8000 != 0
+    let between = index & 0x4000 != 0
+    let shared = f.t.gvar.at + be32(d, f.t.gvar.at + 8) + (index & 0xFFF) * axes * 2
+    let peaks = if inline { at } else { shared }
+    let starts = if inline { at + axes * 2 } else { at }
+    let k: f32 = 1.0
+    for a in 0..axes {
+        let peak = si16(d, peaks + a * 2)
+        let start = if between { si16(d, starts + a * 2) } else { std.num.min(peak, 0) }
+        let end = if between { si16(d, starts + (axes + a) * 2) } else { std.num.max(peak, 0) }
+        k *= axis_scalar(coords[a], start, peak, end)
+        if k == 0.0 { return 0.0 }
+    }
+    k
+}
+
+@derive(Copy)
+struct Cursor {
+    at: u64
+    end: u64
+}
+fn Cursor.byte(mut c: Cursor, d: [u8]) -> u64 {
+    if c.at >= c.end { return 0 }
+    c.at += 1
+    be8(d, c.at - 1)
+}
+fn Cursor.word(mut c: Cursor, d: [u8]) -> u64 {
+    let hi = c.byte(d)
+    (hi << 8) | c.byte(d)
+}
+
+/// Reads packed point numbers. Answers true when the tuple covers every point.
+priv fn read_points(d: [u8], mut c: Cursor, total: u64, mut out: Vec<u64>) -> bool {
+    let count = c.byte(d)
+    if count == 0 { return true }
+    if count & 0x80 != 0 { count = ((count & 0x7F) << 8) | c.byte(d) }
+    let point: u64 = 0
+    while out.len() < count && c.at < c.end {
+        let run = c.byte(d)
+        for _ in 0..std.num.min((run & 0x7F) + 1, count - out.len()) {
+            point += if run & 0x80 != 0 { c.word(d) } else { c.byte(d) }
+            out.push(std.num.min(point, total))
+        }
+    }
+    false
+}
+
+/// Reads packed deltas for `count` points into `out` at `points`, or in order when `all`.
+priv fn read_deltas(d: [u8], mut c: Cursor, points: [u64], all: bool, mut out: Vec<f32>) {
+    let count = if all { out.len() } else { points.len() }
+    let k: u64 = 0
+    while k < count && c.at < c.end {
+        let run = c.byte(d)
+        for _ in 0..std.num.min((run & 0x3F) + 1, count - k) {
+            let v: i32 = 0
+            if run & 0x80 == 0 {
+                v = if run & 0x40 != 0 { c.word(d).to_u16().to_i16().to_i32() } else { c.byte(d).to_u8().to_i8().to_i32() }
+            }
+            let at = if all { k } else { points[k] }
+            if at < out.len() { out[at] = v.to_f32() }
+            k += 1
+        }
+    }
+}
+
+/// Adds one tuple's deltas, scaled by `k`, inferring the points it leaves out.
+fn Work.add_tuple(mut w: Work, d: [u8], mut c: Cursor, p: Points, base: u64, ends: u64, k: f32, all: bool) {
+    let total = w.sum_x.len()
+    clear_to(mut w.dx, total, 0.0)
+    clear_to(mut w.dy, total, 0.0)
+    read_deltas(d, mut c, w.points, all, mut w.dx)
+    read_deltas(d, mut c, w.points, all, mut w.dy)
+    if !all {
+        clear_to(mut w.touched, total, false)
+        for q in w.points {
+            if q < total { w.touched[q] = true }
+        }
+        let from = base
+        for e in ends..p.ends.len() {
+            infer(p.xs, w.touched, base, from, p.ends[e], mut w.dx)
+            infer(p.ys, w.touched, base, from, p.ends[e], mut w.dy)
+            from = p.ends[e]
+        }
+    }
+    for q in 0..total {
+        w.sum_x[q] += w.dx[q] * k
+        w.sum_y[q] += w.dy[q] * k
+    }
+}
+
+/// Gives the untouched points of the contour `from..end` a delta between those of their touched neighbours.
+priv fn infer(at: [f32], touched: [bool], base: u64, from: u64, end: u64, mut delta: Vec<f32>) {
+    let first = from
+    while first < end && !touched[first - base] { first += 1 }
+    if first == end { return }
+    let prev = first
+    let k = first + 1
+    while k < end {
+        if touched[k - base] {
+            infer_span(at, base, prev, k, prev + 1, k, mut delta)
+            prev = k
+        }
+        k += 1
+    }
+    infer_span(at, base, prev, first, prev + 1, end, mut delta)
+    infer_span(at, base, prev, first, from, first, mut delta)
+}
+
+/// Infers points `from..end`, which lie between the touched points `a` and `b`.
+priv fn infer_span(at: [f32], base: u64, a: u64, b: u64, from: u64, end: u64, mut delta: Vec<f32>) {
+    let low = if at[a] <= at[b] { a } else { b }
+    let high = if at[a] <= at[b] { b } else { a }
+    let d0 = delta[low - base]
+    let d1 = delta[high - base]
+    let flat = at[low] == at[high]
+    let slope = if flat { 0.0 } else { (d1 - d0) / (at[high] - at[low]) }
+    for k in from..end {
+        delta[k - base] = if flat {
+            if d0 == d1 { d0 } else { 0.0 }
+        } else if at[k] <= at[low] {
+            d0
+        } else if at[k] >= at[high] {
+            d1
+        } else {
+            d0 + (at[k] - at[low]) * slope
+        }
+    }
+}
+
+/// The advance delta of a font without HVAR, from its phantom points.
+fn Font.gvar_advance_delta(f: Font, coords: [i32], glyph: u64) -> f32 {
+    if !f.t.gvar.has() { return 0.0 }
+    let p = Points.new()
+    let w = Work.new()
+    let pen = f.load(coords, glyph, mut p, mut w, 0)
+    pen.right - pen.left - f.plain_advance(glyph).to_f32()
+}
+
+test "untouched points follow their neighbours" {
+    let delta: Vec<f32> = [10.0, 0.0, 20.0, 0.0]
+    infer([0.0, 50.0, 100.0, 200.0], [true, false, true, false], 0, 0, 4, mut delta)
+    assert delta == [10.0, 15.0, 20.0, 20.0]
+}

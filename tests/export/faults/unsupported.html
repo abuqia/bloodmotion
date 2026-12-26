@@ -1,0 +1,17 @@
+<!doctype html>
+<!-- Things the engine cannot do. The findings of `check` stand in ../unsupported.txt. When your feature works, take it out of there. -->
+<html><head><meta charset="utf-8"><style>
+html, body { margin: 0; background: #fff; }
+#root { position: relative; width: 480px; height: 270px; overflow: hidden; font: 16px Inter, sans-serif; }
+.a { writing-mode: vertical-rl; }
+.d { cursor: pointer; user-select: none; will-change: transform; }
+.e { font-family: "Nobody Has This", sans-serif; }
+.f { border-image: linear-gradient(red, blue) 4; border: 4px solid; }
+@font-palette-values --x { font-family: "Nobody Has This"; base-palette: 1; }
+</style></head>
+<body><div id="root" data-composition-id="main" data-start="0" data-width="480" data-height="270" data-duration="0.2" data-no-timeline>
+<div class="a">Down</div><div class="d">Harmless</div><div class="e">Font</div><div class="f">Frame</div>
+<img src="not-there.png" width="20" height="20">
+<meter value="0.5"></meter>
+</div>
+</body></html>

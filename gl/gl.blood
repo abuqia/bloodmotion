@@ -1,0 +1,39 @@
+namespace kilat.gl
+
+pub extern service Gl {
+    fn make(id: u32, w: i32, h: i32, flags: i32) -> i32 = "kgl_make"
+    fn drop(id: u32) = "kgl_drop"
+    fn calls_len() -> u64 = "kgl_calls_len"
+    fn calls_copy(mut out: [u8]) = "kgl_calls_copy"
+    fn run_raw(id: u32, calls: [u8], picture: [u8], pw: i32, ph: i32) -> u64 = "kgl_run"
+    fn reply_copy(mut out: [u8]) = "kgl_reply_copy"
+    fn fresh_raw(id: u32) -> i32 = "kgl_fresh"
+    fn read_raw(id: u32, mut out: [u8]) = "kgl_read"
+    fn end(id: u32) = "kgl_end"
+    fn splits_raw() -> i32 = "kgl_splits"
+}
+
+/// Gives canvas `id` a drawing buffer of w x h, or the one it has a new size. False when this machine cannot draw WebGL.
+/// `flags`: 1 alpha, 2 depth, 4 stencil, 8 antialias, 16 premultiplied alpha, 32 keep the drawing buffer, 64 WebGL 2.
+pub fn make(id: u32, w: u32, h: u32, flags: u32) -> bool needs { Gl } { Gl.make(id, w.to_i32(), h.to_i32(), flags.to_i32()) == 1 }
+pub fn drop(id: u32) needs { Gl } { Gl.drop(id) }
+/// The names of the calls a buffer can hold, for webgl.js.
+pub fn calls() -> str needs { Gl } {
+    let buf: Vec<u8> = Vec.filled<u8>(Gl.calls_len(), 0)
+    Gl.calls_copy(mut buf)
+    std.text.from_utf8(buf) ?? ""
+}
+/// Runs a buffer of calls. `picture` is what an upload in it shows, premultiplied RGBA. Gives back what the last call asked for.
+pub fn run(id: u32, calls: [u8], picture: [u8], pw: u32, ph: u32) -> Vec<u8> needs { Gl } {
+    let buf: Vec<u8> = Vec.filled<u8>(Gl.run_raw(id, calls, picture, pw.to_i32(), ph.to_i32()), 0)
+    Gl.reply_copy(mut buf)
+    buf
+}
+/// Whether the page has drawn something since the last `read`.
+pub fn fresh(id: u32) -> bool needs { Gl } { Gl.fresh_raw(id) == 1 }
+/// The drawing buffer as premultiplied RGBA, top row first. `out` holds w * h * 4 bytes.
+pub fn read(id: u32, mut out: Vec<u8>) needs { Gl } { Gl.read_raw(id, mut out) }
+/// Tells that the frame is over, which empties a drawing buffer that is not kept.
+pub fn end(id: u32) needs { Gl } { Gl.end(id) }
+/// Whether WebGL goes on working in the copies of a process that splits.
+pub fn splits() -> bool needs { Gl } { Gl.splits_raw() == 1 }

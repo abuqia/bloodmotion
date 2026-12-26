@@ -1,0 +1,196 @@
+namespace kilat.dom
+
+/// A piece of content that no column break may cut: a line, a picture, a box that keeps together. `must` starts a new column, `free` says a break may come before it.
+@derive(Copy)
+priv struct Morsel { top: f32, end: f32, must: bool, free: bool, wide: bool }
+/// From flow height `from` on, content moves by (dx, dy).
+@derive(Copy)
+priv struct Move { from: f32, dx: f32, dy: f32 }
+
+/// The number of columns and how wide each is.
+priv fn column_size(st: Style, w: f32) -> (u64, f32, f32) {
+    let gap = if st.gap_x == (Len {}) { st.inh.size } else { lu(st.gap_x.of(w)) }
+    let n = std.num.max(1, st.columns.to_u64())
+    if st.column_w > 0.0 {
+        let fits = std.num.max(1, std.f32.floor((w + gap) / (st.column_w + gap)).to_u64())
+        n = if st.columns > 0 { std.num.min(n, fits) } else { fits }
+    }
+    (n, most(0.0, lu((w - gap * (n - 1).to_f32()) / n.to_f32())), gap)
+}
+
+/// Lays text out in columns: first as one tall strip, then cut and set side by side.
+pub fn Layout.columns(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32, w: f32, h: f32) -> f32 {
+    let i = b.to_u64()
+    let st = s[l.boxes[i].style.to_u64()]
+    let (n, cw, gap) = column_size(st, w)
+    let strip = if l.boxes[i].inline_ctx { let r = l.line_run(s, f, b, cw, OPEN, false); r.1 } else { l.stack(s, f, b, cw, OPEN) }
+    let top = edges(l.boxes[i], 0)
+    let list: Vec<Morsel> = []
+    l.chunks(s, b, 0.0, mut list)
+    if list.len() == 0 { return strip }
+    // The margin above the first box counts for the height of the first column.
+    if !list[0].wide { list[0].top = least(list[0].top, top) }
+    // A box that spans all columns takes the full width between two runs of columns.
+    let k = l.boxes[i].first
+    let spans: Vec<(f32, f32)> = []
+    while k != NONE {
+        let q = k.to_u64()
+        if !l.boxes[q].out && l.boxes[q].kind == .Block && s[l.boxes[q].style.to_u64()].span_all {
+            let old = l.boxes[q].h
+            l.put(s, f, k, w, OPEN, OPEN, OPEN)
+            spans.push((l.boxes[q].y, l.boxes[q].h - old))
+        }
+        k = l.boxes[q].next
+    }
+    let moves: Vec<Move> = []
+    let y = top
+    let at: u64 = 0
+    let rims: Vec<Rimline> = []
+    while at < list.len() {
+        if list[at].wide {
+            let grown: f32 = 0.0
+            for p in spans { if std.f32.abs(p.0 - list[at].top) < 0.01 { grown = p.1 } }
+            moves.push(Move { from: list[at].top, dx: 0.0, dy: y - list[at].top })
+            y += list[at].end - list[at].top + grown
+            if at + 1 < list.len() { y += list[at + 1].top - list[at].end }
+            at += 1
+            continue
+        }
+        let end = at
+        while end < list.len() && !list[end].wide { end += 1 }
+        let run = list.slice(at, end)
+        let limit = if is_open(h) { OPEN } else { h - (y - top) }
+        let tall = if !is_open(limit) && st.fill_first { limit } else { balance(run, n, limit) }
+        let cuts = cut_at(run, tall)
+        for c in 0..cuts.len() {
+            let x = if st.inh.rtl { w - cw - (cw + gap) * c.to_f32() } else { (cw + gap) * c.to_f32() }
+            let from = run[cuts[c]].top
+            moves.push(Move { from, dx: x, dy: y - from })
+            if c > 0 && st.rule_line > 0 && c < n {
+                let mid = if st.inh.rtl { x + cw + gap / 2.0 } else { x - gap / 2.0 }
+                rims.push(Rimline { x: edges(l.boxes[i], 3) + mid - st.rule_w / 2.0, y, w: st.rule_w, h: tall, line: st.rule_line, color: solid(st.rule_c, st.inh.color), side: 3 })
+            }
+        }
+        y += tall
+        at = end
+    }
+    l.boxes[i].rims = rims
+    l.shift_lines(b, 0.0, 0.0, 0.0, moves)
+    l.move_kids(b, 0.0, 0.0, 0.0, moves)
+    y - top
+}
+
+/// The pieces under `b`, whose own top is at `y0` in the strip.
+priv fn Layout.chunks(l: Layout, s: Vec<Style>, b: u32, y0: f32, mut out: Vec<Morsel>) {
+    let bx = l.boxes[b.to_u64()]
+    if bx.inline_ctx {
+        let n = bx.lines.len()
+        // Two lines stay together at either side of a break.
+        for k in 0..n { out.push(Morsel { top: y0 + bx.lines[k].y, end: y0 + bx.lines[k].y + bx.lines[k].h, must: false, free: k == 0 || (k >= 2 && n - k >= 2), wide: false }) }
+        return
+    }
+    let force = false
+    for k in l.kids(b) {
+        let kx = l.boxes[k.to_u64()]
+        let kst = s[kx.style.to_u64()]
+        let y = y0 + kx.y
+        let first = out.len()
+        if kst.span_all { out.push(Morsel { top: y, end: y + kx.h, must: false, free: true, wide: true }) }
+        else if kx.kind == .Block && kst.inner == .Flow && !kst.clip_x && !kst.clip_y && !kst.whole && kst.float == 0 && (kx.inline_ctx || kx.first != NONE) {
+            l.chunks(s, k, y, mut out)
+            // Edges of the box stay with its first and last piece.
+            if out.len() > first {
+                out[first].top = least(out[first].top, y)
+                let last = out.len() - 1
+                out[last].end = most(out[last].end, y + kx.h)
+            }
+        } else if kx.h > 0.0 { out.push(Morsel { top: y, end: y + kx.h, must: false, free: true, wide: false }) }
+        if out.len() > first && (kst.break_first || force) { out[first].must = true }
+        if out.len() > first { force = kst.break_last }
+    }
+}
+/// Where columns start when each is `tall`.
+priv fn cut_at(run: Vec<Morsel>, tall: f32) -> Vec<u64> {
+    let cuts: Vec<u64> = [0]
+    let free: u64 = 0
+    let k: u64 = 1
+    while k < run.len() {
+        let from = cuts[cuts.len() - 1]
+        if run[k].free { free = k }
+        if run[k].must { cuts.push(k); free = k }
+        else if run[k].end - run[from].top > tall + 0.01 {
+            let at = if free > from { free } else { k }
+            cuts.push(at)
+            free = at
+            k = at
+        }
+        k += 1
+    }
+    cuts
+}
+/// The least height that needs no more than `n` columns.
+priv fn balance(run: Vec<Morsel>, n: u64, limit: f32) -> f32 {
+    let all = run[run.len() - 1].end - run[0].top
+    let tall = all / n.to_f32()
+    for x in run { tall = most(tall, x.end - x.top) }
+    for round in 0..200u64 {
+        if !is_open(limit) && tall >= limit { return limit }
+        let cuts = cut_at(run, tall)
+        if cuts.len() <= n { break }
+        // The next height that could change a cut: the smallest that lets some column take one piece more.
+        let step: f32 = 1e9
+        for c in 1..cuts.len() {
+            if run[cuts[c]].must { continue }
+            let from = run[cuts[c - 1]].top
+            for k in cuts[c]..run.len() { let v = run[k].end - from - tall; if v > 0.01 { step = least(step, v); break } }
+        }
+        if step >= 1e9 { break }
+        tall += step
+    }
+    // The columns need no more room than the tallest of them.
+    let cuts = cut_at(run, tall)
+    let used: f32 = 0.0
+    for c in 0..cuts.len() { let last = if c + 1 < cuts.len() { cuts[c + 1] - 1 } else { run.len() - 1 }; used = most(used, run[last].end - run[cuts[c]].top) }
+    if cuts.len() <= n { used } else { tall }
+}
+priv fn move_at(moves: Vec<Move>, y: f32) -> (f32, f32) {
+    let out = (moves[0].dx, moves[0].dy)
+    for m in moves { if m.from <= y + 0.01 { out = (m.dx, m.dy) } }
+    out
+}
+/// Moves the lines of `b`, which stood at `y0` in the strip and has itself moved by (dx, dy).
+priv fn Layout.shift_lines(mut l: Layout, b: u32, y0: f32, dx: f32, dy: f32, moves: Vec<Move>) {
+    let i = b.to_u64()
+    for k in 0..l.boxes[i].lines.len() {
+        let line = l.boxes[i].lines[k]
+        let (mx, my) = move_at(moves, y0 + line.y)
+        let (ax, ay) = (mx - dx, my - dy)
+        l.boxes[i].lines[k].y += ay
+        l.boxes[i].lines[k].base += ay
+        for q in line.from.to_u64()..line.to.to_u64() {
+            l.boxes[i].frags[q].x += ax
+            l.boxes[i].frags[q].y += ay
+            l.boxes[i].frags[q].base += ay
+            let fr = l.boxes[i].frags[q]
+            if fr.kind == 1 || (fr.kind == 2 && fr.starts) { l.boxes[fr.box.to_u64()].x += ax; l.boxes[fr.box.to_u64()].y += ay }
+        }
+    }
+}
+priv fn Layout.move_kids(mut l: Layout, b: u32, y0: f32, dx: f32, dy: f32, moves: Vec<Move>) {
+    if l.boxes[b.to_u64()].inline_ctx { return }
+    let k = l.boxes[b.to_u64()].first
+    while k != NONE {
+        let n = k.to_u64()
+        let y = y0 + (if l.boxes[n].out { l.boxes[n].sy } else { l.boxes[n].y })
+        let (mx, my) = move_at(moves, y)
+        if l.boxes[n].out { l.boxes[n].sx += mx - dx; l.boxes[n].sy += my - dy }
+        else {
+            l.boxes[n].x += mx - dx
+            l.boxes[n].y += my - dy
+            l.boxes[n].done = false
+            l.shift_lines(k, y, mx, my, moves)
+            l.move_kids(k, y, mx, my, moves)
+        }
+        k = l.boxes[n].next
+    }
+}

@@ -1,0 +1,725 @@
+namespace kilat.dom
+
+@derive(Copy, Eq)
+pub enum Bk { Block, Inline, Text, Picture, Break }
+
+/// Marks a size that is not known yet.
+pub const OPEN: f32 = -1000000000.0
+pub fn is_open(v: f32) -> bool { v < -100000000.0 }
+
+/// Layout sizes sit on a 1/64 px grid, cut toward zero, as Blink stores them.
+pub fn lu(v: f32) -> f32 { if is_open(v) { v } else { std.f32.trunc(v * 64.0) / 64.0 } }
+
+/// A piece of a line. kind: 0 text, 1 an inline block or picture, 2 the box of an inline element, 3 an ellipsis.
+@derive(Copy)
+pub struct Frag {
+    pub kind: u8, pub box: u32, pub x: f32, pub y: f32, pub w: f32, pub h: f32
+    /// Glyphs from..to of the box's shaped text.
+    pub from: u32, pub to: u32
+    pub base: f32
+    /// Added to every space by `text-align: justify`.
+    pub extra: f32
+    pub starts: bool, pub ends: bool
+    /// Odd for text that runs from right to left.
+    pub level: u8 = 0
+    /// For text: the top of the line, or of the inline box around it that draws something, as seen from the baseline. That top is what Chrome sets on a whole pixel.
+    pub hung: f32 = 0.0
+    /// In `vertical-lr`: top and bottom of the line, added.
+    pub both: f32 = 0.0
+}
+@derive(Copy)
+pub struct Line { pub y: f32, pub h: f32, pub base: f32, pub from: u32, pub to: u32 }
+
+/// kind: 0 text, 1 open inline, 2 close inline, 3 atomic, 4 forced break, 5 out of flow, 6 float.
+@derive(Copy)
+pub struct Item { pub kind: u8, pub box: u32, pub brk: bool }
+
+/// Places are border boxes, relative to the border box of the nearest ancestor that is not inline.
+pub struct Bx {
+    pub node: u32
+    pub which: u8 = 0
+    pub style: u32
+    pub kind: Bk
+    /// The same text as it looks in a `::first-line`.
+    pub dressed: u32 = NONE
+    /// The `writing-mode` of a turned box, and for a box in one its style as it stands on the page.
+    pub turned: u8 = 0
+    pub real: u32 = NONE
+    pub parent: u32 = NONE
+    pub first: u32 = NONE
+    pub last: u32 = NONE
+    pub next: u32 = NONE
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub margin: [f32; 4] = [0.0; 4]
+    pub border: [f32; 4] = [0.0; 4]
+    pub padding: [f32; 4] = [0.0; 4]
+    pub text: str = ""
+    pub breaks: Vec<bool> = []
+    /// The bidi level of every byte, or nothing when all of it runs from left to right. The block that holds the lines keeps `mixed`.
+    pub levels: Vec<u8> = []
+    pub mixed: bool = false
+    pub shaped: u32 = NONE
+    pub list: u32 = NONE
+    pub dots: u32 = NONE
+    /// The hyphen for lines that break at a soft one.
+    pub hyphen: u32 = NONE
+    /// Holds lines of inline content rather than blocks.
+    pub inline_ctx: bool = false
+    pub items: Vec<Item> = []
+    pub lines: Vec<Line> = []
+    pub frags: Vec<Frag> = []
+    pub out: bool = false
+    pub sx: f32 = 0.0
+    pub sy: f32 = 0.0
+    /// `sx` is where its right edge would stand.
+    pub from_right: bool = false
+    /// First and last baseline from the top edge, or OPEN.
+    pub base: f32 = -1000000000.0
+    pub last_base: f32 = -1000000000.0
+    pub min_c: f32 = -1.0
+    pub max_c: f32 = -1.0
+    /// Natural size and ratio of a picture. 0 when it has none.
+    pub nat_w: f32 = 0.0
+    pub nat_h: f32 = 0.0
+    pub ratio: f32 = 0.0
+    /// Borders that the table around a cell has settled, and the lines the box paints for it. A `bare` box paints no border of its own.
+    pub held: Option<[f32; 4]> = .None
+    pub rims: Vec<Rimline> = []
+    pub bare: bool = false
+    pub asks: f32 = 0.0
+    /// Tracks and gaps a subgrid takes from the grid around it.
+    pub given_x: Vec<f32> = []
+    pub given_y: Vec<f32> = []
+    pub given_gx: f32 = 0.0
+    pub given_gy: f32 = 0.0
+    pub given_rows: u64 = 0
+    /// Of a grid: where its columns and its rows start and end within the padding box, and how many of each the template names.
+    pub rule_x: Vec<(f32, f32)> = []
+    pub rule_y: Vec<(f32, f32)> = []
+    pub named_n: [u64; 2] = [0; 2]
+    /// The legend of a fieldset, how much higher than its upper border the legend makes that edge, and how far below the top the frame begins.
+    pub legend: u32 = NONE
+    pub over: f32 = 0.0
+    pub sunk: f32 = 0.0
+    /// How far the small letters of a `<ruby>` column reach above the words' own line.
+    pub above: f32 = 0.0
+    /// The height the content asked for, edges included.
+    pub full_h: f32 = 0.0
+    /// The first column and row of the grid around that it covers.
+    pub given_c: u64 = 0
+    pub given_r: u64 = 0
+    priv key: [f32; 4] = [0.0; 4]
+    priv done: bool = false
+}
+
+pub struct Layout {
+    pub boxes: Vec<Bx>
+    pub root: u32
+    /// The first box of each node, or NONE.
+    pub of: Vec<u32>
+    pub vw: f32
+    pub vh: f32
+    /// Floats of the block being laid out that lines and boxes must keep clear of, and where the box at work stands among them.
+    pub floats: Vec<Afloat>
+    pub fx: f32
+    pub fy: f32
+    /// Blocks whose first letter is as high as some of their lines, and the boxes of these letters.
+    pub initials: Vec<(u32, u32)> = []
+    /// Columns of `<ruby>`: the column, the small letters and the words.
+    pub rubies: Vec<(u32, u32, u32)> = []
+    /// The page has no doctype.
+    pub quirks: bool = false
+    /// How far elements are scrolled, by node.
+    pub scrolls: Map<u32, (f32, f32)>
+}
+/// A float's margin box, seen from the block all of its neighbours share, and its shape for lines.
+pub struct Afloat { pub right: bool, pub l: f32, pub t: f32, pub r: f32, pub b: f32, pub shape: Option<Ruler>, pub gap: f32 }
+pub fn Layout.new(vw: f32, vh: f32) -> Layout { Layout { boxes: [], root: NONE, of: [], vw, vh, floats: [], fx: 0.0, fy: 0.0, scrolls: Map.new() } }
+
+/// Natural sizes by node: width, height, ratio.
+pub struct Natural { pub map: Map<u32, (f32, f32, f32)> }
+
+pub fn Layout.add(mut l: Layout, parent: u32, move b: Bx) -> u32 {
+    b.parent = parent
+    l.boxes.push(b)
+    let id = (l.boxes.len() - 1).to_u32()
+    if parent != NONE {
+        let last = l.boxes[parent.to_u64()].last
+        if last == NONE { l.boxes[parent.to_u64()].first = id } else { l.boxes[last.to_u64()].next = id }
+        l.boxes[parent.to_u64()].last = id
+    }
+    id
+}
+
+/// Makes the box tree. Anonymous boxes get a style of their own at the end of the pool.
+pub fn Layout.build(mut l: Layout, d: Doc, mut c: Cascade, nat: Natural) {
+    l.quirks = d.quirks
+    l.boxes.clear()
+    l.initials.clear()
+    l.rubies.clear()
+    l.of = Vec.filled<u32>(d.nodes.len(), NONE)
+    l.root = NONE
+    if c.of[d.html.to_u64()] == NONE { return }
+    let root = l.build_node(d, mut c, nat, d.html, NONE)
+    l.root = root
+    l.fix(mut c, root)
+}
+
+/// Builds the boxes of `n` again in the place of the old ones. The new box stays last until `swap_in` puts it where it belongs.
+pub fn Layout.rebuild(mut l: Layout, d: Doc, mut c: Cascade, nat: Natural, n: u32) -> u32 {
+    l.initials.clear()
+    l.rubies.clear()
+    let old = l.of[n.to_u64()]
+    // A node that makes no box this time must not keep the one it had.
+    let k = n
+    while k != NONE { l.of[k.to_u64()] = NONE; k = d.after(n, k, false) }
+    let fresh = l.build_node(d, mut c, nat, n, NONE)
+    l.fix(mut c, fresh)
+    l.of[n.to_u64()] = old
+    fresh
+}
+pub fn Layout.swap_in(mut l: Layout, old: u32, fresh: u32) {
+    let (o, f) = (old.to_u64(), fresh.to_u64())
+    let (parent, next, sx, sy, from_right) = (l.boxes[o].parent, l.boxes[o].next, l.boxes[o].sx, l.boxes[o].sy, l.boxes[o].from_right)
+    let x = l.boxes[f].clone()
+    x.parent = parent; x.next = next; x.sx = sx; x.sy = sy; x.from_right = from_right
+    let k = x.first
+    l.boxes[o] = x
+    while k != NONE { l.boxes[k.to_u64()].parent = old; k = l.boxes[k.to_u64()].next }
+}
+
+priv fn is_picture(tag: str) -> bool { tag == "img" || tag == "video" || tag == "canvas" || tag == "svg" || tag == "iframe" }
+
+pub fn Layout.build_node(mut l: Layout, d: Doc, mut c: Cascade, nat: Natural, n: u32, parent: u32) -> u32 {
+    let at = n.to_u64()
+    let sid = c.of[at]
+    if sid == NONE { return NONE }
+    let (shown, contents, inline, inner, place) = (c.pool[sid.to_u64()].shown, c.pool[sid.to_u64()].contents, c.pool[sid.to_u64()].inline, c.pool[sid.to_u64()].inner, c.pool[sid.to_u64()].place)
+    if !shown { return NONE }
+    let tag = d.nodes[at].tag.clone()
+    if contents { l.build_kids(d, mut c, nat, n, parent); return NONE }
+    if tag == "br" { return l.add(parent, Bx { node: n, style: sid, kind: .Break }) }
+    let out = place == .Absolute || place == .Fixed
+    if is_picture(tag) && !d.has(n, "kilat-host") {
+        if is_torn(d, nat, n) { if l.build_torn(d, mut c, n, parent, sid) is .Some(b) { l.of[at] = b; return b } }
+        let (w, h, r) = nat.map.lookup(n) ?? (0.0, 0.0, 0.0)
+        let b = l.add(parent, Bx { node: n, style: sid, kind: .Picture, out, nat_w: w, nat_h: h, ratio: r })
+        l.of[at] = b
+        if tag == "svg" { l.build_foreign(d, mut c, nat, n, b) }
+        return b
+    }
+    let turns = c.pool[sid.to_u64()].inh.mode != 0 && c.turns(d, n)
+    let kind: Bk = if inline && inner == .Flow && !out && !turns { .Inline } else { .Block }
+    let b = l.add(parent, Bx { node: n, style: sid, kind, out })
+    l.of[at] = b
+    if c.pool[sid.to_u64()].marker { l.add_marker(d, mut c, n, b, sid) }
+    l.add_pseudo(d, mut c, nat, n, b, BEFORE)
+    if !is_control(tag) || !l.control(d, mut c, n, b, sid) { l.build_kids(d, mut c, nat, n, b) }
+    l.add_pseudo(d, mut c, nat, n, b, AFTER)
+    if tag == "ruby" { l.ruby(d, mut c, b, sid) }
+    if tag == "fieldset" && kind == .Block { l.find_legend(d, c, b) }
+    if kind == .Block && c.sheet.parts { l.first_letter(d, mut c, n, b); l.first_line(d, mut c, n, b) }
+    if turns { l.turn(mut c, b, parent != NONE && (c.pool[l.boxes[parent.to_u64()].style.to_u64()].inner == .Flex || c.pool[l.boxes[parent.to_u64()].style.to_u64()].inner == .Grid)) }
+    b
+}
+
+/// The first legend in a fieldset leaves the flow and stands in the frame.
+priv fn Layout.find_legend(mut l: Layout, d: Doc, c: Cascade, b: u32) {
+    let k = l.boxes[b.to_u64()].first
+    while k != NONE {
+        let x: view Bx = l.boxes[k.to_u64()]
+        let next = x.next
+        if x.node != NONE && !x.out && (x.kind == .Block || x.kind == .Inline) && x.which == REAL && d.nodes[x.node.to_u64()].tag == "legend" && c.pool[x.style.to_u64()].float == 0 {
+            l.boxes[k.to_u64()].out = true
+            l.boxes[k.to_u64()].kind = .Block
+            l.boxes[b.to_u64()].legend = k
+            return
+        }
+        k = next
+    }
+}
+
+/// Page content inside a drawing gets boxes of its own, hung under the drawing and painted by it.
+pub fn Layout.build_foreign(mut l: Layout, d: Doc, mut c: Cascade, nat: Natural, n: u32, b: u32) {
+    let k = d.after(n, n, false)
+    while k != NONE {
+        let inside = d.nodes[k.to_u64()].tag == "foreignObject"
+        if inside && c.of[k.to_u64()] != NONE {
+            let st = c.pool[c.of[k.to_u64()].to_u64()]
+            let top = d.nodes[k.to_u64()].parent
+            while top != n && d.nodes[top.to_u64()].tag != "svg" { top = d.nodes[top.to_u64()].parent }
+            let vb = numbers(d.attr(top, "viewBox"))
+            let sized = vb.len() == 4
+            // Percentages are of the drawing's own units.
+            let w = if sized && !st.w.is_auto() { Len { px: st.w.of(vb[2]) } } else { st.w }
+            let h = if sized && !st.h.is_auto() { Len { px: st.h.of(vb[3]) } } else { st.h }
+            let own = c.own(Style { inh: st.inh.clone(), inline: false, inner: .Root, place: .Absolute, inset: [Len {}, auto(), auto(), Len {}], w, h }, c.of[k.to_u64()])
+            let q = l.add(b, Bx { node: k, style: own, kind: .Block, out: true })
+            l.of[k.to_u64()] = q
+            l.build_kids(d, mut c, nat, k, q)
+        }
+        k = d.after(n, k, inside)
+    }
+}
+
+pub fn Layout.build_kids(mut l: Layout, d: Doc, mut c: Cascade, nat: Natural, n: u32, b: u32) {
+    let k = d.nodes[n.to_u64()].first
+    // Shut details only show their first summary.
+    let shut = d.nodes[n.to_u64()].tag == "details" && !d.has(n, "open")
+    while k != NONE {
+        let x = d.nodes[k.to_u64()]
+        if shut { if x.kind == .Element && x.tag == "summary" { let _ = l.build_node(d, mut c, nat, k, b); return }; k = x.next; continue }
+        if x.kind == .Text { if x.text.len() > 0 { let _ = l.add(b, Bx { node: k, style: c.of[n.to_u64()], kind: .Text, text: x.text.clone() }) } }
+        else if x.kind == .Element { let _ = l.build_node(d, mut c, nat, k, b) }
+        k = d.nodes[k.to_u64()].next
+    }
+}
+
+pub fn Layout.add_marker(mut l: Layout, d: Doc, mut c: Cascade, n: u32, b: u32, sid: u32) {
+    let inh = c.pool[sid.to_u64()].inh.clone()
+    let bullet: u8 = match inh.list { "disc" => 2, "circle" => 3, "square" => 4, "disclosure-open" => 5, "disclosure-closed" => 6, _ => 1 }
+    let text = if bullet > 1 { count_text(0, inh.list) } else if inh.list == "none" { "" } else { let v = counter_values(d, c, n, REAL, "list-item"); marker_in(c.sheet, v[v.len() - 1], inh.list) }
+    if c.part_style(d, n, MARKER, sid) is .Some(st) {
+        inh = st.inh.clone()
+        if st.content is .Some(v) { text = content_text(d, c, n, REAL, v); bullet = 1 }
+    }
+    if text == "" { return }
+    inh.collapse = false
+    inh.wrap = false
+    inh.breaks = false
+    inh.case = 0
+    inh.indent = Len {}
+    if bullet == 1 { inh.features.push(("tnum", 1)) }
+    if inh.list_inside {
+        // Chrome sets a bullet in the text one pixel before the line, with an em after it.
+        // The triangle of a summary stands over a blank that gets its width.
+        if bullet > 4 { text = std.text.from_scalar(160) }
+        let gap = if bullet > 4 { px(inh.size * 0.4 + 1.0) } else if bullet > 1 { px(inh.size + 1.0) } else { Len {} }
+        let s = c.own(Style { inh, bullet, margin: [Len {}, gap, Len {}, if bullet > 1 { px(-1.0) } else { Len {} }] }, sid)
+        let m = l.add(b, Bx { node: NONE, style: s, kind: .Inline })
+        let _ = l.add(m, Bx { node: NONE, style: s, kind: .Text, text })
+        return
+    }
+    let s = c.own(Style { inh, inline: false, inner: .Root, place: .Absolute, bullet }, sid)
+    let m = l.add(b, Bx { node: NONE, style: s, kind: .Block, out: true })
+    let _ = l.add(m, Bx { node: NONE, style: s, kind: .Text, text })
+}
+
+pub fn Layout.add_pseudo(mut l: Layout, d: Doc, mut c: Cascade, nat: Natural, n: u32, b: u32, which: u8) {
+    let sid = if which == BEFORE { c.before[n.to_u64()] } else { c.after[n.to_u64()] }
+    if sid == NONE { return }
+    let st = c.pool[sid.to_u64()]
+    let .Some(content) = st.content else { return }
+    if !st.shown { return }
+    let out = st.place == .Absolute || st.place == .Fixed
+    let kind: Bk = if st.inline && st.inner == .Flow { .Inline } else { .Block }
+    let text = content_text(d, c, n, which, content)
+    let p = l.add(b, Bx { node: n, which, style: sid, kind, out })
+    if text.len() > 0 { let _ = l.add(p, Bx { node: n, which, style: sid, kind: .Text, text }) }
+}
+priv fn content_text(d: Doc, c: Cascade, n: u32, which: u8, s: str) -> str {
+    let out: str = ""
+    for w in pieces(s) {
+        if w.byte(0) == '"' || w.byte(0) == '\'' { out.push(css_escapes(unquote(w))) }
+        else if w.starts_with("attr(") { out.push(d.attr(n, w[5..w.len() - 1].trim())) }
+        else if w.starts_with("counter(") || w.starts_with("counters(") {
+            let p = split(w[(std.text.find(w, "(") ?? 0) + 1..w.len() - 1], ',')
+            let v = counter_values(d, c, n, which, p[0])
+            let nested = w.starts_with("counters(")
+            let at: u64 = if nested { 2 } else { 1 }
+            let how = if p.len() > at { p[at].clone() } else { "decimal" }
+            if nested { for i in 0..v.len() { if i > 0 && p.len() > 1 { out.push(css_escapes(unquote(p[1]))) }; out.push(count_in(c.sheet, v[i], how)) } }
+            else { out.push(count_in(c.sheet, v[v.len() - 1], how)) }
+        }
+        else if w == "/" { break }
+        else if w == "open-quote" { out.push("“") }
+        else if w == "close-quote" { out.push("”") }
+    }
+    out
+}
+priv fn css_escapes(s: str) -> str {
+    if !s.contains("\\") { return s.clone() }
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != '\\' { let from = i; let _ = next_char(s, mut i); out.push(s[from..i]); continue }
+        i += 1
+        let v: u32 = 0
+        let n: u64 = 0
+        while i < s.len() && n < 6 && std.text.is_ascii_hexdigit(s.byte(i)) { v = v * 16 + hex_digit(s.byte(i)); i += 1; n += 1 }
+        if n == 0 { if i < s.len() { let from = i; let _ = next_char(s, mut i); out.push(s[from..i]) } }
+        else { out.push(std.text.from_scalar(v)); if i < s.len() && s.byte(i) == ' ' { i += 1 } }
+    }
+    out
+}
+
+pub fn Layout.in_line(l: Layout, s: Vec<Style>, b: u32) -> bool {
+    let x = l.boxes[b.to_u64()]
+    match x.kind {
+        .Text | .Inline | .Break => true
+        _ => { let st = s[x.style.to_u64()]; st.inline && !x.out && st.float == 0 }
+    }
+}
+pub fn Layout.blank(l: Layout, s: Vec<Style>, b: u32) -> bool {
+    let x = l.boxes[b.to_u64()]
+    x.kind == .Text && s[x.style.to_u64()].inh.collapse && words(x.text).len() == 0
+}
+
+/// Wraps runs of inline boxes that stand between blocks, and the text children of flex and grid containers.
+pub fn Layout.fix(mut l: Layout, mut c: Cascade, b: u32) {
+    let me = b.to_u64()
+    if l.boxes[me].kind == .Text || l.boxes[me].kind == .Break { return }
+    if l.boxes[me].kind == .Picture { let q = l.boxes[me].first; while q != NONE { l.fix(mut c, q); q = l.boxes[q.to_u64()].next }; return }
+    let sid = l.boxes[me].style
+    l.wrap_cells(mut c, b)
+    let items = l.boxes[me].kind == .Block && (c.pool[sid.to_u64()].inner == .Flex || c.pool[sid.to_u64()].inner == .Grid)
+    let legend = l.boxes[me].legend
+    let blocks = legend != NONE
+    let kids: Vec<u32> = []
+    let k = l.boxes[me].first
+    while k != NONE {
+        kids.push(k)
+        if !l.in_line(c.pool, k) && !l.boxes[k.to_u64()].out && c.pool[l.boxes[k.to_u64()].style.to_u64()].float == 0 { blocks = true }
+        k = l.boxes[k.to_u64()].next
+    }
+    if items {
+        l.boxes[me].first = NONE
+        l.boxes[me].last = NONE
+        let anon: u32 = NONE
+        for x in kids {
+            let text = l.boxes[x.to_u64()].kind == .Text || l.boxes[x.to_u64()].kind == .Break
+            if text {
+                if anon == NONE && l.blank(c.pool, x) { continue }
+                if anon == NONE { anon = l.anon(mut c, b, sid) }
+                l.adopt(anon, x)
+            } else {
+                anon = NONE
+                if l.boxes[x.to_u64()].kind == .Inline { l.boxes[x.to_u64()].kind = .Block }
+                l.adopt(b, x)
+            }
+        }
+    } else if blocks {
+        if l.boxes[me].kind == .Inline { l.boxes[me].kind = .Block }
+        l.boxes[me].first = NONE
+        l.boxes[me].last = NONE
+        let anon: u32 = NONE
+        for x in kids {
+            if l.in_line(c.pool, x) {
+                if anon == NONE && l.blank(c.pool, x) { continue }
+                if anon == NONE { anon = l.anon(mut c, b, sid) }
+                l.adopt(anon, x)
+            } else if (l.boxes[x.to_u64()].out || c.pool[l.boxes[x.to_u64()].style.to_u64()].float != 0) && anon != NONE && x != legend { l.adopt(anon, x) }
+            else { anon = NONE; l.adopt(b, x) }
+        }
+    } else if l.boxes[me].kind == .Block {
+        let any = false
+        for x in kids { if l.in_line(c.pool, x) && !l.blank(c.pool, x) { any = true } }
+        l.boxes[me].inline_ctx = any
+        if !any {
+            l.boxes[me].first = NONE
+            l.boxes[me].last = NONE
+            for x in kids { if !l.in_line(c.pool, x) { l.adopt(b, x) } }
+        }
+    }
+    let at = l.boxes[me].first
+    while at != NONE { l.fix(mut c, at); at = l.boxes[at.to_u64()].next }
+}
+/// Table parts that stand outside a table get one around them, and a table with a caption a box around both.
+priv fn Layout.wrap_cells(mut l: Layout, mut c: Cascade, b: u32) {
+    let me = b.to_u64()
+    let sid = l.boxes[me].style.to_u64()
+    let table = c.pool[sid].inner == .Table && l.boxes[me].kind == .Block
+    let part = c.pool[sid].part
+    let kids: Vec<u32> = []
+    let any = false
+    let caption = NONE
+    let k = l.boxes[me].first
+    while k != NONE {
+        kids.push(k)
+        let p = if l.boxes[k.to_u64()].kind == .Text { 0u8 } else { c.pool[l.boxes[k.to_u64()].style.to_u64()].part }
+        if p == 4 { caption = k } else if p != 0 && !l.boxes[k.to_u64()].out { any = true }
+        k = l.boxes[k.to_u64()].next
+    }
+    if table && caption != NONE {
+        // The box keeps its place and margins. The table itself goes into a new box inside.
+        let st = c.pool[sid].clone()
+        let low = st.inh.caption_low
+        let outer = c.own(Style { inh: st.inh.clone(), inline: st.inline, inner: .Root, w: Len { kind: FIT_CONTENT }, margin: st.margin, place: st.place, inset: st.inset, float: st.float, align_self: st.align_self, justify_self: st.justify_self }, sid.to_u32())
+        st.margin = [Len {}; 4]
+        st.place = .Static
+        st.float = 0
+        st.inline = false
+        let own = c.own_whole(st, sid.to_u32())
+        let node = l.boxes[me].node
+        l.boxes[me].first = NONE
+        l.boxes[me].last = NONE
+        l.boxes[me].style = outer
+        if !low { l.adopt(b, caption) }
+        let inner = l.add(b, Bx { node, style: own, kind: .Block })
+        for x in kids { if x != caption { l.adopt(inner, x) } }
+        if low { l.adopt(b, caption) }
+        return
+    }
+    if !any || table || part == 1 || part == 2 || part == 5 || part == 6 { return }
+    let inh = c.pool[sid].inh.clone()
+    l.boxes[me].first = NONE
+    l.boxes[me].last = NONE
+    let box = NONE
+    for x in kids {
+        let own = l.boxes[x.to_u64()].kind != .Text && c.pool[l.boxes[x.to_u64()].style.to_u64()].part != 0
+        if own {
+            if box == NONE { let q = c.own(Style { inh: inh.clone(), inline: false, inner: .Table }, sid.to_u32()); box = l.add(b, Bx { node: NONE, style: q, kind: .Block }) }
+            l.adopt(box, x)
+        } else if box != NONE && l.blank(c.pool, x) { l.adopt(box, x) }
+        else { box = NONE; l.adopt(b, x) }
+    }
+}
+pub fn Layout.anon(mut l: Layout, mut c: Cascade, b: u32, sid: u32) -> u32 {
+    let inh = c.pool[sid.to_u64()].inh.clone()
+    let own = c.own(Style { inh, inline: false, content: .None }, sid)
+    l.add(b, Bx { node: NONE, style: own, kind: .Block })
+}
+pub fn Layout.adopt(mut l: Layout, parent: u32, b: u32) {
+    let p = parent.to_u64()
+    l.boxes[b.to_u64()].parent = parent
+    l.boxes[b.to_u64()].next = NONE
+    let last = l.boxes[p].last
+    if last == NONE { l.boxes[p].first = b } else { l.boxes[last.to_u64()].next = b }
+    l.boxes[p].last = b
+}
+
+/// Collapses white space, applies `text-transform`, shapes, and finds the break points of every inline context.
+pub fn Layout.prepare(mut l: Layout, s: Vec<Style>, mut f: Fonts, files: Files, sheet: Sheet) needs { std.sys.Fs, std.sys.Stdio } {
+    l.prepare_from(s, mut f, files, sheet, 0)
+}
+pub fn Layout.prepare_from(mut l: Layout, s: Vec<Style>, mut f: Fonts, files: Files, sheet: Sheet, from: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    for b in from..l.boxes.len() {
+        let x = l.boxes[b]
+        if x.kind != .Block || (!x.inline_ctx) { continue }
+        let st = s[x.style.to_u64()]
+        let list = f.pick(files, sheet, st.inh)
+        let dots = if st.ellipsis || st.clamp > 0 { f.shape(files, list, st.inh, "…") } else { NONE }
+        l.boxes[b].list = list
+        l.boxes[b].dots = dots
+        let items: Vec<Item> = []
+        l.flatten(s, b.to_u32(), mut items)
+        l.boxes[b].mixed = l.prepare_items(s, mut f, files, sheet, st.inh, st.plain_way, mut items)
+        l.boxes[b].hyphen = NONE
+        for it in items { if it.kind == 0 && l.boxes[it.box.to_u64()].text.contains(SOFT) { l.boxes[b].hyphen = f.shape(files, list, st.inh, if f.has_glyph(list, 0x2010) { "\u{2010}" } else { "-" }); break } }
+        l.boxes[b].items = items
+    }
+}
+
+pub fn Layout.flatten(l: Layout, s: Vec<Style>, b: u32, mut items: Vec<Item>) {
+    let k = l.boxes[b.to_u64()].first
+    while k != NONE {
+        let x = l.boxes[k.to_u64()]
+        if x.out { items.push(Item { kind: 5, box: k, brk: false }) }
+        else if x.kind != .Text && s[x.style.to_u64()].float != 0 { items.push(Item { kind: 6, box: k, brk: false }) }
+        else {
+            match x.kind {
+                .Text => items.push(Item { kind: 0, box: k, brk: false })
+                .Break => items.push(Item { kind: 4, box: k, brk: false })
+                .Inline => { items.push(Item { kind: 1, box: k, brk: false }); l.flatten(s, k, mut items); items.push(Item { kind: 2, box: k, brk: false }) }
+                _ => items.push(Item { kind: 3, box: k, brk: false })
+            }
+        }
+        k = x.next
+    }
+}
+
+/// Tabs reach to the next multiple of `tab-size`, counted from the start of the text's own line.
+priv fn Layout.set_tabs(mut l: Layout, s: Vec<Style>, mut f: Fonts, b: u32) {
+    let x: view Bx = l.boxes[b.to_u64()]
+    let t: view Inh = s[x.style.to_u64()].inh
+    if x.shaped == NONE || t.collapse { return }
+    let face = if f.lists[x.list.to_u64()].len() > 0 { f.lists[x.list.to_u64()][0].to_u64() } else { return }
+    let size = set_size(t.size)
+    let space = f.files[f.faces[face].file.to_u64()].advance_of(mut f.faces[face].inst, ' ') * size * f.faces[face].zoom
+    let stop = if t.tab_px { t.tab } else { t.tab * (space + t.letter + t.word) }
+    if stop <= 0.0 { return }
+    let list = f.shaped[x.shaped.to_u64()].list.clone()
+    let (pen, all) = (0.0f32, 0.0f32)
+    for g in mut list {
+        let c = x.text.byte(g.at.to_u64())
+        if c == '\n' { pen = 0.0; continue }
+        if c == '\t' { let more = stop - std.f32.rem_euclid(pen, stop); if more < space / 2.0 { more += stop }; g.adv = more; g.ink = NONE }
+        pen += g.adv
+        all += g.adv
+    }
+    f.shaped.push(Shaped { list, width: all })
+    l.boxes[b.to_u64()].shaped = (f.shaped.len() - 1).to_u32()
+}
+/// Whether the text before the first one of a box ends within a word. Chrome looks for it past the edges of boxes out of the flow, so `capitalize` leaves the first word there small.
+priv fn Layout.word_before(l: Layout, b: u32) -> bool {
+    let at = b
+    for _ in 0..64u64 {
+        let up = l.boxes[at.to_u64()].parent
+        if up == NONE { return false }
+        // What stands before it in the same parent, down to its last leaf.
+        let k = l.boxes[up.to_u64()].first
+        let last = NONE
+        while k != NONE && k != at && (l.boxes[at.to_u64()].node == NONE || l.boxes[k.to_u64()].node != l.boxes[at.to_u64()].node) { last = k; k = l.boxes[k.to_u64()].next }
+        if last != NONE {
+            while l.boxes[last.to_u64()].first != NONE { let q = l.boxes[last.to_u64()].first; while l.boxes[q.to_u64()].next != NONE { q = l.boxes[q.to_u64()].next }; last = q }
+            if l.boxes[last.to_u64()].kind == .Text { return ends_word(l.boxes[last.to_u64()].text) }
+            if !l.boxes[last.to_u64()].out && l.boxes[last.to_u64()].kind != .Inline { return false }
+            at = last
+            continue
+        }
+        if !l.boxes[up.to_u64()].out && l.boxes[up.to_u64()].kind != .Inline { return false }
+        at = up
+    }
+    false
+}
+
+pub fn Layout.prepare_items(mut l: Layout, s: Vec<Style>, mut f: Fonts, files: Files, sheet: Sheet, up: Inh, plain: bool, mut items: Vec<Item>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let all: str = ""
+    let starts: Vec<u64> = []
+    let space = true
+    let word_break = up.word_break
+    for it in items {
+        starts.push(all.len())
+        let b = it.box.to_u64()
+        if it.kind == 1 || it.kind == 0 {
+            let st = s[l.boxes[b].style.to_u64()]
+            if l.boxes[b].dressed != NONE {
+                let q = l.boxes[b].dressed.to_u64()
+                let sq = s[l.boxes[q].style.to_u64()]
+                let gap = space
+                let text = change_case(collapse(l.boxes[b].text, sq.inh, mut gap), sq.inh.case)
+                let list = f.pick(files, sheet, sq.inh)
+                l.boxes[q].list = list
+                l.boxes[q].text = text.clone()
+                l.boxes[q].breaks = break_points(text, Inh { word_break: sq.inh.word_break })
+                if text.len() > 0 { let sh = f.shape(files, list, sq.inh, text); l.boxes[q].shaped = sh }
+            }
+            let list = f.pick(files, sheet, st.inh)
+            l.boxes[b].list = list
+            if st.inh.sign != "" { f.ready_sign(files, list, st.inh) }
+            if st.inh.word_break != 0 { word_break = st.inh.word_break }
+            if it.kind == 0 {
+                let text = collapse(l.boxes[b].text, st.inh, mut space)
+                text = if st.inh.case == 3 && (if all.len() > 0 { ends_word(all) } else { l.word_before(it.box) }) { let open = goes_on(text); "${text[0..open]}${change_case(text[open..].clone(), 3)}" } else { change_case(text, st.inh.case) }
+                l.boxes[b].text = text.clone()
+                if text.len() > 0 { let sh = f.shape(files, list, st.inh, text); l.boxes[b].shaped = sh }
+                if st.bullet > 4 {
+                    let one = f.shaped[l.boxes[b].shaped.to_u64()].list.clone()
+                    for i in 0..one.len() { one[i].adv = if i == 0 { st.inh.size * 0.66 } else { 0.0 } }
+                    f.shaped.push(Shaped { list: one, width: st.inh.size * 0.66 })
+                    l.boxes[b].shaped = (f.shaped.len() - 1).to_u32()
+                }
+                all.push(text)
+            }
+        }
+        if it.kind == 3 { all.push(std.text.from_scalar(0xfffc)); space = false }
+        if it.kind == 4 { all.push("\n"); space = true }
+    }
+    // Elements with a direction of their own stand in the text as marks around theirs.
+    let marked = false
+    for it in items { if it.kind == 1 && s[l.boxes[it.box.to_u64()].style.to_u64()].bidi != 0 { marked = true } }
+    let plain_starts = starts.clone()
+    let spoken: str = ""
+    if marked {
+        starts.clear()
+        for i in 0..items.len() {
+            starts.push(spoken.len())
+            let b = items[i].box.to_u64()
+            let bst: view Style = s[l.boxes[b].style.to_u64()]
+            let from = plain_starts[i]
+            if items[i].kind == 1 && bst.bidi != 0 { spoken.push(std.text.from_scalar(if bst.bidi == 2 { if bst.inh.rtl { 0x202e } else { 0x202d } } else if bst.bidi == 3 { 0x2068 } else if bst.inh.rtl { 0x2067 } else { 0x2066 })) }
+            else if items[i].kind == 2 && bst.bidi != 0 { spoken.push(std.text.from_scalar(0x2069)) }
+            else { spoken.push(all[from..if i + 1 < items.len() { plain_starts[i + 1] } else { all.len() }]) }
+        }
+    }
+    let mixed = up.rtl || has_rtl(all) || (marked && has_rtl(spoken))
+    if !mixed { l.join_shapes(s, mut f, files, items, starts, all) } else {
+        let levels = bidi_levels(if marked { spoken } else { all }, up.rtl, plain)
+        for i in 0..items.len() {
+            let b = items[i].box.to_u64()
+            if items[i].kind == 3 { l.boxes[b].levels = [levels[starts[i]]] }
+            // The edges of such an element go with what is inside it.
+            if items[i].kind == 1 && s[l.boxes[b].style.to_u64()].bidi != 0 { l.boxes[b].levels = [next_level(levels[starts[i]], if s[l.boxes[b].style.to_u64()].bidi == 3 { levels[starts[i] + 3] % 2 == 1 } else { s[l.boxes[b].style.to_u64()].inh.rtl })] }
+            if items[i].kind != 0 || l.boxes[b].text.len() == 0 { continue }
+            l.boxes[b].levels = levels.slice(starts[i], starts[i] + l.boxes[b].text.len())
+            let st = s[l.boxes[b].style.to_u64()]
+            l.boxes[b].shaped = f.shape_levels(files, l.boxes[b].list, st.inh, l.boxes[b].text, l.boxes[b].levels)
+        }
+    }
+    for it in items { let b = it.box.to_u64(); if it.kind == 0 && l.boxes[b].text.contains("\t") { l.set_tabs(s, mut f, it.box) } }
+    starts = plain_starts
+    let breaks = break_points(all, Inh { word_break })
+    for i in 0..items.len() {
+        let from = starts[i]
+        items[i].brk = breaks[from]
+        if items[i].kind == 0 {
+            let b = items[i].box.to_u64()
+            let list: Vec<bool> = Vec.with_capacity<bool>(l.boxes[b].text.len() + 1)
+            for k in 0..l.boxes[b].text.len() + 1 { list.push(breaks[from + k]) }
+            l.boxes[b].breaks = list
+        }
+    }
+    mixed
+}
+
+/// Letters kern and join across inline elements that keep the same font and have no edge between them.
+priv fn Layout.join_shapes(mut l: Layout, s: Vec<Style>, mut f: Fonts, files: Files, items: Vec<Item>, starts: Vec<u64>, all: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].kind != 0 || l.boxes[items[i].box.to_u64()].text.len() == 0 { i += 1; continue }
+        let first = items[i].box.to_u64()
+        let st = s[l.boxes[first].style.to_u64()]
+        let parts: Vec<u64> = [i]
+        let k = i + 1
+        while k < items.len() {
+            let bx = l.boxes[items[k].box.to_u64()]
+            if items[k].kind == 0 {
+                if bx.text.len() > 0 {
+                    if bx.list != l.boxes[first].list || !same_letters(s[bx.style.to_u64()].inh, st.inh) { break }
+                    parts.push(k)
+                }
+            } else if items[k].kind == 1 || items[k].kind == 2 {
+                let q = s[bx.style.to_u64()]
+                let side: u64 = if items[k].kind == 1 { 3 } else { 1 }
+                if has_len(q.margin[side]) || has_len(q.padding[side]) || (q.line[side] > 0 && q.border[side] > 0.0) { break }
+            } else { break }
+            k += 1
+        }
+        if parts.len() > 1 {
+            let last = parts[parts.len() - 1]
+            let (from, to) = (starts[i], starts[last] + l.boxes[items[last].box.to_u64()].text.len())
+            let whole = f.shape(files, l.boxes[first].list, st.inh, all[from..to].clone())
+            for q in parts {
+                let b = items[q].box.to_u64()
+                l.boxes[b].shaped = f.slice(whole, starts[q] - from, starts[q] - from + l.boxes[b].text.len())
+            }
+        }
+        i = k
+    }
+}
+priv fn has_len(v: Len) -> bool { v != (Len {}) }
+priv fn same_letters(a: Inh, b: Inh) -> bool { a.size == b.size && a.letter == b.letter && a.word == b.word && a.kern == b.kern && a.features == b.features }
+priv fn collapse(text: str, t: Inh, mut space: bool) -> str {
+    let out: str = ""
+    if !t.collapse {
+        out = text.replace("\r", "")
+        if out.len() > 0 { space = false }
+        return if t.breaks { out } else { out.replace("\n", " ") }
+    }
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < text.len() {
+        if !is_space(text.byte(i)) { space = false; i += 1; continue }
+        out.push(text[from..i])
+        let newline = false
+        while i < text.len() && is_space(text.byte(i)) { if text.byte(i) == '\n' { newline = true }; i += 1 }
+        from = i
+        if t.breaks && newline { out.push("\n"); space = true }
+        else if !space { out.push(" "); space = true }
+    }
+    out.push(text[from..])
+    out
+}

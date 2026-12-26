@@ -1,0 +1,279 @@
+namespace kilat.sound
+
+/// A piece of sound on the timeline.
+struct Track { id: str, src: str, start: f64, dur: f64, from: f64, rate: f64, ramp: Option<Ramp>, loops: bool, gain: f64, rise: f64, fall: f64, group: str, room: f64, ends: bool, bus: Bus }
+/// A speed that changes: how much of the file has been played at each of some moments, and the speeds before and after them.
+struct Ramp { first: f64, last: f64, t: Vec<f64>, s: Vec<f64> }
+fn Track.played(t: Track, at: f64) -> f64 {
+    let .Some(r) = t.ramp else { return at * t.rate }
+    let n = r.t.len() - 1
+    if at <= 0.0 { at * r.first } else if at >= r.t[n] { r.s[n] + (at - r.t[n]) * r.last } else { along(r.t, r.s, at) }
+}
+/// When so much of the file has been played.
+fn Track.lasts(t: Track, much: f64) -> f64 {
+    let .Some(r) = t.ramp else { return much / t.rate }
+    let n = r.t.len() - 1
+    if much <= 0.0 { much / r.first } else if much >= r.s[n] { r.t[n] + (much - r.s[n]) / r.last } else { along(r.s, r.t, much) }
+}
+priv fn along(x: Vec<f64>, y: Vec<f64>, at: f64) -> f64 { let k: u64 = 0; while k + 2 < x.len() && x[k + 1] <= at { k += 1 }; y[k] + (y[k + 1] - y[k]) * (at - x[k]) / (x[k + 1] - x[k]) }
+/// What a track, a group or the film does to its sound.
+struct Bus { fx: Vec<Effect>, tail: f64, env: Vec<Lane>, tween: bool }
+struct Group { id: str, gain: f64, bus: Bus }
+pub struct Mix { tracks: Vec<Track>, groups: Vec<Group>, master: Bus }
+
+priv fn Bus.new() -> Bus { Bus { fx: [], tail: 0.0, env: [], tween: false } }
+priv fn nums(f: Vec<str>, from: u64) -> Vec<f64> { let v: Vec<f64> = []; for i in from..f.len() { v.push(std.num.parse_f64(f[i]) ?? 0.0) }; v }
+priv fn lane_of(key: u64, v: Vec<f64>) -> Lane { let l = Lane { key, t: [], v: [] }; for i in 0..v.len() / 2 { l.t.push(v[i * 2]); l.v.push(v[i * 2 + 1]) }; l }
+
+/// Reads what a page says about its sound.
+pub fn Mix.read(text: str) -> Mix {
+    let m = Mix { tracks: [], groups: [], master: Bus.new() }
+    for line in text.split("\n") {
+        let f: Vec<str> = []
+        for p in line.split("\t") { f.push(p.clone()) }
+        if f.len() < 2 { continue }
+        if f[0] == "track" {
+            let n = nums(f, 3)
+            m.tracks.push(Track { id: f[1].clone(), src: f[2].clone(), start: n[0], dur: n[1], from: n[2], rate: n[3], ramp: .None, loops: n[4] > 0.0, gain: n[5], rise: n[6], fall: n[7], group: f[11].clone(), room: if n.len() > 9 { n[9] } else { -1.0 }, ends: n.len() > 10 && n[10] > 0.0, bus: Bus.new() })
+        } else if f[0] == "group" { m.groups.push(Group { id: f[1].clone(), gain: nums(f, 2)[0], bus: Bus.new() }) }
+        else { m.told(f) }
+    }
+    m
+}
+/// Adds an effect, a lane of its values or a volume line to the track, the group or the film it names.
+fn Mix.told(mut m: Mix, f: Vec<str>) {
+    if f[1] == "m" { m.master.told(f); return }
+    if f[0] == "rate" {
+        let n = nums(f, 4)
+        let l = lane_of(0, n)
+        for i in 0..m.tracks.len() { if m.tracks[i].id == f[1] { m.tracks[i].ramp = .Some(Ramp { first: nums(f, 2)[0], last: nums(f, 3)[0], t: l.t.clone(), s: l.v.clone() }) } }
+        return
+    }
+    for i in 0..m.tracks.len() { if m.tracks[i].id == f[1] { m.tracks[i].bus.told(f); return } }
+    for i in 0..m.groups.len() { if m.groups[i].id == f[1] { m.groups[i].bus.told(f); return } }
+}
+fn Bus.told(mut b: Bus, f: Vec<str>) {
+    if f[0] == "tail" { b.tail = nums(f, 2)[0] }
+    else if f[0] == "fx" { b.fx.push(Effect { kind: f[2].clone(), at: nums(f, 3), lanes: [] }) }
+    else if f[0] == "lane" && b.fx.len() > 0 { let k = b.fx.len() - 1; b.fx[k].lanes.push(lane_of(nums(f, 2)[0].to_u64(), nums(f, 3))) }
+    else if f[0] == "env" || f[0] == "tween" { b.env.push(lane_of(0, nums(f, 2))); b.tween = f[0] == "tween" }
+}
+pub fn Mix.silent(m: Mix) -> bool { m.tracks.len() == 0 }
+
+/// What ffprobe says about a file with sound.
+struct Probe { ok: bool, shift: f64, codec: str, channels: f64, lead: f64, seconds: f64 }
+priv fn probe_of(t: str) -> Probe {
+    let p = Probe { ok: false, shift: 0.0, codec: "", channels: 0.0, lead: 0.0, seconds: 0.0 }
+    let (own, all): (f64, f64) = (0.0, 0.0)
+    let whole = false
+    let kind: str = ""
+    for l in t.split("\n") {
+        let cut = std.text.rfind(l, "=") ?? 0
+        if l.starts_with("[FORMAT]") { whole = true }
+        if cut == 0 { continue }
+        let v = l[cut + 1..l.len()].trim()
+        let n = std.num.parse_f64(v) ?? 0.0
+        let k = l[0..cut]
+        if k == "codec_name" { p.codec = v.clone(); p.ok = true }
+        if k == "format_name" { kind = v.clone() }
+        if k == "channels" { p.channels = n }
+        if k == "start_time" { if whole { all = n } else { own = n } }
+        if k == "duration" && whole { p.seconds = n }
+    }
+    if kilat.media.has(kind, "webm") { p.shift = all } else if kilat.media.has(kind, "mp4") { p.shift = std.f64.max(0.0, all) }
+    p.lead = std.f64.max(0.0, own - all)
+    p
+}
+/// A number as HyperFrames writes it into a filter: six places at most.
+priv fn six(x: f64) -> f64 { std.f64.floor(x * 1000000.0 + 0.5) / 1000000.0 }
+priv fn tempo(rate: f64) -> str {
+    let (r, out): (f64, str) = (std.f64.clamp(rate, 0.1, 10.0), "")
+    while r < 0.5 - 0.000000001 { out = "$out,atempo=0.5"; r /= 0.5 }
+    while r > 2.0 + 0.000000001 { out = "$out,atempo=2"; r /= 2.0 }
+    if std.f64.abs(r - 1.0) >= 0.000000001 { out = "$out,atempo=${six(r)}" }
+    out
+}
+/// A speed that changes, as HyperFrames plays it: quarters of a second, each at the mean speed it needs.
+fn Track.ramped(t: Track, head: str, tail: str) -> str {
+    let n = std.f64.clamp(std.f64.ceil(t.dur / 0.25), 1.0, 240.0).to_u64()
+    let step = t.dur / n.to_f64()
+    let (split, parts, joined): (str, str, str) = ("", "", "")
+    for i in 0..n {
+        let (a, b) = (t.played(i.to_f64() * step), t.played((i + 1).to_f64() * step))
+        split = "$split[s$i]"
+        joined = "$joined[t$i]"
+        parts = "$parts;[s$i]atrim=start=${kilat.media.plain(a)}:end=${kilat.media.plain(b)},asetpts=PTS-STARTPTS${tempo((b - a) / step)},apad,asetpts=N/SR/TB,atrim=0:${kilat.media.plain(step)}[t$i]"
+    }
+    "[0:a:0]$head,asplit=$n$split$parts;${joined}concat=n=$n:v=0:a=1$tail[out]"
+}
+/// The command that cuts a track out of its file: 16-bit stereo at 48 kHz.
+fn Track.cut(t: Track, file: str, p: Probe) -> str {
+    let need = t.played(t.dur)
+    let stereo = if p.channels == 1.0 { ",pan=stereo|FL=FL+FC|FR=FR+FC" } else { "" }
+    let ac = if p.channels == 1.0 { "" } else { "-ac 2 " }
+    let round = p.seconds - t.from
+    let at = t.from - p.shift
+    let seek = at >= p.lead && !(p.codec == "opus" && at < 0.12)
+    let wrap = t.loops && round > 0.0 && need > round
+    let read = if wrap { round } else { need }
+    let head = if seek { "anull" } else { "atrim=start=${kilat.media.plain(at)}:end=${kilat.media.plain(at + read)},asetpts=PTS-${six(at)}/TB,aresample=async=1:first_pts=0" }
+    let size = std.f64.floor(round * RATE + 0.5).to_i64()
+    let again = if wrap { ",aresample=48000,apad,atrim=end_sample=$size,aloop=loop=-1:size=$size,atrim=0:${kilat.media.plain(need)}" } else { "" }
+    let input = if seek { "-ss ${kilat.media.plain(at)} -t ${kilat.media.plain(read)} " } else { "" }
+    let end = if wrap || t.rate != 1.0 || t.ramp.is_some() { "-t ${kilat.media.plain(t.dur)} " } else { "" }
+    let graph = if t.ramp.is_some() { "-filter_complex ${kilat.media.quoted(t.ramped("$head$again", stereo))} -map ${kilat.media.quoted("[out]")}" } else { "-map 0:a:0 -vn -af ${kilat.media.quoted("$head$stereo$again${tempo(t.rate)}")}" }
+    "ffmpeg -v error -nostdin $input-i ${kilat.media.quoted(file)} $graph $ac$end-ar 48000 -c:a pcm_s16le -f s16le -"
+}
+
+/// Times an envelope with samples kept as 16 bits, the way the renderer bakes it.
+priv fn bake(mut x: Vec<f32>, l: Lane, whole: bool) {
+    let w = Walk { k: 0 }
+    for i in 0..x.len() {
+        let g = l.at(mut w, i.to_f64() / RATE)
+        if g == 1.0 { continue }
+        x[i] = if whole { (std.f64.clamp(std.f64.floor(x[i].to_f64() * 32768.0 * g + 0.5), -32768.0, 32767.0) / 32768.0).to_f32() } else { (x[i].to_f64() * g).to_f32() }
+    }
+}
+priv fn scale(mut x: Vec<f32>, g: f64) { if g != 1.0 { let k = g.to_f32(); for i in 0..x.len() { x[i] *= k } } }
+priv fn held(g: f64) -> f64 { std.f64.clamp(g, 0.0, db(12.0)) }
+
+/// HyperFrames keeps a track with effects in a file of 16-bit numbers, so what is too loud is cut off here.
+priv fn store(mut x: Vec<f32>) { for i in 0..x.len() { x[i] = (std.f64.floor(std.f64.clamp(x[i].to_f64(), -1.0, 1.0) * 32767.0 + 0.5) / 32768.0).to_f32() } }
+/// The rest of a track after its cut: volume, effects and fades.
+fn Track.finish(t: Track, mut w: Wave) needs { std.tasks.Tasks } {
+    let ahead = t.bus.fx.len() > 0
+    let own = if t.bus.tween { 1.0 } else { held(t.gain) }
+    if ahead { scale(mut w.l, own); scale(mut w.r, own); chain(t.bus.fx, mut w, t.bus.tail) }
+    if t.bus.env.len() > 0 { bake(mut w.l, t.bus.env[0], !ahead); bake(mut w.r, t.bus.env[0], !ahead) }
+    else if !ahead { scale(mut w.l, own); scale(mut w.r, own) }
+    if ahead { store(mut w.l); store(mut w.r) }
+    let sum = t.rise + t.fall
+    let fit = if sum > t.dur && sum > 0.0 { t.dur / sum } else { 1.0 }
+    let rise = std.f64.floor(t.rise * fit * RATE + 0.5)
+    let fall = std.f64.floor(t.fall * fit * RATE + 0.5)
+    let from = std.f64.floor((t.dur - t.fall * fit) * RATE + 0.5)
+    for i in 0..w.len() {
+        let k = i.to_f64()
+        let g: f64 = 1.0
+        if k < rise { g = k / rise }
+        if fall > 0.0 && k > from { g *= std.f64.max(0.0, 1.0 - (k - from) / fall) }
+        if g != 1.0 { w.l[i] = (w.l[i].to_f64() * g).to_f32(); w.r[i] = (w.r[i].to_f64() * g).to_f32() }
+    }
+}
+priv fn add(mut to: Vec<f32>, x: Vec<f32>, at: u64) { let n = std.num.min(x.len(), if to.len() > at { to.len() - at } else { 0 }); for i in 0..n { to[at + i] += x[i] } }
+fn Bus.finish(b: Bus, mut w: Wave, gain: f64) needs { std.tasks.Tasks } {
+    chain(b.fx, mut w, 0.0)
+    if b.env.len() > 0 { bake(mut w.l, b.env[0], false); bake(mut w.r, b.env[0], false) } else { scale(mut w.l, held(gain)); scale(mut w.r, held(gain)) }
+}
+
+/// Tracks worked on at the same time. More would only hold more sound in memory.
+priv const ABREAST: u64 = 8
+/// A track that is heard, with the cut it plays unless its file is used as it stands.
+struct Heard { k: u64, cut: Option<u64>, group: u64 }
+/// Mixes the film. Tracks that cannot be read are told in `bad`.
+pub fn Mix.play(mut m: Mix, seconds: f64, mut bad: Vec<str>) -> Wave needs { std.sys.Fs, std.tasks.Tasks, kilat.media.Pipe } {
+    let n = std.f64.floor(seconds * RATE + 0.5).to_u64()
+    let film = Wave.still(n)
+    // A file is looked at once. What cannot be read here goes through ffmpeg, all started before the first is read so that they run side by side.
+    let files: Vec<File> = []
+    let own: Vec<u64> = []
+    for t in m.tracks {
+        let k: u64 = 0
+        while k < files.len() && files[k].path != t.src { k += 1 }
+        if k == files.len() { files.push(File.open(t.src)) }
+        own.push(k)
+    }
+    for k in 0..files.len() { if files[k].ask is .Some(s) { let (said, _) = s.rest(); files[k].probe = probe_of(std.text.from_utf8(said) ?? "") } }
+    // Equal cuts are made once: a click may be heard thirty times.
+    let asks: Vec<str> = []
+    let cuts: Vec<kilat.media.Stream> = []
+    let made: Vec<Option<u64>> = []
+    for k in 0..m.tracks.len() {
+        let p = files[own[k]].probe.clone()
+        if !p.ok { bad.push(m.tracks[k].src.clone()); made.push(.None); continue }
+        // A clip without a length plays its file to the end. One that asks for more than the file has ends with it, and so do its fades.
+        let full = m.tracks[k].lasts(p.seconds - m.tracks[k].from)
+        if m.tracks[k].dur <= 0.0 { m.tracks[k].dur = if full > 0.0 { full } else { p.seconds } }
+        else if m.tracks[k].ends && full > 0.0 && m.tracks[k].dur > full + 0.05 { m.tracks[k].dur = full }
+        if m.tracks[k].room > 0.0 { m.tracks[k].dur = std.f64.min(m.tracks[k].dur, m.tracks[k].room) }
+        // Other speeds go through ffmpeg.
+        let here = files[own[k]].here() && m.tracks[k].rate == 1.0 && !m.tracks[k].ramp.is_some()
+        if m.tracks[k].start >= seconds || here { made.push(.None); continue }
+        let ask = m.tracks[k].cut(m.tracks[k].src, p)
+        let c: u64 = 0
+        while c < asks.len() && asks[c] != ask { c += 1 }
+        if c == asks.len() {
+            let .Some(s) = kilat.media.Stream.open(ask, "r") else { bad.push(m.tracks[k].src.clone()); made.push(.None); continue }
+            cuts.push(s)
+            asks.push(ask)
+        }
+        made.push(.Some(c))
+    }
+    let raws: Vec<(Vec<u8>, i32)> = []
+    for s in cuts { raws.push(s.rest()) }
+    // What is heard, and the bytes ffmpeg gives for it.
+    let heard: Vec<Heard> = []
+    for k in 0..m.tracks.len() {
+        if m.tracks[k].start >= seconds || !files[own[k]].probe.ok { continue }
+        let cut = made[k]
+        if cut is .Some(c) { if raws[c].1 != 0 { bad.push(m.tracks[k].src.clone()); continue } } else if !files[own[k]].here() { continue }
+        let group = m.groups.len()
+        for g in 0..m.groups.len() { if m.tracks[k].group != "" && m.groups[g].id == "g${m.tracks[k].group}" { group = g } }
+        heard.push(Heard { k, cut, group })
+    }
+    let sums: Vec<Wave> = []
+    for g in m.groups { sums.push(Wave.still(n)) }
+    let first: u64 = 0
+    while first < heard.len() {
+        let some = std.num.min(heard.len(), first + ABREAST)
+        let waves = std.tasks.par_map(heard[first..some], |h: Heard| -> Wave {
+            let t = m.tracks[h.k].clone()
+            let most = std.f64.floor(t.dur * RATE + 0.5).to_u64()
+            let w = if h.cut is .Some(c) { samples(raws[c].0, most) } else { t.taken(files[own[h.k]], most) }
+            t.finish(mut w)
+            w
+        })
+        for i in 0..waves.len() {
+            let at = std.f64.floor(m.tracks[heard[first + i].k].start * 1000.0 + 0.5).to_u64() * 48
+            let g = heard[first + i].group
+            if g < sums.len() { add(mut sums[g].l, waves[i].l, at); add(mut sums[g].r, waves[i].r, at) } else { add(mut film.l, waves[i].l, at); add(mut film.r, waves[i].r, at) }
+        }
+        first = some
+    }
+    for g in 0..m.groups.len() {
+        m.groups[g].bus.finish(mut sums[g], m.groups[g].gain)
+        add(mut film.l, sums[g].l, 0)
+        add(mut film.r, sums[g].r, 0)
+    }
+    chain(m.master.fx, mut film, 0.0)
+    film
+}
+/// For the checks: writes the film before it is encoded as `mix.f32`, or, where a track is raw stereo sound, what its effects make of it as `t0.f32`, `t1.f32` and so on.
+pub fn Mix.alone(mut m: Mix, folder: str, seconds: f64) needs { std.sys.Fs, std.tasks.Tasks, kilat.media.Pipe } fails { std.sys.IoError } {
+    let raw = false
+    for t in m.tracks {
+        if !t.src.ends_with(".f32") { continue }
+        raw = true
+        let w = Wave.of(std.sys.Fs.read(t.src)?)
+        chain(t.bus.fx, mut w, t.bus.tail)
+        std.sys.Fs.write("$folder/${t.id}.f32", w.bytes())?
+    }
+    if !raw { let bad: Vec<str> = []; std.sys.Fs.write("$folder/mix.f32", m.play(seconds, mut bad).bytes())? }
+}
+/// The samples of both channels in turn, as 32-bit numbers for a pipe.
+pub fn Wave.bytes(w: Wave) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(w.len() * 8)
+    for i in 0..w.len() { for v in [w.l[i], w.r[i]] { let b = v.to_bits(); out.push((b & 255).to_u8()); out.push((b >> 8 & 255).to_u8()); out.push((b >> 16 & 255).to_u8()); out.push((b >> 24).to_u8()) } }
+    out
+}
+test "a page's words become tracks, groups and effects" {
+    let m = Mix.read("track\tt0\ta.wav\t1\t2\t0\t1\t0\t0.5\t0\t0\tg\ngroup\tgg\t0.5\nfx\tgg\tpeaking\t1000\t0\t1\nlane\tgg\t1\t0\t0\t1\t6\nfx\tm\tlimiter\t-1.5\t5\t50\t0\nenv\tt0\t0\t1\t2\t0")
+    assert m.tracks.len() == 1 && m.tracks[0].start == 1.0 && m.tracks[0].bus.env.len() == 1
+    assert m.groups[0].bus.fx[0].lanes[0].key == 1 && m.master.fx.len() == 1 && m.master.fx[0].at[0] == -1.5
+}
+test "a speed that changes plays the area under it" {
+    let m = Mix.read("track\tt0\ta.wav\t0\t2\t0\t1\t0\t1\t0\t0\t\t-1\t1\nrate\tt0\t1\t3\t0\t0\t1\t2\nfx\tt0\tblend\t0.5\t1\nfx\tt0\tlowpass\t800\t0.7\ntail\tt0\t0.6")
+    let t = m.tracks[0].clone()
+    assert t.played(0.5) == 1.0 && t.played(2.0) == 5.0 && t.lasts(5.0) == 2.0 && t.lasts(1.0) == 0.5
+    assert t.ends && t.bus.tail == 0.6 && t.bus.fx.len() == 2
+}

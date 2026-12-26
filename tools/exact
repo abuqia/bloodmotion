@@ -1,0 +1,28 @@
+#!/bin/bash
+# exact [film.mp4 ...]: is every picture a decoder makes of our H.264 the one the encoder reckoned with, byte for byte? Noise, flat colours, gradients, fine lines, fast motion past the edges, single pixels, cuts, stills and many sizes, each at three qualities; and films, when some are given (their first 90 pictures).
+# ffmpeg's own decoder judges. SECOND=<program> names another one that gets the stream and the file to write planes to. That matters: ffmpeg forgives more than the standard does.
+. "$(dirname "$0")/env.sh"; cd "$TOP"; export APP=${APP:-$TOP/out/bloodmotion}; T=$(mktemp -d /tmp/bm-XXXXXX); trap 'rm -rf "$T"' EXIT; export T
+export SECOND
+# one <name> <size> <quality> <input words for ffmpeg...>
+one() { local n=$1 s=$2 q=$3; shift 3; local d=$T/$n-$s-$q; mkdir -p "$d"
+  ffmpeg -v error -nostdin "$@" -s "$s" -sws_flags neighbor -pix_fmt yuv420p -f rawvideo -y "$d/in" || { echo "BAD  $n $s: no pictures"; return; }
+  "$APP" encode "$s" 30/1 "$d/o.264" --shown "$d/own" --crf "$q" --piece 20 < "$d/in" 2> "$d/log" || { echo "BAD  $n $s $q did not encode: $(tail -1 "$d/log")"; return; }
+  ffmpeg -v error -nostdin -i "$d/o.264" -f rawvideo -y "$d/dec" 2> "$d/err"; local two=
+  if cmp -s "$d/own" "$d/dec" && [ ! -s "$d/err" ]; then
+    [ -z "$SECOND" ] || { "$SECOND" "$d/o.264" "$d/dec" > /dev/null 2> "$d/err"; cmp -s "$d/own" "$d/dec" && two=", twice" || two=", but the second decoder differs: $(head -c 80 "$d/err")"; }
+    echo "ok   $n $s $q: $(stat -c %s "$d/o.264") bytes$two"
+  else echo "BAD  $n $s $q: $(cmp "$d/own" "$d/dec" 2>&1 | head -1) $(head -c 200 "$d/err")"; fi; rm -rf "$d"; }
+export -f one
+{ for q in 28 12 45; do
+  for s in 320x240 16x16 2x2 18x34 270x480 1080x1920; do n=24; [ $s != 1080x1920 ] || n=6
+    printf '%s\0' "noise $s $q -f lavfi -i \"nullsrc=s=$s:r=30,geq=lum='random(1)*255':cb='random(2)*255':cr='random(3)*255'\" -frames:v $n"
+    printf '%s\0' "bars $s $q -f lavfi -i \"testsrc2=s=${s/2x2/16x16}:r=30\" -frames:v $n"
+  done
+  printf '%s\0' "flat 320x240 $q -f lavfi -i \"color=c=0x3060a0:s=320x240:r=30\" -frames:v 24" "black 1920x1080 $q -f lavfi -i \"color=c=black:s=1920x1080:r=30\" -frames:v 5" \
+    "gradient 640x360 $q -f lavfi -i \"gradients=s=640x360:r=30:seed=4:speed=0.02\" -frames:v 45" "sky 480x270 $q -f lavfi -i \"nullsrc=s=480x270:r=30,geq=lum='40+Y/4+X/60':cb='140-Y/20':cr=120\" -frames:v 30" \
+    "fast 640x360 $q -f lavfi -i \"testsrc2=s=1280x720:r=30,crop=640:360:'abs(mod(n*47,1280)-640)':'abs(mod(n*31,720)-360)'\" -frames:v 60" "slow 640x360 $q -f lavfi -i \"testsrc=s=1280x720:r=30,crop=640:360:n:n/2\" -frames:v 45" \
+    "life 320x240 $q -f lavfi -i \"life=s=320x240:r=30:seed=7\" -frames:v 30" "fractal 400x300 $q -f lavfi -i \"mandelbrot=s=400x300:r=30\" -frames:v 40" \
+    "dot 320x240 $q -f lavfi -i \"color=c=white:s=320x240:r=30,geq=lum='if(eq(X,N*7)*eq(Y,N*5),0,235)':cb=128:cr=128\" -frames:v 40" "cuts 320x240 $q -f lavfi -i \"testsrc2=s=320x240:r=30,hue=h='60*floor(n/5)':b='mod(floor(n/3),3)'\" -frames:v 60" \
+    "stills 320x240 $q -f lavfi -i \"testsrc2=s=320x240:r=5,fps=30\" -frames:v 60" "strobe 320x240 $q -f lavfi -i \"nullsrc=s=320x240:r=30,geq=lum='255*mod(N,2)':cb='255*mod(N,2)':cr='255-255*mod(N,2)'\" -frames:v 30"
+done; k=0; for f in "$@"; do s=$(ffprobe -v error -select_streams v -show_entries stream=width,height -of csv=p=0:s=x "$f"); k=$((k+1)); printf '%s\0' "film$k $s 28 -i $f -frames:v 90"; done; } | xargs -0 -P "${JOBS:-3}" -I{} bash -c 'eval "one $0"' {} > "$T/said"
+grep -v '^ok' "$T/said"; [ -z "$LOUD" ] || sort "$T/said"; grep 'but the' "$T/said"; echo "$(grep -c '^ok' "$T/said") of $(grep -c . "$T/said") are right, $(grep -c 'twice$' "$T/said") of them by both decoders"; ! grep -q -e '^BAD' -e 'but the' "$T/said"

@@ -1,0 +1,379 @@
+/// Draws a plan: the frame is cut into bands of rows, and each core draws whole bands.
+namespace kilat.gfx
+
+/// Rows per band.
+priv const BAND: i32 = 64
+
+/// What a fresh region holds before the first step.
+@derive(Copy)
+enum Ground { Kept, Color { c: u32 } }
+
+/// Scratch space of one band.
+struct Bench { accum: Accum, shape: Cover, cut: Cover, clip: Cover, spare: Cover, clip_id: u64, src: Vec<u8>, taps: Taps, layers: Vec<Vec<u8>> }
+fn Bench.new() -> Bench { Bench { accum: Accum.new(), shape: Cover.new(), cut: Cover.new(), clip: Cover.new(), spare: Cover.new(), clip_id: 0, src: [], taps: Taps.new(), layers: [] } }
+
+/// The pixels a slice of RGBA rows stands for.
+@derive(Copy)
+struct Sheet { at: Area, stride: u64 }
+@inline fn Sheet.byte(s: Sheet, x: i32, y: i32) -> u64 { (y - s.at.y0).to_u64() * s.stride + (x - s.at.x0).to_u64() * 4 }
+
+/// The band `i` of a view.
+fn band_of(view: Area, i: u64) -> Area {
+    let y = view.y0 + i.to_i32() * BAND
+    Area { x0: view.x0, y0: y, x1: view.x1, y1: std.num.min(view.y1, y + BAND) }
+}
+/// Where a run of steps starts: a step and the depth of the layer it is in.
+@derive(Copy)
+struct Start { cmd: u64, depth: u32 }
+priv const FRONT: Start = Start { cmd: 0, depth: 0 }
+
+/// Draws `todo[i]`, a list of regions, in each band `i` of `view`. `px` holds the view without gaps.
+fn paint(plan: Plan, s: Store, view: Area, start: Start, todo: [Vec<Area>], ground: Ground, mut px: [u8]) needs { std.tasks.Tasks } {
+    if view.empty() { return }
+    let stride = view.w() * 4
+    std.tasks.par_for_chunks_mut(mut px, stride * BAND.to_u64(), |i: u64, mut d: [u8]| -> () {
+        if todo[i].len() == 0 { return }
+        let b = Bench.new()
+        paint_band(plan, s, Sheet { at: band_of(view, i), stride }, start, todo[i], ground, mut b, mut d)
+    })
+}
+/// Draws all of `view` onto one color.
+fn paint_all(plan: Plan, s: Store, view: Area, start: Start, ground: u32) -> Vec<u8> needs { std.tasks.Tasks } {
+    let px: Vec<u8> = Vec.zeroed_u8(view.w() * view.h() * 4)
+    let to = px.view_of_mut()
+    paint(plan, s, view, start, whole_bands(view), if ground == 0 { .Kept } else { .Color { c: ground } }, mut to)
+    px
+}
+/// Every band of `view` with its part of `seen`.
+fn bands_in(view: Area, seen: Area) -> Vec<Vec<Area>> {
+    let todo = whole_bands(view)
+    for i in 0..todo.len() {
+        let a = todo[i][0].meet(seen)
+        if a.empty() { todo[i] = [] } else { todo[i][0] = a }
+    }
+    todo
+}
+fn whole_bands(view: Area) -> Vec<Vec<Area>> {
+    let todo: Vec<Vec<Area>> = []
+    for i in 0..(view.h() + BAND.to_u64() - 1) / BAND.to_u64() { todo.push([band_of(view, i)]) }
+    todo
+}
+
+fn paint_band(plan: Plan, s: Store, sheet: Sheet, start: Start, regions: [Area], ground: Ground, mut b: Bench, mut d: [u8]) {
+    let list = cmds_in(plan, start.cmd, sheet.at)
+    for r in regions {
+        b.clip_id = 0
+        let from = first_seen(plan, list, start.depth, r)
+        let hidden = from < list.len() && plan.cmds[list[from].to_u64()].solid.covers(r)
+        if ground is .Color { c } && !hidden { for y in r.y0..r.y1 { flood(mut d, sheet.byte(r.x0, y), r.w(), c) } }
+        paint_list(plan, s, list, from, list.len(), r, mut b, mut d, sheet)
+    }
+}
+/// The steps from `from` on that can touch an area.
+fn cmds_in(plan: Plan, from: u64, at: Area) -> Vec<u32> {
+    let list: Vec<u32> = []
+    for i in from..plan.cmds.len() { if !plan.cmds[i].area.meet(at).empty() { list.push(i.to_u32()) } }
+    list
+}
+/// The last step that hides all below it in a region.
+fn first_seen(plan: Plan, list: [u32], depth: u32, r: Area) -> u64 {
+    let at: u64 = 0
+    for i in 0..list.len() {
+        let c = plan.cmds[list[i].to_u64()]
+        if c.depth == depth && c.solid.covers(r) { at = i }
+    }
+    at
+}
+fn flood(mut d: [u8], at: u64, n: u64, c: u32) {
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.u32x8.store(w32(c), mut d, at + i * 4)
+        i += 8
+    }
+    while i < n {
+        std.bytes.store_u32_le_slice(mut d, at + i * 4, c)
+        i += 1
+    }
+}
+
+/// Draws the steps `list[from..to]` in region `r`.
+fn paint_list(plan: Plan, s: Store, list: [u32], from: u64, to: u64, r: Area, mut b: Bench, mut d: [u8], sheet: Sheet) {
+    let k = from
+    while k < to {
+        let c = plan.cmds[list[k].to_u64()]
+        let part = r.meet(c.area)
+        if c.form is .Push { opacity, luma, end, inside } {
+            let e = k + 1
+            while e < to && list[e].to_u64() < end { e += 1 }
+            if !part.empty() && !(opacity == 0 && fades(c.blend)) {
+                let inner = Sheet { at: part, stride: part.w() * 4 }
+                let px = b.layers.try_pop() ?? []
+                let size = inner.stride * part.h()
+                if px.len() < size { px.resize_u8(size, 0) }
+                let own = px.view_of_mut()
+                flood(mut own, 0, size / 4, 0)
+                paint_list(plan, s, list, k + 1, e, part, mut b, mut own, inner)
+                if luma { for y in part.y0..part.y1 { luma_row(mut own, inner.byte(part.x0, y), part.w()) } }
+                land(plan, s, c, own, inner, opacity, if inside { .Old } else { .New }, mut b, mut d, sheet)
+                b.layers.push(move px)
+            }
+            k = e
+        } else if !part.empty() && !(c.form is .Pop) { paint_step(plan, s, c, part, mut b, mut d, sheet) }
+        k += 1
+    }
+}
+
+/// Alpha becomes luminance times alpha. Skia's 8 bit luma weights.
+@overflow(wrap) fn luma_row(mut d: [u8], at: u64, n: u64) {
+    for i in 0..n {
+        let p = std.bytes.load_u32_le(d, at + i * 4)
+        let l = (p & 255) * 54 + ((p >> 8) & 255) * 183 + ((p >> 16) & 255) * 19 + 128
+        std.bytes.store_u32_le_slice(mut d, at + i * 4, (l >> 8) << 24)
+    }
+}
+
+/// Puts a finished layer on the sheet below.
+fn land(plan: Plan, s: Store, c: Cmd, own: [u8], from: Sheet, opacity: u32, how: Rounding, mut b: Bench, mut d: [u8], sheet: Sheet) {
+    let at = from.at
+    let clipped = b.clip_over(plan, s, c.clip, at)
+    for y in at.y0..at.y1 {
+        if !clipped {
+            blend_run(c.blend, how, mut d, sheet.byte(at.x0, y), own, from.byte(at.x0, y), at.w(), opacity, [], 0)
+            continue
+        }
+        let (i, e) = b.clip.row(y)
+        for k in i..e {
+            let q = b.clip.runs[k]
+            let x0 = std.num.max(q.x0, at.x0)
+            let x1 = std.num.min(q.x1, at.x1)
+            if x0 >= x1 { continue }
+            faded_run(c.blend, how, mut d, sheet.byte(x0, y), own, from.byte(x0, y), (x1 - x0).to_u64(), opacity, q.v, b.clip, b.clip.byte(x0, y))
+        }
+    }
+}
+/// A run of a layer under both an opacity and a coverage.
+fn faded_run(blend: Blend, how: Rounding, mut d: [u8], at: u64, s: [u8], sat: u64, n: u64, opacity: u32, v: u32, c: Cover, mat: u64) {
+    if opacity == 255 || v != MASK {
+        blend_run(blend, how, mut d, at, s, sat, n, if v == MASK { MASK } else { mul255(opacity, v) }, c.mask, mat)
+        return
+    }
+    let m: Vec<u8> = Vec.zeroed_u8(n + PAD)
+    for i in 0..n { m[i] = mul255(c.mask[mat + i].to_u32(), opacity).to_u8() }
+    blend_run(blend, how, mut d, at, s, sat, n, MASK, m, 0)
+}
+
+/// Makes `b.clip` the coverage of a clip over at least `r`. False when it changes nothing there.
+fn Bench.clip_over(mut b: Bench, plan: Plan, s: Store, id: u64, r: Area) -> bool {
+    if id == 0 { return false }
+    if b.clip_id != id || !b.clip.at.covers(r) {
+        b.clip_id = id
+        let at = r
+        let first = true
+        let k = id
+        while k != 0 {
+            let c = plan.clips[k]
+            if !(c.form is .Whole) {
+                let own = b.scan_clip(plan, s, c, at)
+                if first { b.clip = move own } else {
+                    cross(b.clip, own, at, mut b.spare)
+                    let done = std.mem.replace(mut b.spare, move own)
+                    b.clip = move done
+                }
+                first = false
+            }
+            k = c.up
+        }
+    }
+    !b.clip.whole(r)
+}
+fn Bench.scan_clip(mut b: Bench, plan: Plan, s: Store, c: Clip, at: Area) -> Cover {
+    let own = Cover.new()
+    scan_form(plan, s, c.form, at, mut b.accum, mut own)
+    if !c.out { return own }
+    let rest = Cover.new()
+    invert(own, mut rest)
+    rest
+}
+fn scan_form(plan: Plan, s: Store, f: Form, at: Area, mut a: Accum, mut c: Cover) {
+    match f {
+        .Path { from, to, even_odd } => scan(plan.segs[from..to], even_odd, at, mut a, mut c)
+        .Walk { i } => scan_walk(plan.walks[i], plan.rungs, at, mut a.walk, mut c)
+        .Crisp { from, to } => scan_crisp(plan.segs[from..to], at, mut c)
+        .Hair { from, to, share } => scan_hair(plan.segs[from..to], share, at, mut c)
+        .Box { x0, y0, x1, y1 } => scan_box(x0, y0, x1, y1, at, mut c)
+        .Shade { i } => scan_shade(s.keep.slots[plan.shades[i].slot.to_u64()], plan.shades[i], at, mut c)
+        _ => scan_box(at.x0.to_f32(), at.y0.to_f32(), at.x1.to_f32(), at.y1.to_f32(), at, mut c)
+    }
+}
+
+fn paint_step(plan: Plan, s: Store, c: Cmd, part: Area, mut b: Bench, mut d: [u8], sheet: Sheet) {
+    let clipped = b.clip_over(plan, s, c.clip, part)
+    if c.form is .Stamps { from, to } {
+        for i in from..to {
+            let t = plan.stamps[i]
+            let m = s.keep.slots[t.slot.to_u64()]
+            let own = Area { x0: m.x + t.x, y0: m.y + t.y, x1: m.x + t.x + m.w.to_i32(), y1: m.y + t.y + m.h.to_i32() }.meet(part)
+            if own.empty() { continue }
+            scan_stamp(m, t, own, mut b.shape)
+            b.ink(plan, s, c, own, clipped, mut d, sheet)
+        }
+        return
+    }
+    scan_form(plan, s, c.form, part, mut b.accum, mut b.shape)
+    b.ink(plan, s, c, part, clipped, mut d, sheet)
+}
+
+/// Draws the ink of a step through `b.shape`, and through the clip when `clipped`.
+fn Bench.ink(mut b: Bench, plan: Plan, s: Store, c: Cmd, part: Area, clipped: bool, mut d: [u8], sheet: Sheet) {
+    if clipped { cross(b.shape, b.clip, part, mut b.cut) }
+    let shape = if clipped { std.mem.replace(mut b.cut, Cover.new()) } else { std.mem.replace(mut b.shape, Cover.new()) }
+    match c.ink {
+        .Solid { color } => if c.blend == .Over { color_runs(shape, part, color, mut d, sheet) } else {
+            // An opaque color that cuts out leaves nothing behind.
+            let clears = c.blend == .DstOut && color >> 24 == 255
+            b.widen(part.w())
+            let row = b.src.view_of_mut()
+            flood(mut row, 0, part.w(), if clears { 0 } else { color })
+            for y in part.y0..part.y1 { source_runs(shape, y, if clears { .Copy } else { c.blend }, .New, clears, b.src, 0, part.x0, mut d, sheet) }
+        }
+        .Grad { i } => {
+            b.widen(part.w())
+            for y in part.y0..part.y1 {
+                let (x0, x1) = shape.reach(y)
+                if x0 >= x1 { continue }
+                if c.blend == .Over {
+                    let (k, e) = shape.row(y)
+                    for m in k..e { let q = shape.runs[m]; plan.grads[i].over(q.x0, y, (q.x1 - q.x0).to_u64(), q.v, shape.mask, if q.v == MASK { shape.byte(q.x0, y) } else { 0 }, mut d, sheet.byte(q.x0, y)) }
+                    continue
+                }
+                let row = b.src.view_of_mut()
+                plan.grads[i].row(x0, y, (x1 - x0).to_u64(), mut row)
+                source_runs(shape, y, c.blend, .New, false, b.src, 0, x0, mut d, sheet)
+            }
+        }
+        .Tex { i } => b.tex_runs(s, shape, plan.texs[i], c.blend, part, mut d, sheet)
+    }
+    if clipped { b.cut = move shape } else { b.shape = move shape }
+}
+fn Bench.widen(mut b: Bench, n: u64) { if b.src.len() < n * 4 + PAD { b.src.resize_u8(n * 4 + PAD, 0) } }
+
+fn Bench.tex_runs(mut b: Bench, s: Store, shape: Cover, t: Tex, how: Blend, part: Area, mut d: [u8], sheet: Sheet) {
+    let m = t.texels(s)
+    if t.deep {
+        for y in part.y0..part.y1 {
+            let (i, e) = shape.row(y)
+            let v = y + t.inv.f.to_i32()
+            if v < t.part.y0 || v >= t.part.y1 { continue }
+            let (lo, hi) = deep_row(v.to_u64(), m.w.to_u64(), m.px.len())
+            for k in i..e {
+                let q = shape.runs[k]
+                let x0 = std.num.max(q.x0, t.part.x0 - t.inv.e.to_i32())
+                let x1 = std.num.min(q.x1, t.part.x1 - t.inv.e.to_i32())
+                if x0 >= x1 { continue }
+                let c = (x0 + t.inv.e.to_i32()).to_u64() * 4
+                deep_over(m.px, lo + c, hi + c, (x1 - x0).to_u64(), t.alpha.to_f32() / 255.0, q.v, shape.mask, if q.v == MASK { shape.byte(x0, y) } else { 0 }, mut d, sheet.byte(x0, y))
+            }
+        }
+        return
+    }
+    let hides = t.opaque
+    let upright = t.upright()
+    b.widen(part.w())
+    let aimed = false
+    for y in part.y0..part.y1 {
+        let (x0, x1) = shape.reach(y)
+        if x0 >= x1 { continue }
+        let u = x0 + t.inv.e.to_i32()
+        let v = y + t.inv.f.to_i32()
+        // Rows that line up with the texels are read from the image itself.
+        if t.walk == .Exact && t.alpha == 255 && u >= t.part.x0 && u + x1 - x0 <= t.part.x1 && v >= t.part.y0 && v < t.part.y1 {
+            source_runs(shape, y, how, t.rounding, hides, m.px, (v.to_u64() * m.w.to_u64() + u.to_u64()) * 4, x0, mut d, sheet)
+            continue
+        }
+        // Samples that hide a whole row go straight to the frame.
+        let direct = hides && t.mixes() && x0 == part.x0 && x1 == part.x1 && part.w() % 8 == 0 && shape.solid_row(y)
+        if upright && !aimed {
+            b.taps.aim(t, part.x0, part.w())
+            aimed = true
+        }
+        if upright && !t.mixes() {
+            b.taps.near(t, m, y)
+            source_runs(shape, y, how, t.rounding, hides, b.taps.lines, 0, part.x0, mut d, sheet)
+            continue
+        }
+        if direct {
+            let at = sheet.byte(x0, y)
+            if upright { b.taps.mix(t, m, y, mut d[at..at + part.w() * 4]) } else { t.row(m, x0, y, part.w(), mut d[at..at + part.w() * 4]) }
+            continue
+        }
+        let row = b.src.view_of_mut()
+        if upright { b.taps.mix(t, m, y, mut row) } else { t.row(m, x0, y, (x1 - x0).to_u64(), mut row) }
+        source_runs(shape, y, how, t.rounding, hides, b.src, 0, if upright { part.x0 } else { x0 }, mut d, sheet)
+    }
+}
+
+/// Whether one full run is all a row holds.
+fn Cover.solid_row(c: Cover, y: i32) -> bool {
+    let (i, e) = c.row(y)
+    e == i + 1 && c.runs[i].v == 255
+}
+/// The first and last column a row covers.
+fn Cover.reach(c: Cover, y: i32) -> (i32, i32) {
+    let (i, e) = c.row(y)
+    if i == e { (0, 0) } else { (c.runs[i].x0, c.runs[e - 1].x1) }
+}
+
+fn color_runs(shape: Cover, part: Area, color: u32, mut d: [u8], sheet: Sheet) {
+    for y in part.y0..part.y1 {
+        let (i, e) = shape.row(y)
+        for k in i..e {
+            let q = shape.runs[k]
+            let at = sheet.byte(q.x0, y)
+            let n = (q.x1 - q.x0).to_u64()
+            if q.v != MASK { color_run(mut d, at, n, if q.v == 255 { color } else { scale_color(color, q.v) }) } else { mask_run(mut d, at, n, color, shape.mask, shape.byte(q.x0, y)) }
+        }
+    }
+}
+/// Blends the source of row `y`, where `src[sat]` is column `left`. A source that `hides` is copied where it is whole.
+fn source_runs(shape: Cover, y: i32, how: Blend, round: Rounding, hides: bool, src: [u8], sat: u64, left: i32, mut d: [u8], sheet: Sheet) {
+    let (i, e) = shape.row(y)
+    for k in i..e {
+        let q = shape.runs[k]
+        let from = sat + (q.x0 - left).to_u64() * 4
+        let n = (q.x1 - q.x0).to_u64()
+        if hides && q.v == 255 { copy_row(mut d, sheet.byte(q.x0, y), src, from, n) } else { blend_run(how, round, mut d, sheet.byte(q.x0, y), src, from, n, q.v, shape.mask, shape.byte(q.x0, y)) }
+    }
+}
+
+/// Pixels of a run that fit in whole vectors before the end of the buffer.
+@inline fn safe(len: u64, at: u64, n: u64) -> u64 { if at + (n + 7) / 8 * 32 <= len { n } else { n / 8 * 8 } }
+
+fn color_run(mut d: [u8], at: u64, n: u64, color: u32) {
+    let m = safe(d.len(), at, n)
+    fill_row(mut d, at, m, color)
+    if m == n { return }
+    let t: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut t[0..(n - m) * 4], d[at + m * 4..at + n * 4])
+    fill_row(mut t, 0, n - m, color)
+    let _ = std.slice.copy_bytes(mut d[at + m * 4..at + n * 4], t[0..(n - m) * 4])
+}
+fn mask_run(mut d: [u8], at: u64, n: u64, color: u32, mask: [u8], mat: u64) {
+    let m = safe(d.len(), at, n)
+    mask_row(mut d, at, m, color, mask, mat)
+    if m == n { return }
+    let t: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut t[0..(n - m) * 4], d[at + m * 4..at + n * 4])
+    mask_row(mut t, 0, n - m, color, mask, mat + m)
+    let _ = std.slice.copy_bytes(mut d[at + m * 4..at + n * 4], t[0..(n - m) * 4])
+}
+fn blend_run(how: Blend, round: Rounding, mut d: [u8], at: u64, src: [u8], sat: u64, n: u64, v: u32, mask: [u8], mat: u64) {
+    let m = std.num.min(safe(d.len(), at, n), safe(src.len(), sat, n))
+    blend_row(how, round, mut d, at, src, sat, m, Fade { v, mask, at: mat })
+    if m == n { return }
+    let t: [u8; 32] = [0; 32]
+    let q: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut t[0..(n - m) * 4], d[at + m * 4..at + n * 4])
+    let _ = std.slice.copy_bytes(mut q[0..(n - m) * 4], src[sat + m * 4..sat + n * 4])
+    blend_row(how, round, mut t, 0, q, 0, n - m, Fade { v, mask, at: mat + m })
+    let _ = std.slice.copy_bytes(mut d[at + m * 4..at + n * 4], t[0..(n - m) * 4])
+}

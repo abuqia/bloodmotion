@@ -1,0 +1,13 @@
+<!doctype html><html><!-- at 0.3 --><head><meta charset="utf-8"><title>What has to be opaque for a shift written in 3D to make a layer</title><style>
+@font-face{font-family:Mono;src:url(jetbrains-mono.woff2)}
+body{margin:0;background:#fff}#r{position:relative;width:640px;height:640px;font:16px/34px Mono;color:#fff;text-align:center}
+i,u{position:absolute;box-sizing:border-box;width:60px;height:34px;font-style:normal;text-decoration:none}
+u{left:0;top:0;background:#06c}i.s{background:#06c}
+b{position:absolute;left:55px;top:8px;width:9px;height:9px;border-radius:5px;background:#fc0}
+em{position:absolute;left:8px;top:8px;width:9px;height:9px;background:#fc0;transform:translate(.4px,.3px)}
+</style></head><body><div id="r" data-composition-id="main" data-width="640" data-height="640" data-duration="1"></div><script>
+const r = document.getElementById('r');
+const kinds = [['', '<u>Hxg</u>'], ['s', 'Hxg<b></b>'], ['s', 'Hxg<em></em>'], ['s', 'Hxg<em style="will-change:transform"></em>'], ['s', 'Hxg', 'opacity:.6'], ['s', 'Hxg', 'filter:brightness(1.2)'], ['', '<u style="border-radius:8px">Hxg</u>'], ['', '<u style="width:30px">H</u><u style="left:30px;width:30px">x</u>'],
+  ['', '<u style="width:30px">H</u><u style="left:20px;width:40px">x</u>'], ['s', '<u style="border-radius:8px;background:#f60">Hxg</u>'], ['s', '<u style="transform:translate3d(.5px,.5px,0)">Hxg</u>'], ['', '<u style="transform:translate3d(.5px,.5px,0);border-radius:8px">Hxg</u>'], ['s', 'Hxg', 'border-radius:8px;will-change:opacity'], ['s', 'Hxg', 'width:60.4px'], ['s', 'Hxg', 'height:33.7px']];
+kinds.forEach(([c, h, s], y) => { for (let x = 0; x < 8; x++) { const e = document.createElement('i'); e.className = c; e.innerHTML = h; if (s) e.style.cssText = s; e.style.transform = `translate3d(${x / 8}px,${x * 3 / 8 % 1}px,0px)`; e.style.left = 10 + x * 78 + 'px'; e.style.top = 6 + y * 42 + 'px'; r.append(e); } });
+</script></body></html>

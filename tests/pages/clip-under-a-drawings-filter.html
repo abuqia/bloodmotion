@@ -1,0 +1,11 @@
+<!DOCTYPE html><!-- at 0.5 -->
+<!-- A filter on a part of a drawing takes all below it as one picture, and the clips in there do not make its layer smaller. The place of a <use> is not part of its fill-box. -->
+<style>body{margin:0}#h{position:relative;width:640px;height:360px;overflow:hidden;background:#2d5847}svg{position:absolute;left:0;top:0;width:640px;height:360px}
+.k{animation:k 4s linear infinite;transform-box:fill-box;transform-origin:50% 50%}@keyframes k{to{transform:rotate(9deg)}}</style>
+<div id="h" data-composition-id="main" data-start="0" data-duration="4" data-width="640" data-height="360">
+<svg viewBox="0 0 470 264"><filter id="f" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur in="SourceAlpha" stdDeviation="3"/><feOffset dx="4" dy="8" result="a"/><feMerge><feMergeNode in="a"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+<clipPath id="c"><path d="M113 111h80l5 40l-5 40h-80z"/></clipPath><path id="u" d="M0 0h20v9h-20z"/>
+<g class="k"><rect x="10" y="10" width="9" height="9" fill="#fff"/></g>
+<g filter="url(#f)" transform="rotate(4)"><g clip-path="url(#c)"><path d="M100 100h100v100h-100z" fill="#e8366f"/><path d="M100 120h100M100 140h100M140 90v120" stroke="#fff" stroke-width="3"/></g></g>
+<use href="#u" x="300" y="100" fill="#ffd23f" class="k"/></svg>
+</div>

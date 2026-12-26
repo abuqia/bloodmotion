@@ -1,0 +1,15 @@
+<!doctype html>
+<!-- One of every fault that `check` has to find: weak contrast, text over the edge, a second of nothing, a script error and an error on the console. -->
+<html><head><meta charset="utf-8"><style>
+html, body { margin: 0; background: #fff; }
+#root { position: relative; width: 480px; height: 270px; overflow: hidden; }
+.clip { position: absolute; inset: 0; }
+.weak { position: absolute; left: 40px; top: 60px; font: 400 18px Inter, sans-serif; color: #c4c4c4; }
+.wide { position: absolute; left: 300px; top: 150px; font: 700 40px Inter, sans-serif; color: #111; white-space: nowrap; }
+</style></head>
+<body><div id="root" data-composition-id="main" data-start="0" data-width="480" data-height="270" data-duration="4">
+<div class="clip" id="a" data-start="0" data-duration="1.5" data-track-index="0"><div class="weak">Too faint to read</div><div class="wide">Runs over the edge</div></div>
+<div class="clip" id="b" data-start="2.5" data-duration="1.5" data-track-index="0"><div class="weak">Too faint to read</div><div class="wide">Runs over the edge</div></div>
+</div>
+<script>console.error('this is on the console'); window.__timelines = {};</script>
+<script>notThere.run();</script></body></html>

@@ -1,0 +1,206 @@
+namespace kilat.dom
+
+// Anchor positioning: boxes out of the flow that hang on another box.
+
+/// One way of `position-try-fallbacks`: turned over, in another area, or with the declarations of a `@position-try` rule.
+@derive(Eq)
+pub struct Try { pub down: bool = false, pub across: bool = false, pub area: str = "", pub name: str = "", pub sets: Vec<(str, str)> = [] }
+
+/// What an element says about anchors. `sets` holds the declarations with `anchor()` in them, which wait for the layout.
+@derive(Eq)
+pub struct Tied {
+    pub names: Vec<str> = []
+    pub scope: Vec<str> = []
+    pub to: str = ""
+    pub area: str = ""
+    pub sets: Vec<(str, str)> = []
+    pub tries: Vec<Try> = []
+    pub u: Units = Units {}
+}
+
+/// The room a box out of the flow is placed in, as seen from the box that holds it, and the middle of its anchor in there.
+@derive(Copy)
+pub struct Berth { pub w: f32, pub h: f32, pub x: f32, pub y: f32, pub mid_x: f32 = 0.0, pub mid_y: f32 = 0.0, pub bound: bool = false, pub cell: bool = false }
+
+pub fn put_tied(mut st: Style, prop: str, s: str, u: Units) {
+    if st.tied.len() == 0 { if s == "none" || s == "auto" || s == "normal" { return }; st.tied.push(Tied { u }) }
+    let list: Vec<str> = []
+    if s != "none" { for x in split(s, ',') { list.push(x.trim()) } }
+    match prop {
+        "anchor-name" => st.tied[0].names = list
+        "anchor-scope" => st.tied[0].scope = list
+        "position-anchor" => st.tied[0].to = if s.starts_with("--") { s.clone() } else { "" }
+        "position-area" => st.tied[0].area = if s == "none" { "" } else { s.clone() }
+        _ => {
+            st.tied[0].tries = []
+            for x in list {
+                let one = Try {}
+                for w in words(x) {
+                    if w == "flip-block" { one.down = !one.down } else if w == "flip-inline" { one.across = !one.across } else if w.starts_with("--") { one.name = w.clone() }
+                    else if !w.starts_with("most-") && w != "normal" && w != "flip-start" { one.area = if one.area == "" { w.clone() } else { "${one.area} $w" } }
+                }
+                if one != (Try {}) { st.tied[0].tries.push(one) }
+            }
+        }
+    }
+}
+/// Keeps a declaration that has `anchor()` in it for the layout. A later plain one takes its place.
+pub fn wait_for_anchor(mut st: Style, prop: str, s: str, u: Units) -> bool {
+    let sized = prop == "width" || prop == "height" || prop == "min-width" || prop == "max-width" || prop == "min-height" || prop == "max-height"
+    if !sized && prop != "top" && prop != "right" && prop != "bottom" && prop != "left" { return false }
+    if st.tied.len() > 0 { st.tied[0].sets.retain { x => x.0 != prop } }
+    if s.len() < 8 || !(s.contains("anchor(") || s.contains("anchor-size(")) { return false }
+    if st.tied.len() == 0 { st.tied.push(Tied {}) }
+    st.tied[0].u = u
+    st.tied[0].sets.push((prop.clone(), s.clone()))
+    true
+}
+
+/// The anchor called `name` that `b` can see: the last one before it that is not inside of it or shut in by `anchor-scope`.
+priv fn Layout.find_anchor(l: Layout, s: Vec<Style>, b: u32, name: str) -> u32 {
+    let best = NONE
+    if name == "" { return best }
+    for i in 0..l.boxes.len() {
+        let x: view Bx = l.boxes[i]
+        if x.node == NONE || x.kind == .Text || i == b.to_u64() || (x.out && i > b.to_u64()) { continue }
+        let st: view Style = s[x.style.to_u64()]
+        if st.tied.len() == 0 || !st.tied[0].names.contains(name) { continue }
+        let at = i.to_u32()
+        let seen = true
+        while at != NONE && seen {
+            if at == b { seen = false; break }
+            let ast: view Style = s[l.boxes[at.to_u64()].style.to_u64()]
+            if l.boxes[at.to_u64()].node != NONE && ast.tied.len() > 0 && (ast.tied[0].scope.contains("all") || ast.tied[0].scope.contains(name)) && !l.box_inside(b, at) { seen = false }
+            at = l.boxes[at.to_u64()].parent
+        }
+        if seen { best = i.to_u32() }
+    }
+    best
+}
+priv fn Layout.box_inside(l: Layout, b: u32, up: u32) -> bool { let at = b; while at != NONE { if at == up { return true }; at = l.boxes[at.to_u64()].parent }; false }
+priv fn Layout.corner_of(l: Layout, b: u32) -> (f32, f32) {
+    let (x, y) = (0.0f32, 0.0f32)
+    let at = b
+    while at != NONE { x += l.boxes[at.to_u64()].x; y += l.boxes[at.to_u64()].y; at = l.holder(at) }
+    (x, y)
+}
+/// The anchor's box within `room`, seen from the corner of the room.
+priv fn Layout.anchor_box(l: Layout, s: Vec<Style>, b: u32, name: str, room: Berth) -> Option<(f32, f32, f32, f32)> {
+    let a = l.find_anchor(s, b, name)
+    if a == NONE { return .None }
+    let (x, y) = l.corner_of(a)
+    let (hx, hy) = l.corner_of(l.holder(b))
+    .Some((x - hx - room.x, y - hy - room.y, l.boxes[a.to_u64()].w, l.boxes[a.to_u64()].h))
+}
+
+/// Puts lengths in place of `anchor()` and `anchor-size()`. None when there is no such anchor and nothing to fall back on.
+priv fn Layout.untie(l: Layout, s: Vec<Style>, b: u32, prop: str, value: str, t: Tied, room: Berth, over: (bool, bool)) -> Option<str> {
+    let a = std.text.find(value, "anchor(") ?? value.len()
+    let z = std.text.find(value, "anchor-size(") ?? value.len()
+    let from = if a < z { a } else { z }
+    if from == value.len() { return .Some(value.clone()) }
+    let open = from + (if a < z { 7u64 } else { 12 })
+    let shut = scan(value, open, ')', ')', ')')
+    let parts = split(value[open..shut].clone(), ',')
+    let name = t.to.clone()
+    let word: str = ""
+    if parts.len() > 0 { for w in words(parts[0]) { if w.starts_with("--") { name = w.clone() } else { word = lower(w) } } }
+    let upright = prop == "top" || prop == "bottom" || prop.ends_with("height")
+    let far = prop == "bottom" || prop == "right"
+    let flipped = if upright { over.0 } else { over.1 }
+    let px: Option<f32> = .None
+    if l.anchor_box(s, b, name, room) is .Some(q) {
+        let (start, long, all) = if upright { (q.1, q.3, room.h) } else { (q.0, q.2, room.w) }
+        if a >= z { px = .Some(if word == "width" || word == "inline" || word == "self-inline" { q.2 } else if word == "height" || word == "block" || word == "self-block" { q.3 } else { long }) }
+        else {
+            let share = match word {
+                "top" => if upright { 0.0f32 } else { -1.0 }, "bottom" => if upright { 1.0f32 } else { -1.0 }
+                "left" => if upright { -1.0f32 } else { 0.0 }, "right" => if upright { -1.0f32 } else { 1.0 }
+                "center" => 0.5, "start" | "self-start" => 0.0, "end" | "self-end" => 1.0
+                "inside" => if far != flipped { 1.0f32 } else { 0.0 }, "outside" => if far != flipped { 0.0f32 } else { 1.0 }
+                _ => if word.ends_with("%") { number(word) / 100.0 } else { -1.0 }
+            }
+            if flipped && share >= 0.0 { share = 1.0 - share }
+            if share >= 0.0 { let at = start + long * share; px = .Some(if far { all - at } else { at }) }
+        }
+    }
+    let put: str = ""
+    if px is .Some(v) { put = "${v}px" } else if parts.len() > 1 { put = parts[1].trim() } else { return .None }
+    l.untie(s, b, prop, "${value[0..from]}$put${value[shut + 1..]}", t, room, over)
+}
+
+/// Rows or columns an area of `position-area` takes, from 0 to 2.
+priv fn read_area(s: str) -> ((u8, u8), (u8, u8)) {
+    let none = (9u8, 9u8)
+    let (row, col) = (none, none)
+    let free: Vec<(u8, u8)> = []
+    for w0 in words(lower(s)) {
+        let w: str = w0.replace("self-", "").replace("block-", "y-").replace("inline-", "x-")
+        let span = w.starts_with("span-")
+        let bare: str = if span { w[5..].clone() } else { w.clone() }
+        let low = bare == "top" || bare == "left" || bare.ends_with("start")
+        let got = if bare == "all" { (0u8, 2u8) } else if bare == "center" { (1u8, 1u8) } else if low { if span { (0u8, 1u8) } else { (0u8, 0u8) } } else if span { (1u8, 2u8) } else { (2u8, 2u8) }
+        if bare == "top" || bare == "bottom" || bare.starts_with("y-") { row = got } else if bare == "left" || bare == "right" || bare.starts_with("x-") { col = got } else { free.push(got) }
+    }
+    if row == none && col == none && free.len() > 0 { row = free[0]; col = free[free.len() - 1] }
+    if row == none { row = if free.len() > 0 { free[0] } else { (0u8, 2u8) } }
+    if col == none { col = if free.len() > 0 { free[0] } else { (0u8, 2u8) } }
+    (row, col)
+}
+/// Where a box in an area stands when it does not say so: at the side of its anchor.
+priv fn area_place(own: Pos, a: (u8, u8)) -> Pos {
+    if own != .Auto && own != .Normal { return own }
+    if a.0 == 0 && a.1 == 2 { .AnchorCenter } else if a.0 == 0 { .End } else if a.1 == 2 { .Start } else { .Center }
+}
+priv fn turn_pos(p: Pos) -> Pos { match p { .Start => .End, .End => .Start, .Near => .Far, .Far => .Near, .Left => .Right, .Right => .Left, _ => p } }
+
+/// Places a box that hangs on an anchor: as it says, or in the first of its other ways that fits.
+pub fn Layout.put_hanging(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32) {
+    let st = s[l.boxes[b.to_u64()].style.to_u64()].clone()
+    let (cw, ch, px, py) = l.frame(s, b)
+    let room = Berth { w: cw, h: ch, x: px, y: py }
+    let tries = st.tied[0].tries.clone()
+    if l.put_way_of(s, f, b, st, Try {}, room) || tries.len() == 0 { return }
+    for t in tries { if l.put_way_of(s, f, b, st, t, room) { return } }
+    let _ = l.put_way_of(s, f, b, st, Try {}, room)
+}
+priv fn Layout.put_way_of(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32, from: Style, how: Try, whole: Berth) -> bool {
+    let st = from.clone()
+    let u = st.tied[0].u
+    for x in how.sets { apply(mut st, x.0, x.1, u) }
+    if how.area != "" { st.tied[0].area = how.area.clone() }
+    let t = st.tied[0].clone()
+    let over = (how.down, how.across)
+    if over.0 { let (a, m) = (st.inset, st.margin); st.inset[0] = a[2]; st.inset[2] = a[0]; st.margin[0] = m[2]; st.margin[2] = m[0]; st.align_self = turn_pos(st.align_self) }
+    if over.1 { let (a, m) = (st.inset, st.margin); st.inset[1] = a[3]; st.inset[3] = a[1]; st.margin[1] = m[3]; st.margin[3] = m[1]; st.justify_self = turn_pos(st.justify_self) }
+    let room = whole
+    if l.anchor_box(s, b, t.to, whole) is .Some(q) {
+        let (x0, y0) = (0.0f32, 0.0f32)
+        if t.area != "" {
+            let (row, col) = read_area(t.area)
+            if over.0 { row = (2 - row.1, 2 - row.0) }
+            if over.1 { col = (2 - col.1, 2 - col.0) }
+            let xs: [f32; 4] = [least(0.0, q.0), q.0, q.0 + q.2, most(whole.w, q.0 + q.2)]
+            let ys: [f32; 4] = [least(0.0, q.1), q.1, q.1 + q.3, most(whole.h, q.1 + q.3)]
+            x0 = xs[col.0.to_u64()]
+            y0 = ys[row.0.to_u64()]
+            room = Berth { w: xs[col.1.to_u64() + 1] - x0, h: ys[row.1.to_u64() + 1] - y0, x: whole.x + x0, y: whole.y + y0, bound: true }
+            st.align_self = area_place(st.align_self, row)
+            st.justify_self = area_place(st.justify_self, col)
+        }
+        room.mid_x = q.0 + q.2 / 2.0 - x0
+        room.mid_y = q.1 + q.3 / 2.0 - y0
+    } else {
+        if st.align_self == .AnchorCenter { st.align_self = .Center }
+        if st.justify_self == .AnchorCenter { st.justify_self = .Center }
+    }
+    for x in t.sets {
+        let prop: str = match x.0 { "top" => if over.0 { "bottom" } else { "top" }, "bottom" => if over.0 { "top" } else { "bottom" }, "left" => if over.1 { "right" } else { "left" }, "right" => if over.1 { "left" } else { "right" }, _ => x.0.clone() }
+        // `inside` and `outside` go by the side it was written for.
+        if l.untie(s, b, prop, x.1, t, room, over) is .Some(v) { st.tied = []; apply(mut st, prop, v, u) }
+    }
+    if st.align_self == .AnchorCenter { for k in [0u64, 2] { if st.inset[k].is_auto() { st.inset[k] = Len {} } } }
+    if st.justify_self == .AnchorCenter { for k in [1u64, 3] { if st.inset[k].is_auto() { st.inset[k] = Len {} } } }
+    st.tied = [t]
+    l.put_as(s, f, b, st, room)
+}

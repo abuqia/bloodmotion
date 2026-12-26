@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""tools/drawn [--frames N] [--lines N] <production or page.html>...: what drawing spends its time on.
+Draws N frames in a row (40) from eight places of each film, one process for each place. `into` is what a layer with a filter holds, `filter` the filter on it,
+`frame` the tiles of the frame itself. Seconds are for the whole film at that rate."""
+import collections, os, re, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); APP = os.environ.get("APP", HERE + "/out/bloodmotion"); REF = os.environ.get("REF", "/opt/judge/refs")
+args = sys.argv[1:]; opt = {"--frames": 40, "--lines": 12}; names = []; CORES = os.cpu_count()
+while args:
+    a = args.pop(0)
+    if a in opt: opt[a] = int(args.pop(0))
+    else: names.append(a)
+def run(page, fps, frames):
+    return subprocess.run([APP, page, "--sums", "--costs", "--played", "--at", ",".join("%.9f" % (f / fps) for f in frames)], capture_output=True, text=True, env={**os.environ, "BLOOD_THREADS": "1", "BLOODMOTION_CACHE": "off"}).stderr
+whole = collections.Counter()
+for name in names:
+    page = name if name.endswith(".html") else next(l.split(None, 1)[1].strip() for l in open(REF + "/list.txt") if l.split()[0] == name)
+    said = subprocess.run([APP, page, "--dry", "--at", "0"], capture_output=True, text=True).stderr; sec = float(re.search(r"([\d.]+) s, \d+ style", said)[1]); fps = float(re.search(r"([\d.]+) fps", said)[1]) or 30
+    n = int(round(sec * fps)); k = min(opt["--frames"], n // 8); starts = [n * i // 8 + (n // 8 - k) // 2 for i in range(8)]
+    with ThreadPoolExecutor(CORES) as pool: got = list(pool.map(lambda s: run(page, fps, range(s, s + k)), starts))
+    kinds = collections.defaultdict(lambda: [0, 0, 0]); draw = sum(int(x) for g in got for x in re.findall(r"^t=.*? draw (\d+) us", g, re.M)); f = n / max(1, 8 * k)
+    for g in got:
+        for c, px, us, what in re.findall(r"^cost (\d+) (\d+) (\d+) (.*)$", g, re.M): q = kinds[what]; q[0] += int(c); q[1] += int(px); q[2] += int(us)
+    print(f"{name}: {n} frames, drawing {draw * f / 1e6:.1f} s, {draw / (8 * k) / 1000:.1f} ms a frame")
+    for what, (c, px, us) in sorted(kinds.items(), key=lambda x: -x[1][2])[:opt["--lines"]]: print(f"  {us * f / 1e6:6.1f} s  {us / (8 * k) / 1000:6.2f} ms a frame, {c / (8 * k):6.2f} times, {us / max(1, px):6.2f} ns a pixel  {what}")
+    for what, (c, px, us) in kinds.items(): whole[what.split(":")[0].split(" ")[0] + (":" + what.split(":")[1] if ":" in what else "")] += us * f / 1e6
+    sys.stdout.flush()
+if len(names) > 1:
+    print(f"all: {sum(whole.values()):.0f} s")
+    for what, s in whole.most_common(40): print(f"  {s:6.1f} s {100 * s / sum(whole.values()):5.1f} %  {what}")

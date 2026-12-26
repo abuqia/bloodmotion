@@ -1,0 +1,16 @@
+<!doctype html><html><!-- at 0.3 --><head><meta charset="utf-8"><title>The edge of a layer that Chrome moves by itself, at fractions of a pixel</title><style>
+body{margin:0;background:#fff}#r{position:relative;width:640px;height:420px}
+i{position:absolute;box-sizing:border-box;width:60px;height:34px;background:#06c}
+.k1{will-change:transform}
+.k2{will-change:transform;border-radius:8px}
+.k3{will-change:transform;box-shadow:0 0 0 3px #f60}
+.k4{will-change:transform;background:none}.k4::before{content:"";position:absolute;inset:4px -5px;background:#06c}
+.k5{animation:k5 1s infinite}@keyframes k5{0%,60%{transform:var(--t)}100%{transform:none}}
+.k6{will-change:opacity}
+.k7{transform:rotate(2deg);will-change:transform}
+.k8{box-shadow:inset 3px 2px 0 1px #f60}
+.k9{box-shadow:inset 0 0 0 3px #f60}
+</style></head><body><div id="r" data-composition-id="main" data-width="640" data-height="420" data-duration="1"></div><script>
+const r = document.getElementById('r');
+for (let y = 0; y < 10; y++) for (let x = 0; x < 8; x++) { const e = document.createElement('i'), t = `translate(${x / 8}px,${x * 3 / 8 % 1}px)`; e.className = 'k' + y; e.style.setProperty('--t', t); if (y !== 7 && y !== 5) e.style.transform = t; e.style.left = 10 + x * 78 + 'px'; e.style.top = 6 + y * 42 + 'px'; r.append(e); }
+</script></body></html>

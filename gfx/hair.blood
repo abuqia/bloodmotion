@@ -1,0 +1,147 @@
+/// Lines no wider than a pixel. Skia draws them as hairlines, each a pair of pixels per step, and thins the color instead.
+namespace kilat.gfx
+
+/// The width in pixels of a stroke that is drawn as a hairline.
+fn thin(width: f32, m: kilat.geom.Mat) -> Option<f32> {
+    if !kilat.geom.Mat.affine(m) { return .None }
+    let x = width * hypot(m.a, m.b)
+    let y = width * hypot(m.c, m.d)
+    if x <= 1.0 && y <= 1.0 { .Some((x + y) * 0.5) } else { .None }
+}
+
+/// The straight steps of a hairline along a path, in pixels.
+fn hair_path(path: kilat.geom.Path, s: Stroke, m: kilat.geom.Mat, mut out: Vec<Seg>) {
+    let more = match s.cap {
+        .Butt => 0.0
+        .Round => 0.3926991
+        .Square => 0.5
+    }
+    for c in contours(path) {
+        if c.pieces.len() == 0 { continue }
+        if s.dash.len() == 0 { hair_contour(c, m, more, mut out) } else { for d in dashes(c, s.dash, s.dash_offset, 1.0) { hair_contour(d, m, more, mut out) } }
+    }
+}
+fn hair_contour(c: Contour, m: kilat.geom.Mat, more: f32, mut out: Vec<Seg>) {
+    let n = c.pieces.len()
+    for i in 0..n {
+        let p = c.pieces[i].map(m)
+        if !c.closed && more > 0.0 {
+            if i == 0 {
+                let t = p.pull(0.0).sized(1.0) ?? Dot { x: 1.0, y: 0.0 }
+                hair_line(p.a.add(t, -more), p.a, mut out)
+            }
+            if i + 1 == n {
+                let t = p.pull(1.0).sized(1.0) ?? Dot { x: 1.0, y: 0.0 }
+                hair_line(p.d, p.d.add(t, more), mut out)
+            }
+        }
+        hair_piece(p, mut out)
+    }
+}
+fn Piece.map(p: Piece, m: kilat.geom.Mat) -> Piece { Piece { a: Dot.of(m, p.a.x, p.a.y), b: Dot.of(m, p.b.x, p.b.y), c: Dot.of(m, p.c.x, p.c.y), d: Dot.of(m, p.d.x, p.d.y), ..p } }
+fn hair_line(a: Dot, b: Dot, mut out: Vec<Seg>) { out.push(Seg { x0: a.x, y0: a.y, x1: b.x, y1: b.y }) }
+fn hair_piece(p: Piece, mut out: Vec<Seg>) {
+    if p.verb == kilat.geom.CONIC {
+        hair_conic(p.a, p.b, p.d, p.w, conic_depth(p.a, p.b, p.d, p.w, 1.0), mut out)
+        return
+    }
+    let n = if p.verb == kilat.geom.LINE { 1u64 } else if p.verb == kilat.geom.QUAD { quad_steps(p.a, p.b, p.d) } else { cubic_steps(p) }
+    let last = p.a
+    for i in 1..=n {
+        let q = if i == n { p.d } else { p.at(i.to_f32() / n.to_f32()) }
+        hair_line(last, q, mut out)
+        last = q
+    }
+}
+/// A conic as the quads Skia makes of it.
+fn hair_conic(a: Dot, b: Dot, d: Dot, w: f32, depth: u32, mut out: Vec<Seg>) {
+    if depth == 0 {
+        hair_piece(Piece { verb: kilat.geom.QUAD, a, b, c: d, d }, mut out)
+        return
+    }
+    let (p, q, half) = cut_conic(a, b, d, w)
+    let m = p.mix(q, 0.5)
+    hair_conic(a, p, m, half, depth - 1, mut out)
+    hair_conic(m, q, d, half, depth - 1, mut out)
+}
+fn quad_steps(a: Dot, b: Dot, c: Dot) -> u64 {
+    let x = std.f32.ceil(std.f32.abs((a.x + c.x) * 0.5 - b.x)).to_u32()
+    let y = std.f32.ceil(std.f32.abs((a.y + c.y) * 0.5 - b.y)).to_u32()
+    let d = std.num.max(x, y) + (std.num.min(x, y) >> 1)
+    1 << std.num.min((33 - d.leading_zeros()) >> 1, 5).to_u64()
+}
+fn cubic_steps(p: Piece) -> u64 {
+    let u = p.a.mix(p.d, 0.33333334)
+    let v = p.a.mix(p.d, 0.6666667)
+    let far = std.f32.max(std.f32.max(std.f32.abs(p.b.x - u.x), std.f32.abs(p.b.y - u.y)), std.f32.max(std.f32.abs(p.c.x - v.x), std.f32.abs(p.c.y - v.y)))
+    let n: u64 = 1
+    let slack: f32 = 0.125
+    while n < 512 && far >= slack {
+        n *= 2
+        slack *= 4.0
+    }
+    n
+}
+/// The hairline of a rounded box.
+fn hair_box(raw: RRect, m: kilat.geom.Mat, mut out: Vec<Seg>) {
+    let p = kilat.geom.Path.new()
+    trace_box(raw, false, mut p)
+    hair_path(p, Stroke { width: 1.0 }, m, mut out)
+}
+/// The coverage of hairlines over `at`, times `share`. Every step lies over the ones before, so thin lines get darker where they meet.
+fn scan_hair(segs: [Seg], share: f32, at: Area, mut c: Cover) {
+    let part = (share * 65536.0 + 0.5).to_i64()
+    c.reset(at)
+    let lo: Vec<i32> = Vec.filled<i32>(at.h(), std.num.max(at.x0, at.x1))
+    let hi: Vec<i32> = Vec.filled<i32>(at.h(), at.x0)
+    for i in 0..c.stride * at.h() { c.mask[i] = 0 }
+    for s in segs { c.hair(s, part, mut lo, mut hi) }
+    for i in 0..at.h() {
+        c.start_row()
+        c.add(lo[i], hi[i], MASK)
+    }
+}
+/// A point in 1/64 of a pixel.
+fn dot6(v: f32) -> i64 { std.f32.trunc(v * 64.0).to_i64() }
+fn Cover.hair(mut c: Cover, s: Seg, part: i64, mut lo: Vec<i32>, mut hi: Vec<i32>) {
+    let (x0, y0, x1, y1) = (dot6(s.x0), dot6(s.y0), dot6(s.x1), dot6(s.y1))
+    let flat = std.f64.abs((x1 - x0).to_f64()) > std.f64.abs((y1 - y0).to_f64())
+    // Along the line first, across it second.
+    let (a, b, u, v) = if flat { (x0, y0, x1, y1) } else { (y0, x0, y1, x1) }
+    if a == u { return }
+    let (a0, b0, a1, b1) = if a < u { (a, b, u, v) } else { (u, v, a, b) }
+    let slope = (b1 - b0) * 65536 / (a1 - a0)
+    let pos = b0 * 1024 + 32768 + if b0 == b1 { 0 } else { (slope * (32 - (a0 & 63)) + 32) >> 6 }
+    let start = a0 >> 6
+    let stop = (a1 + 63) >> 6
+    for i in start..stop {
+        let share = if stop - start == 1 { a1 - a0 } else if i == start { 64 - (a0 & 63) } else if i + 1 == stop && a1 & 63 != 0 { a1 & 63 } else { 64 }
+        let v = (pos >> 8) & 255
+        let k = pos >> 16
+        c.dab(flat, i, k, ((v * share >> 6) * part + 32768) >> 16, mut lo, mut hi)
+        c.dab(flat, i, k - 1, (((255 - v) * share >> 6) * part + 32768) >> 16, mut lo, mut hi)
+        pos += slope
+    }
+}
+/// Lays a bit of coverage over what a pixel has.
+fn Cover.dab(mut c: Cover, flat: bool, along: i64, across: i64, v: i64, mut lo: Vec<i32>, mut hi: Vec<i32>) {
+    let x = (if flat { along } else { across }).to_i32()
+    let y = (if flat { across } else { along }).to_i32()
+    if v == 0 || x < c.at.x0 || x >= c.at.x1 || y < c.at.y0 || y >= c.at.y1 { return }
+    let i = c.byte(x, y)
+    let old = c.mask[i].to_u32()
+    c.mask[i] = (old + mul255(255 - old, v.to_u32())).to_u8()
+    let row = (y - c.at.y0).to_u64()
+    lo[row] = std.num.min(lo[row], x)
+    hi[row] = std.num.max(hi[row], x + 1)
+}
+
+test "a level hairline between two rows covers half of each" {
+    let c = Cover.new()
+    scan_hair([Seg { x0: 1.0, y0: 2.0, x1: 4.5, y1: 2.0 }], 1.0, Area { x0: 0, y0: 0, x1: 8, y1: 4 }, mut c)
+    assert test_at(c, 1, 1) == 127 && test_at(c, 1, 2) == 128 && test_at(c, 4, 2) == 64 && test_at(c, 0, 2) == 0 && test_at(c, 5, 1) == 0
+}
+test "only strokes up to a pixel are hairlines" {
+    assert thin(0.5, kilat.geom.Mat.id()) is .Some(w) && w == 0.5
+    assert thin(0.75, kilat.geom.Mat.scale(2.0, 2.0)) is .None
+}

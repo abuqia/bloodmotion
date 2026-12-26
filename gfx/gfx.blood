@@ -1,0 +1,160 @@
+namespace kilat.gfx
+
+/// Everything that outlives one frame: images, glyph outlines, the caches built from them, and the last frame.
+pub struct Raster { priv store: Store, priv last: Last, priv bench: Bench }
+
+pub fn Raster.new() -> Raster { Raster { store: Store.new(), last: Last.new(), bench: Bench.new() } }
+
+/// Registers a glyph outline in font units, y down.
+pub fn Raster.add_outline(mut r: Raster, move path: kilat.geom.Path) -> u32 {
+    let box = path_box(path)
+    let key = mix_path(15, path)
+    r.store.outlines.push(Outline { path: move path, box, key })
+    (r.store.outlines.len() - 1).to_u32()
+}
+pub fn Raster.add_image(mut r: Raster, move image: Image) -> u32 {
+    let key = image.key()
+    r.store.pics.push(Pic.new(move image, key))
+    (r.store.pics.len() - 1).to_u32()
+}
+pub fn Raster.add_blank(mut r: Raster, w: u32, h: u32) -> u32 {
+    r.store.pics.push(Pic.new(Image.blank(w, h), blank_key(w, h)))
+    (r.store.pics.len() - 1).to_u32()
+}
+/// Replaces the pixels of an image: a new canvas state.
+pub fn Raster.set_image(mut r: Raster, id: u32, move image: Image) { let key = image.key(); r.set_known(id, move image, key) }
+pub fn Raster.set_blank(mut r: Raster, id: u32, w: u32, h: u32) { r.set_known(id, Image.blank(w, h), blank_key(w, h)) }
+/// Replaces the pixels of an image by content that `key` stands for, say a picture of a film.
+pub fn Raster.set_known(mut r: Raster, id: u32, move image: Image, key: u64) {
+    let sheet = r.store.pics[id.to_u64()].sheet
+    r.store.pics[id.to_u64()] = Pic.new(move image, key)
+    r.store.pics[id.to_u64()].sheet = sheet
+}
+/// Says that an image is going to show the picture of a film that `key` stands for, `solid` when that kind of film has no alpha. Its pixels come with `set_film`, before anything draws it.
+pub fn Raster.set_later(mut r: Raster, id: u32, key: u64, solid: bool) { let i = id.to_u64(); r.store.pics[i].version = key; r.store.pics[i].sum = Sum.of(key); r.store.pics[i].opaque = .Some(solid) }
+pub fn Raster.set_film(mut r: Raster, id: u32, move image: Image, key: u64, solid: bool) { r.set_known(id, move image, key); r.store.pics[id.to_u64()].opaque = .Some(solid) }
+/// Lets an image show what another one shows.
+pub fn Raster.set_same(mut r: Raster, id: u32, as_in: u32) { r.store.pics[id.to_u64()] = r.store.pics[as_in.to_u64()].clone() }
+/// The picture `from` starts over, and `to` goes on with what it shows: with its pixels too if they are `needed` for that.
+pub fn Raster.part(mut r: Raster, from: u32, to: u32, needed: bool) {
+    let i = from.to_u64()
+    let (w, h) = (r.store.pics[i].base.w, r.store.pics[i].base.h)
+    let bare = Pic { painted: 0, ..Pic.new(Image { w, h, px: [] }, blank_key(w, h)) }
+    if needed { r.store.pics[to.to_u64()] = std.mem.replace(mut r.store.pics[i], move bare); return }
+    bare.version = r.store.pics[i].version
+    bare.sum = r.store.pics[i].sum
+    r.store.pics[to.to_u64()] = move bare
+}
+/// Takes back the pixels of a picture that nobody needs any more.
+pub fn Raster.empty(mut r: Raster, id: u32) {
+    let p = std.mem.replace(mut r.store.pics[id.to_u64()], Pic.new(Image.blank(0, 0), 0))
+    if p.base.px.len() > 0 { r.store.spare.push(std.mem.replace(mut p.base.px, [])) }
+    let all: u64 = 0
+    for v in r.store.spare { all += v.len() }
+    while all > SPARE { let Ok(v) = try r.store.spare.remove(0) else { break }; all -= v.len() }
+}
+/// Takes the pixels out of a picture that is about to get others.
+pub fn Raster.lift(mut r: Raster, id: u32) -> Image { std.mem.replace(mut r.store.pics[id.to_u64()].base, Image.blank(0, 0)) }
+/// Width and height of a picture.
+pub fn Raster.extent(r: Raster, id: u32) -> (u32, u32) { let i = id.to_u64(); (r.store.pics[i].base.w, r.store.pics[i].base.h) }
+/// Bytes that the pixels of a picture take.
+pub fn Raster.size(r: Raster, id: u32) -> u64 { let i = id.to_u64(); r.store.pics[i].base.w.to_u64() * r.store.pics[i].base.h.to_u64() * 4 }
+/// The number of what the pixels of a picture show now, while steps wait to be drawn on it (`version_of`).
+pub fn Raster.painted(r: Raster, id: u32) -> u64 { r.store.pics[id.to_u64()].painted }
+/// The numbers that steps give to a picture (`Raster.count`).
+@derive(Copy)
+pub struct Count { pub key: u64, priv sum: Sum, priv held: u64, priv held_sum: Sum, priv left: u64 }
+/// Says that these steps are going to be drawn on a picture: on what it shows, or with `fresh` on nothing.
+pub fn Raster.expect(mut r: Raster, id: u32, ops: [Op], fresh: bool) { let n = r.count(id, ops, fresh, 0, 0); r.expect_count(id, n) }
+/// The numbers that these steps give to a picture. They are the same however the steps are cut into lists, also where clips are open: a list
+/// closes the `left` ones that are still open at its end, and the next one opens them again with its first `open` steps.
+pub fn Raster.count(r: Raster, id: u32, ops: [Op], fresh: bool, open: u64, left: u64) -> Count {
+    let i = id.to_u64()
+    let blank = blank_key(r.store.pics[i].base.w, r.store.pics[i].base.h)
+    let on = !fresh && open > 0 && r.store.pics[i].left == open
+    let (k, sum) = if fresh { (blank, Sum.of(blank)) } else if on { r.store.pics[i].held } else { (r.store.pics[i].version, r.store.pics[i].sum) }
+    let from = if on { open } else { 0 }
+    let end = std.num.max(from, ops.len() - left)
+    for q in from..end { k = mix(k, op_key(ops[q], Lens.none(), r.store)); sum.op(ops[q], r.store) }
+    let (held, held_sum) = (k, sum)
+    for q in end..ops.len() { k = mix(k, op_key(ops[q], Lens.none(), r.store)); sum.op(ops[q], r.store) }
+    Count { key: k, sum, held, held_sum, left }
+}
+/// `expect` when the numbers are known.
+pub fn Raster.expect_count(mut r: Raster, id: u32, n: Count) {
+    let i = id.to_u64()
+    r.store.pics[i].version = n.key
+    r.store.pics[i].sum = n.sum
+    r.store.pics[i].held = (n.held, n.held_sum)
+    r.store.pics[i].left = n.left
+}
+/// Lets the pixels of a picture stand for what it shows, however they came about.
+pub fn Raster.know_pixels(mut r: Raster, id: u32) { let i = id.to_u64(); let key = r.store.pics[i].base.key(); r.store.pics[i].version = key; r.store.pics[i].sum = Sum.of(key); r.store.pics[i].left = 0 }
+/// Says that image `id` is a layer of the page: it is sampled as it is, also where it is drawn smaller.
+pub fn Raster.as_sheet(mut r: Raster, id: u32) { r.store.pics[id.to_u64()].sheet = true }
+/// Stands for what a picture shows: equal numbers mean equal pixels, in any run of this program.
+pub fn Raster.version_of(r: Raster, id: u32) -> u64 { r.store.pics[id.to_u64()].version }
+fn Raster.steps_key(r: Raster, ops: [Op]) -> u64 {
+    let k = mix(17, ops.len())
+    for op in ops { k = mix(k, op_key(op, Lens.none(), r.store)) }
+    k
+}
+/// Stands for what a frame shows, in the same way.
+pub fn Raster.key(r: Raster, ops: [Op], w: u32, h: u32, background: Color) -> u64 { mix(mix(blank_key(w, h), r.steps_key(ops)), premul(background).to_u64()) }
+/// Is a picture opaque all over?
+pub fn Raster.hides(mut r: Raster, id: u32) -> bool { r.store.pics[id.to_u64()].hides() }
+pub fn Raster.image(r: Raster, id: u32) -> view Image { r.store.pics[id.to_u64()].base }
+
+/// Draws the scene that image `id` was said to expect. `over`: it starts by wiping the image.
+pub fn Raster.fill(mut r: Raster, scene: Scene, id: u32, over: bool) needs { std.tasks.Tasks } {
+    let i = id.to_u64()
+    let view = r.store.pics[i].area()
+    let plan = plan_ops(scene.ops, view, Lens.none(), 0, mut r.store)
+    let base = if plan.reads(id) { r.store.pics[i].base.clone() } else { std.mem.replace(mut r.store.pics[i].base, Image.blank(0, 0)) }
+    let Image { w, h, px } = move base
+    if px.len() == 0 { px = r.store.room(w.to_u64() * h.to_u64() * 4, over) }
+    let to = px.view_of_mut()
+    let seen = plan.seen(view)
+    r.store.costs.begin()
+    // One walk along many edges costs less than each band finding its place in them. Small steps are not worth the split either.
+    if plan.walks.len() > 0 || seen.w() * seen.h() < 100000 {
+        if !seen.empty() { paint_band(plan, r.store, Sheet { at: view, stride: view.w() * 4 }, FRONT, [seen], .Kept, mut r.bench, mut to) }
+    } else { paint(plan, r.store, view, FRONT, bands_in(view, seen), .Kept, mut to) }
+    let (sum, held, left, sheet) = (r.store.pics[i].sum, r.store.pics[i].held, r.store.pics[i].left, r.store.pics[i].sheet)
+    r.store.pics[i] = Pic { sum, held, left, sheet, ..Pic.new(Image { w, h, px: move px }, r.store.pics[i].version) }
+    r.store.costs.note("picture ${size_word(seen)}", seen)
+    r.store.keep.step()
+}
+/// Room for the pixels of a picture. If the first step covers all of it, whatever is there may stay.
+fn Store.room(mut s: Store, n: u64, over: bool) -> Vec<u8> {
+    for k in 0..s.spare.len() { if over && s.spare[k].len() == n { if (try s.spare.remove(k)).ok() is .Some(v) { return v } } }
+    Vec.zeroed_u8(n)
+}
+/// The part of `view` that the steps can touch.
+fn Plan.seen(p: Plan, view: Area) -> Area {
+    let all = NOWHERE
+    for c in p.cmds { all = all.join(c.area.meet(view)) }
+    all
+}
+/// Whether a step samples image `id`.
+fn Plan.reads(p: Plan, id: u32) -> bool {
+    for t in p.texs { if t.home is .Pic { id: own, .. } { if own == id { return true } } }
+    false
+}
+
+/// Forgets what earlier frames left behind to be used again. A frame has to come out the same without it, and `tools/steady` checks that.
+pub fn Raster.forget(mut r: Raster) { r.last = Last.new(); r.bench = Bench.new(); r.store.keep = Keep.new() }
+/// For each tile of 128 x 64 pixels, row by row: does it show the same as in the frame before? Nothing when no frame was drawn yet.
+pub fn Raster.kept(r: Raster) -> Vec<bool> { r.last.kept.clone() }
+/// The same for a frame that is the last one over again.
+pub fn Raster.all_kept(r: Raster) -> Vec<bool> { Vec.filled<bool>(r.last.keys.len(), true) }
+/// Draws a whole frame as RGBA8 into `out`.
+pub fn Raster.render(mut r: Raster, scene: Scene, w: u32, h: u32, background: Color, mut out: Vec<u8>) needs { std.tasks.Tasks } {
+    let view = Area { x0: 0, y0: 0, x1: w.to_i32(), y1: h.to_i32() }
+    let ground = premul(background)
+    let plan = plan_ops(scene.ops, view, Lens.none(), ground, mut r.store)
+    r.store.costs.begin()
+    r.last.paint(plan, r.store, view, ground, mut out)
+    r.store.costs.note("frame", view)
+    r.store.keep.step()
+}

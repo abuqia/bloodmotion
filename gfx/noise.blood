@@ -1,0 +1,333 @@
+/// SVG turbulence: the reference noise of the specification, with gradients kept in 16 bits as Skia keeps them.
+namespace kilat.gfx
+
+/// Octaves past this one are too faint for 8 bits.
+priv const FINEST: u32 = 20
+
+struct Noise {
+    fx: f32, fy: f32, octaves: u32, fractal: bool
+    /// Noise cells after which the pattern repeats, 0 when it does not.
+    wrap_x: f32, wrap_y: f32
+    lattice: Vec<u8>
+    /// For each of 256 entries: x of the four channels, then y.
+    grads: Vec<f32>
+}
+
+/// The random numbers of the specification.
+fn next_random(seed: i64) -> i64 {
+    let r = 16807 * (seed % 127773) - 2836 * (seed / 127773)
+    if r <= 0 { r + 2147483647 } else { r }
+}
+fn first_seed(seed: f32) -> i64 {
+    let v = std.f32.trunc(std.f32.max(-2147483000.0, std.f32.min(2147483000.0, seed))).to_i64()
+    if v <= 0 { -(v % 2147483646) + 1 } else { v }
+}
+/// `w` and `h` are the tile to stitch, or 0.
+fn Noise.new(fx: f32, fy: f32, octaves: u32, seed: f32, fractal: bool, w: f32, h: f32) -> Noise {
+    let raw: Vec<f32> = []
+    let r = first_seed(seed)
+    for _ in 0..2048 {
+        r = next_random(r)
+        raw.push((r % 512 - 256).to_f32() / 256.0)
+    }
+    let lattice: Vec<u8> = []
+    for i in 0u32..256 { lattice.push(i.to_u8()) }
+    let i: u64 = 255
+    while i > 0 {
+        r = next_random(r)
+        let j = (r % 256).to_u64()
+        let k = lattice[i]
+        lattice[i] = lattice[j]
+        lattice[j] = k
+        i -= 1
+    }
+    let grads: Vec<f32> = Vec.filled<f32>(2048, 0.0)
+    for i in 0..256 { for c in 0..4 {
+        let at = (c * 256 + lattice[i].to_u64()) * 2
+        let l = hypot(raw[at], raw[at + 1])
+        grads[i * 8 + c] = in16(if l > 0.0 { raw[at] / l } else { 0.0 })
+        grads[i * 8 + 4 + c] = in16(if l > 0.0 { raw[at + 1] / l } else { 0.0 })
+    } }
+    let tiled = w > 0.0 && h > 0.0
+    let ax = if tiled { stitched(fx, std.f32.round(w)) } else { fx }
+    let ay = if tiled { stitched(fy, std.f32.round(h)) } else { fy }
+    Noise {
+        fx: ax, fy: ay, octaves: std.num.min(octaves, FINEST), fractal
+        wrap_x: if tiled { std.f32.round(ax * std.f32.round(w)) } else { 0.0 }, wrap_y: if tiled { std.f32.round(ay * std.f32.round(h)) } else { 0.0 }
+        lattice: move lattice, grads: move grads
+    }
+}
+fn in16(v: f32) -> f32 { std.f32.floor((v + 1.0) * 32767.5 + 0.5) * (2.0 / 65535.0) - 1.0 }
+/// The nearest frequency that fits a whole number of cells into a tile.
+fn stitched(f: f32, size: f32) -> f32 {
+    if f == 0.0 || size <= 0.0 { return f }
+    let low = std.f32.floor(size * f) / size
+    let high = std.f32.ceil(size * f) / size
+    if low > 0.0 && f / low < high / f { low } else { high }
+}
+
+@inline(always) fn smooth_step(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }
+@inline(always) fn fold(v: f32, size: f32) -> f32 { if size > 0.0 && v >= size { v - size } else { v } }
+/// What a noise is worked out for: alpha alone in one lane, one color and alpha in two, or everything in four.
+@derive(Copy, Eq)
+struct Lanes { n: u64, color: u64 }
+/// The lanes for channels, given as a bit each for red, green, blue and alpha.
+fn lanes_for(want: u32) -> Lanes {
+    match want & 7 { 0 => Lanes { n: 1, color: 0 }, 1 => Lanes { n: 2, color: 0 }, 2 => Lanes { n: 2, color: 1 }, 4 => Lanes { n: 2, color: 2 }, _ => Lanes { n: 4, color: 0 } }
+}
+/// A noise made ready for the places of a row. `grads` holds for each hash, twice over, x and then y of its gradient for the lanes that count.
+struct Skein { lanes: Lanes, grads: Vec<f32>, reels: Vec<Reel> }
+/// One octave of it. For each pixel: the hashes of the left and right edges of its cell, and for each lane how far into the cell it lies and the same smoothed.
+struct Reel { times: f32, sides: Vec<u8>, dx: Vec<f32>, sx: Vec<f32> }
+fn Skein.none() -> Skein { Skein { lanes: Lanes { n: 0, color: 0 }, grads: [], reels: [] } }
+/// `xs` holds whole eights of places in cells of the first octave.
+fn Noise.skein(n: Noise, xs: [f32], lanes: Lanes) -> Skein {
+    let of: Vec<u64> = if lanes.n == 1 { [3] } else if lanes.n == 2 { [lanes.color, 3] } else { [0, 1, 2, 3] }
+    let grads: Vec<f32> = []
+    for h in 0..512u64 { for half in 0..2u64 { for c in of { grads.push(n.grads[(h & 255) * 8 + half * 4 + c]) } } }
+    let out: Vec<Reel> = []
+    let times: f32 = 1.0
+    for _ in 0..n.octaves {
+        let r = Reel { times, sides: [], dx: [], sx: [] }
+        for x in xs {
+            let v = x * times
+            let cell = std.f32.floor(v)
+            let d = v - cell
+            r.sides.push(n.lattice[(fold(cell, n.wrap_x * times).to_i32() & 255).to_u64()])
+            r.sides.push(n.lattice[(fold(cell + 1.0, n.wrap_x * times).to_i32() & 255).to_u64()])
+            for _ in 0..lanes.n { r.dx.push(d); r.sx.push(smooth_step(d)) }
+        }
+        out.push(move r)
+        times *= 2.0
+    }
+    Skein { lanes, grads: move grads, reels: move out }
+}
+
+/// The noise along one line of cell corners: `at` is what the corners give there, `up` what they add for every cell further down. Good for the columns `lo` to `hi`.
+struct Ridge { row: i32, lo: u64, hi: u64, at: Vec<f32>, up: Vec<f32> }
+priv const FLAT: Ridge = Ridge { row: 0, lo: 0, hi: 0, at: [], up: [] }
+/// What the rows of a strip share: for each octave the lines of corners above and below the last row.
+struct Rows { sum: Vec<f32>, mixed: [f32; 2048], above: Vec<Ridge>, below: Vec<Ridge> }
+fn Rows.new() -> Rows { Rows { sum: [], mixed: [0.0; 2048], above: [], below: [] } }
+/// With fewer cells than this to a row of pixels, most rows stand between the same corners as the one before.
+priv const SPARSE: f32 = 0.8
+
+/// What a table says about the eight lanes from byte `at` of `sides` on, at their left edges or, with `side` 8, at their right ones: first x, then y.
+@inline(always) fn all_at(t: [f32], sides: u64) -> (simd<f32, 8>, simd<f32, 8>) {
+    let a = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(t, (sides & 255) * 8))
+    let b = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(t, ((sides >> 16) & 255) * 8))
+    (std.simd.f32x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]), std.simd.f32x8.from_array([a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7]]))
+}
+@inline(always) fn two_at(t: [f32], sides: u64) -> (simd<f32, 8>, simd<f32, 8>) {
+    let a = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(t, (sides & 255) * 4))
+    let b = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(t, ((sides >> 16) & 255) * 4))
+    let c = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(t, ((sides >> 32) & 255) * 4))
+    let d = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(t, ((sides >> 48) & 255) * 4))
+    (std.simd.f32x8.from_array([a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1]]), std.simd.f32x8.from_array([a[2], a[3], b[2], b[3], c[2], c[3], d[2], d[3]]))
+}
+@inline(always) fn one_at(t: [f32], sides: u64, more: u64) -> (simd<f32, 8>, simd<f32, 8>) {
+    let a = std.simd.f32x2.to_array(std.simd.f32x2.load_slice(t, (sides & 255) * 2))
+    let b = std.simd.f32x2.to_array(std.simd.f32x2.load_slice(t, ((sides >> 16) & 255) * 2))
+    let c = std.simd.f32x2.to_array(std.simd.f32x2.load_slice(t, ((sides >> 32) & 255) * 2))
+    let d = std.simd.f32x2.to_array(std.simd.f32x2.load_slice(t, ((sides >> 48) & 255) * 2))
+    let e = std.simd.f32x2.to_array(std.simd.f32x2.load_slice(t, (more & 255) * 2))
+    let f = std.simd.f32x2.to_array(std.simd.f32x2.load_slice(t, ((more >> 16) & 255) * 2))
+    let g = std.simd.f32x2.to_array(std.simd.f32x2.load_slice(t, ((more >> 32) & 255) * 2))
+    let h = std.simd.f32x2.to_array(std.simd.f32x2.load_slice(t, ((more >> 48) & 255) * 2))
+    (std.simd.f32x8.from_array([a[0], b[0], c[0], d[0], e[0], f[0], g[0], h[0]]), std.simd.f32x8.from_array([a[1], b[1], c[1], d[1], e[1], f[1], g[1], h[1]]))
+}
+/// The same for `lanes` lanes a pixel, from pixel `p` on.
+@inline(always) fn edges_at(t: [f32], r: Reel, lanes: u64, p: u64, right: u64) -> (simd<f32, 8>, simd<f32, 8>) {
+    if lanes == 4 { return all_at(t, std.bytes.load_u32_le(r.sides, p * 2).to_u64() >> right) }
+    let first = std.bytes.load_u64_le(r.sides, p * 2) >> right
+    if lanes == 2 { two_at(t, first) } else { one_at(t, first, std.bytes.load_u64_le(r.sides, p * 2 + 8) >> right) }
+}
+/// Works out a line of corners, unless it is there already.
+fn Skein.ridge(s: Skein, k: u64, row: i32, from: u64, end: u64, mut o: Ridge) {
+    let lanes = s.lanes.n
+    let r = s.reels[k]
+    let (lo, hi) = (from, end)
+    if o.row == row && o.lo < o.hi {
+        if o.lo <= lo && o.hi >= hi { return }
+        lo = std.num.min(lo, o.lo)
+        hi = std.num.max(hi, o.hi)
+    }
+    if o.at.len() < r.dx.len() { o.at = Vec.filled<f32>(r.dx.len(), 0.0); o.up = Vec.filled<f32>(r.dx.len(), 0.0) }
+    o.row = row
+    o.lo = lo
+    o.hi = hi
+    let first = (row & 255).to_u64() * lanes * 2
+    let t = s.grads[first..first + 512 * lanes]
+    if lanes == 4 { line_of(t, r, 4, lo, hi, mut o) } else if lanes == 2 { line_of(t, r, 2, lo, hi, mut o) } else { line_of(t, r, 1, lo, hi, mut o) }
+}
+@inline(always) fn line_of(t: [f32], r: Reel, lanes: u64, lo: u64, hi: u64, mut o: Ridge) {
+    let i = lo * lanes
+    while i < hi * lanes {
+        let (dx, sx) = (std.simd.f32x8.load_slice(r.dx, i), std.simd.f32x8.load_slice(r.sx, i))
+        let (lx, ly) = edges_at(t, r, lanes, i / lanes, 0)
+        let (rx, ry) = edges_at(t, r, lanes, i / lanes, 8)
+        let left = lx * dx
+        let right = rx * (dx - f8(1.0))
+        std.simd.f32x8.store_slice(left + (right - left) * sx, mut o.at, i)
+        std.simd.f32x8.store_slice(ly + (ry - ly) * sx, mut o.up, i)
+        i += 8
+    }
+}
+
+/// Adds octave `k` along a row, from the lines of corners above and below it.
+fn Skein.glide(s: Skein, n: Noise, k: u64, y: f32, lo: u64, hi: u64, mut m: Rows) {
+    let times = s.reels[k].times
+    let wy = n.wrap_y * times
+    let y0 = std.f32.floor(y * times)
+    let dy = y * times - y0
+    let t = fold(y0, wy).to_i32()
+    let b = fold(y0 + 1.0, wy).to_i32()
+    while m.above.len() <= k { m.above.push(FLAT.clone()); m.below.push(FLAT.clone()) }
+    let above = std.mem.replace(mut m.above[k], FLAT.clone())
+    let below = std.mem.replace(mut m.below[k], FLAT.clone())
+    // One line further down, what was below is above.
+    if above.row != t && below.row == t { let c = move above; above = move below; below = move c }
+    s.ridge(k, t, lo, hi, mut above)
+    s.ridge(k, b, lo, hi, mut below)
+    let (down, rise, sy, share) = (f8(dy), f8(dy - 1.0), f8(smooth_step(dy)), f8(1.0 / times))
+    let i = lo * s.lanes.n
+    while i < hi * s.lanes.n {
+        let up = std.simd.f32x8.load_slice(above.at, i) + std.simd.f32x8.load_slice(above.up, i) * down
+        let low = std.simd.f32x8.load_slice(below.at, i) + std.simd.f32x8.load_slice(below.up, i) * rise
+        let v = up + (low - up) * sy
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(m.sum, i) + (if n.fractal { v } else { std.simd.f32x8.abs(v) }) * share, mut m.sum, i)
+        i += 8
+    }
+    m.above[k] = move above
+    m.below[k] = move below
+}
+/// Adds one octave along a row whose neighbours lie in other cells. The upper and lower edge of the cells are mixed first, for each of the
+/// 256 hashes, into a slope and a height per lane. What is left for a pixel is a mix of two of them.
+fn Skein.octave(s: Skein, n: Noise, k: u64, y: f32, lo: u64, hi: u64, mut m: Rows) {
+    let lanes = s.lanes.n
+    let times = s.reels[k].times
+    let wy = n.wrap_y * times
+    let y0 = std.f32.floor(y * times)
+    let dy = y * times - y0
+    let sy = smooth_step(dy)
+    let (t, b) = ((fold(y0, wy).to_i32() & 255).to_u64() * lanes * 2, (fold(y0 + 1.0, wy).to_i32() & 255).to_u64() * lanes * 2)
+    let (e, f) = (dy, dy - 1.0)
+    let up = std.simd.f32x8.from_array(if lanes == 4 { [1.0, 1.0, 1.0, 1.0, e, e, e, e] } else if lanes == 2 { [1.0, 1.0, e, e, 1.0, 1.0, e, e] } else { [1.0, e, 1.0, e, 1.0, e, 1.0, e] }) * f8(1.0 - sy)
+    let low = std.simd.f32x8.from_array(if lanes == 4 { [1.0, 1.0, 1.0, 1.0, f, f, f, f] } else if lanes == 2 { [1.0, 1.0, f, f, 1.0, 1.0, f, f] } else { [1.0, f, 1.0, f, 1.0, f, 1.0, f] }) * f8(sy)
+    let i: u64 = 0
+    while i < 512 * lanes {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(s.grads, t + i) * up + std.simd.f32x8.load_slice(s.grads, b + i) * low, mut m.mixed, i)
+        i += 8
+    }
+    if lanes == 4 { cells_of(s.reels[k], 4, n.fractal, lo, hi, mut m) } else if lanes == 2 { cells_of(s.reels[k], 2, n.fractal, lo, hi, mut m) } else { cells_of(s.reels[k], 1, n.fractal, lo, hi, mut m) }
+}
+@inline(always) fn cells_of(r: Reel, lanes: u64, fractal: bool, lo: u64, hi: u64, mut m: Rows) {
+    let share = f8(1.0 / r.times)
+    let i = lo * lanes
+    while i < hi * lanes {
+        let dx = std.simd.f32x8.load_slice(r.dx, i)
+        let (lx, ly) = edges_at(m.mixed, r, lanes, i / lanes, 0)
+        let (rx, ry) = edges_at(m.mixed, r, lanes, i / lanes, 8)
+        let left = lx * dx + ly
+        let right = rx * (dx - f8(1.0)) + ry
+        let v = left + (right - left) * std.simd.f32x8.load_slice(r.sx, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(m.sum, i) + (if fractal { v } else { std.simd.f32x8.abs(v) }) * share, mut m.sum, i)
+        i += 8
+    }
+}
+/// The noise along a row, not premultiplied, in `m.sum`. `step` is how many cells of the first octave lie between two rows.
+fn Skein.row(s: Skein, n: Noise, step: f32, y: f32, lo: u64, hi: u64, mut m: Rows) {
+    let lanes = s.lanes.n
+    if s.reels.len() > 0 && m.sum.len() < s.reels[0].dx.len() { m.sum = Vec.filled<f32>(s.reels[0].dx.len(), 0.0) }
+    if s.reels.len() == 0 && m.sum.len() < hi * lanes { m.sum = Vec.filled<f32>(hi * lanes, 0.0) }
+    std.slice.fill(mut m.sum[lo * lanes..hi * lanes], 0.0)
+    for k in 0..s.reels.len() { if step * s.reels[k].times < SPARSE { s.glide(n, k, y, lo, hi, mut m) } else { s.octave(n, k, y, lo, hi, mut m) } }
+}
+/// The columns `lo` to `hi` of a row as premultiplied pixels, whole eights. Colors that nobody asked for stay black.
+fn Skein.stretch(s: Skein, n: Noise, step: f32, y: f32, lo: u64, hi: u64, mut m: Rows, mut o: [u8]) {
+    s.row(n, step, y, lo, hi, mut m)
+    let shift = w32((s.lanes.color * 8).to_u32())
+    let x = lo
+    while x < hi {
+        if s.lanes.n == 1 { std.simd.u32x8.store(in_bytes(n, std.simd.f32x8.load_slice(m.sum, x)) << w32(24), mut o, x * 4) } else if s.lanes.n == 2 {
+            let a = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(m.sum, x * 2))
+            let b = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(m.sum, x * 2 + 8))
+            let color = share_of(n, std.simd.f32x8.from_array([a[0], a[2], a[4], a[6], b[0], b[2], b[4], b[6]]))
+            let alpha = share_of(n, std.simd.f32x8.from_array([a[1], a[3], a[5], a[7], b[1], b[3], b[5], b[7]]))
+            std.simd.u32x8.store((whole8(color * alpha * f8(255.0) + f8(0.5)) << shift) | (whole8(alpha * f8(255.0) + f8(0.5)) << w32(24)), mut o, x * 4)
+        } else {
+            // Two pixels a time.
+            for i in 0..4u64 {
+                let c = share_of(n, std.simd.f32x8.load_slice(m.sum, x * 4 + i * 8))
+                let a = std.simd.f32x8.to_array(c)
+                bytes8(whole8(c * std.simd.f32x8.from_array([a[3], a[3], a[3], 1.0, a[7], a[7], a[7], 1.0]) * f8(255.0) + f8(0.5)), mut o, x * 4 + i * 8)
+            }
+        }
+        x += 8
+    }
+}
+/// Noise as shares between 0 and 1, and the same in 255 steps.
+@inline(always) fn share_of(n: Noise, v: simd<f32, 8>) -> simd<f32, 8> { unit8(if n.fractal { v * f8(0.5) + f8(0.5) } else { v }) }
+@inline(always) fn in_bytes(n: Noise, v: simd<f32, 8>) -> simd<u32, 8> { whole8(share_of(n, v) * f8(255.0) + f8(0.5)) }
+
+test "random numbers follow the specification" {
+    // Its text gives 1043618065 as the 10000th number after a seed of 1.
+    let r = first_seed(1.0)
+    for _ in 0..10000 { r = next_random(r) }
+    assert r == 1043618065
+    assert first_seed(0.0) == 1 && first_seed(-3.7) == 4 && first_seed(2.9) == 2
+}
+test "noise is zero on the corners of its cells" {
+    let n = Noise.new(0.1, 0.1, 1, 0.0, false, 0.0, 0.0)
+    for step in [0.1f32, 1.0] {
+        let m = Rows.new()
+        n.skein([1.0f32, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0], lanes_for(15)).row(n, step, 2.0, 0, 8, mut m)
+        for c in m.sum { assert c < 0.0001 }
+    }
+    assert Noise.new(0.03, 0.03, 1, 0.0, false, 100.0, 100.0).fx == 0.03
+}
+test "noise is what the specification computes corner by corner, both ways" {
+    let n = Noise.new(0.3, 0.3, 3, 7.0, true, 40.0, 40.0)
+    let xs: Vec<f32> = [0.4, 1.9, 7.25, 11.8, 0.7, 2.6, 3.1, 9.9]
+    for step in [0.1f32, 1.0] {
+        let m = Rows.new()
+        for y in [5.7f32, 5.8, 6.4, 7.4, 2.2] {
+            n.skein(xs, lanes_for(15)).row(n, step, y, 0, 8, mut m)
+            for i in 0..8u64 { for c in 0..4u64 {
+                let want: f32 = 0.0
+                for k in [1.0f32, 2.0, 4.0] {
+                    let (cx, cy) = (std.f32.floor(xs[i] * k), std.f32.floor(y * k))
+                    let (dx, dy) = (xs[i] * k - cx, y * k - cy)
+                    let edge: [f32; 4] = [0.0; 4]
+                    for e in 0..4u64 {
+                        let (ox, oy) = ((e & 1).to_f32(), (e >> 1).to_f32())
+                        let h = n.lattice[(fold(cx + ox, n.wrap_x * k).to_i32() & 255).to_u64()].to_i32() + fold(cy + oy, n.wrap_y * k).to_i32()
+                        let g = (h & 255).to_u64() * 8 + c
+                        edge[e] = n.grads[g] * (dx - ox) + n.grads[g + 4] * (dy - oy)
+                    }
+                    let (up, low) = (edge[0] + (edge[1] - edge[0]) * smooth_step(dx), edge[2] + (edge[3] - edge[2]) * smooth_step(dx))
+                    want += (up + (low - up) * smooth_step(dy)) / k
+                }
+                assert std.f32.abs(m.sum[i * 4 + c] - want) < 0.00001
+            } }
+        }
+    }
+}
+test "a few channels are the ones of all four, for any stretch of a row" {
+    for fractal in [true, false] { for want in [8u32, 9, 10, 12] {
+        let n = Noise.new(0.02, 0.13, 4, 3.0, fractal, 0.0, 0.0)
+        let xs: Vec<f32> = []
+        for i in 0..64 { xs.push((i.to_f32() + 0.5) * n.fx) }
+        let (all, few) = (n.skein(xs, lanes_for(15)), n.skein(xs, lanes_for(want)))
+        let (whole, part) = (Rows.new(), Rows.new())
+        let (a, b): (Vec<u8>, Vec<u8>) = (Vec.zeroed_u8(64 * 4), Vec.zeroed_u8(64 * 4))
+        for j in 0..40u64 {
+            let y = (j.to_f32() + 0.5) * n.fy
+            let (lo, hi) = (j % 3 * 8, 64 - j % 5 * 8)
+            let (to, at) = (a.view_of_mut(), b.view_of_mut())
+            all.stretch(n, n.fy, y, 0, 64, mut whole, mut to)
+            few.stretch(n, n.fy, y, lo, hi, mut part, mut at)
+            for i in lo..hi { for c in 0..4u64 { assert b[i * 4 + c] == if (want >> c.to_u32()) & 1 == 1 { a[i * 4 + c] } else { 0 } } }
+        }
+    } }
+}

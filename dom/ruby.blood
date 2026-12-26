@@ -1,0 +1,92 @@
+/// Small letters over words: `<ruby>`. What stands before an <rt> and the <rt> itself make a column in the line, the words below and the small letters above, each in the middle.
+namespace kilat.dom
+
+pub fn Layout.ruby(mut l: Layout, d: Doc, mut c: Cascade, b: u32, sid: u32) {
+    let kids: Vec<u32> = []
+    let some = false
+    let k = l.boxes[b.to_u64()].first
+    while k != NONE { kids.push(k); if l.is_over(d, k) { some = true }; k = l.boxes[k.to_u64()].next }
+    if !some { return }
+    let inh = c.pool[sid.to_u64()].inh.clone()
+    l.boxes[b.to_u64()].first = NONE
+    l.boxes[b.to_u64()].last = NONE
+    let held: Vec<u32> = []
+    for x in kids {
+        if !l.is_over(d, x) { held.push(x); continue }
+        let column = c.own(Style { inh: Inh { align: .Center, indent: Len {}, ..inh.clone() }, inner: .Root }, sid)
+        let low = c.own(Style { inh: Inh { align: .Center, indent: Len {}, line_kind: 0, wrap: false, ..inh.clone() }, inline: false }, sid)
+        let from = l.boxes[x.to_u64()].style
+        let st = c.pool[from.to_u64()].clone()
+        st.inline = false
+        st.inner = .Root
+        st.inh.align = .Center
+        st.inh.wrap = false
+        let high = c.own(st, from)
+        let q = l.add(b, Bx { node: NONE, style: column, kind: .Block })
+        l.boxes[x.to_u64()].style = high
+        l.boxes[x.to_u64()].kind = .Block
+        l.adopt(q, x)
+        let base = l.add(q, Bx { node: NONE, style: low, kind: .Block })
+        for y in held { l.adopt(base, y) }
+        l.rubies.push((q, x, base))
+        held = []
+    }
+    for y in held { l.adopt(b, y) }
+}
+priv fn Layout.is_over(l: Layout, d: Doc, b: u32) -> bool {
+    let x: view Bx = l.boxes[b.to_u64()]
+    x.kind == .Inline && x.node != NONE && x.which == REAL && d.nodes[x.node.to_u64()].tag == "rt"
+}
+/// All text in a box, and whether anything stands before a box in its text.
+priv fn Layout.said(l: Layout, b: u32) -> str {
+    let out: str = l.boxes[b.to_u64()].text.clone()
+    let k = l.boxes[b.to_u64()].first
+    while k != NONE { out.push(l.said(k)); k = l.boxes[k.to_u64()].next }
+    out
+}
+priv fn Layout.has_before(l: Layout, b: u32) -> bool {
+    let at = b
+    loop {
+        let up = l.boxes[at.to_u64()].parent
+        if up == NONE { return false }
+        let k = l.boxes[up.to_u64()].first
+        while k != NONE && k != at { if l.said(k).trim() != "" { return true }; k = l.boxes[k.to_u64()].next }
+        if l.boxes[up.to_u64()].kind != .Inline { return false }
+        at = up
+    }
+}
+/// Where an em begins over the baseline, in the middle of what the font takes for a line.
+priv fn em_top(m: kilat.font.Metrics) -> f32 { (m.ascent - m.descent + 1.0) / 2.0 }
+/// Small letters take the room of their em, right on top of the em of the words. Wide ones reach half of theirs over the text beside them.
+pub fn Page.size_rubies(mut p: Page) needs { std.sys.Fs, std.sys.Stdio } {
+    for x in p.lay.rubies.clone() {
+        let (q, k, w) = (x.0.to_u64(), x.1.to_u64(), x.2.to_u64())
+        let (low, high) = (p.cascade.pool[p.lay.boxes[w].style.to_u64()].clone(), p.cascade.pool[p.lay.boxes[k].style.to_u64()].clone())
+        let (la, ha) = (p.fonts.pick(p.files, p.cascade.sheet, low.inh), p.fonts.pick(p.files, p.cascade.sheet, high.inh))
+        if p.fonts.lists[la.to_u64()].len() == 0 || p.fonts.lists[ha.to_u64()].len() == 0 { continue }
+        let (em_low, em_high) = (em_top(p.fonts.faces[p.fonts.lists[la.to_u64()][0].to_u64()].metrics), em_top(p.fonts.faces[p.fonts.lists[ha.to_u64()][0].to_u64()].metrics))
+        let (asc, _, _) = p.fonts.height(la, low.inh.size)
+        let (a, d, _) = p.fonts.height(ha, high.inh.size)
+        let size = high.inh.size
+        high.inh.line_kind = 2
+        high.inh.line = 2.0 * std.f32.round(em_high * size) - a + d
+        high.border_box = false
+        high.h = px(size)
+        high.margin[2] = px(em_low * low.inh.size - asc)
+        p.lay.boxes[q].above = most(0.0, em_low * low.inh.size + size - asc)
+        let over = p.fonts.shape(p.files, ha, high.inh, p.lay.said(x.1).trim())
+        let under = p.fonts.shape(p.files, la, low.inh, p.lay.said(x.2).trim())
+        let more = p.fonts.shaped[over.to_u64()].width - p.fonts.shaped[under.to_u64()].width
+        if more > 0.0 {
+            let st = p.cascade.pool[p.lay.boxes[q].style.to_u64()].clone()
+            let by = least(more / 2.0, size / 2.0)
+            st.margin[1] = px(-by)
+            if p.lay.has_before(x.0) { st.margin[3] = px(-by) }
+            p.lay.boxes[q].style = p.cascade.own(st, p.lay.boxes[q].style)
+        }
+        let id = p.cascade.own(high, p.lay.boxes[k].style)
+        let t = p.lay.boxes[k].first
+        while t != NONE { if p.lay.boxes[t.to_u64()].style == p.lay.boxes[k].style { p.lay.boxes[t.to_u64()].style = id }; t = p.lay.boxes[t.to_u64()].next }
+        p.lay.boxes[k].style = id
+    }
+}

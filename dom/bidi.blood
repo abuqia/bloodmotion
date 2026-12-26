@@ -1,0 +1,292 @@
+namespace kilat.dom
+
+/// What a character does to the direction of the text around it, by UAX 9.
+@derive(Copy, Eq)
+priv enum Way9 { L, R, AL, EN, ES, ET, AN, CS, NSM, BN, S, WS, ON }
+
+/// Whether a text holds anything that runs from right to left.
+pub fn has_rtl(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        // Hebrew and Arabic letters start with bytes D6 to DF, their other forms with E0 A0, EF AC to EF BB, and F0 90.
+        if b >= 0xd6 && b <= 0xdf { return true }
+        if (b == 0xe0 || b == 0xe2 || b == 0xef || b == 0xf0) && i + 2 < s.len() { let k = i; if is_rtl(next_char(s, mut k)) { return true } }
+        i += 1
+    }
+    false
+}
+priv fn is_rtl(c: u32) -> bool { let k = way_of(c); k == .R || k == .AL || k == .AN || c == 0x200f || c == 0x202b || c == 0x202e || c == 0x2067 }
+
+priv fn way_of(c: u32) -> Way9 {
+    if c < 128 {
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { return .L }
+        if c >= 48 && c <= 57 { return .EN }
+        return match c.to_u8() { '+' | '-' => .ES, '#' | '$' | '%' => .ET, ',' | '.' | '/' | ':' => .CS, ' ' => .WS, '\t' => .S, '\n' => .WS, _ => .ON }
+    }
+    if c == 0x200f { return .R }
+    if c == 0x200e { return .L }
+    if (c >= 0x200b && c <= 0x200d) || c == 0xfeff || c == 0xad { return .BN }
+    if c == 0xa0 || c == 0x202f { return .CS }
+    if (c >= 0xa2 && c <= 0xa5) || c == 0xb0 || c == 0xb1 || (c >= 0x20a0 && c <= 0x20cf) || (c >= 0x2030 && c <= 0x2034) || c == 0x66a { return .ET }
+    if c >= 0x2000 && c <= 0x200a { return .WS }
+    if (c >= 0x660 && c <= 0x669) || c == 0x66b || c == 0x66c || (c >= 0x600 && c <= 0x605) || c == 0x6dd { return .AN }
+    if c >= 0x6f0 && c <= 0x6f9 { return .EN }
+    if kilat.font.is_mark(c) { return .NSM }
+    if (c >= 0x590 && c <= 0x5ff) || (c >= 0x7c0 && c <= 0x85f) || (c >= 0xfb1d && c <= 0xfb4f) || (c >= 0x10800 && c <= 0x10fff) || (c >= 0x1e800 && c <= 0x1edff) { return .R }
+    if c == 0x60c { return .CS }
+    if c == 0x606 || c == 0x607 || c == 0x60e || c == 0x60f { return .ON }
+    if (c >= 0x608 && c <= 0x7bf) || (c >= 0x860 && c <= 0x8ff) || (c >= 0xfb50 && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfefe) || (c >= 0x1ee00 && c <= 0x1eeff) { return .AL }
+    if c == 0xab || c == 0xbb || c == 0xa1 || c == 0xa6 || c == 0xa7 || c == 0xa8 || c == 0xa9 || c == 0xac || c == 0xae || c == 0xb4 || c == 0xb6 || c == 0xb7 || c == 0xb8 || c == 0xbf || c == 0xd7 || c == 0xf7 { return .ON }
+    if (c >= 0x2010 && c <= 0x2029) || (c >= 0x2035 && c <= 0x205e) || (c >= 0x2190 && c <= 0x2335) || (c >= 0x2460 && c <= 0x249b) || (c >= 0x2500 && c <= 0x27ff) || (c >= 0x2900 && c <= 0x2bff) || (c >= 0x3001 && c <= 0x3004) || (c >= 0x3008 && c <= 0x3020) || c == 0xfffc || (c >= 0x1f000 && c <= 0x1faff) { return .ON }
+    .L
+}
+priv fn bracket(c: u32) -> (u32, bool) {
+    match c { 40 => (41, true), 91 => (93, true), 123 => (125, true), 41 => (41, false), 93 => (93, false), 125 => (125, false), 0x300c => (0x300d, true), 0x300d => (0x300d, false), _ => (0, false) }
+}
+
+/// The level of every byte of a text whose lines run in direction `rtl`. Odd levels run from right to left.
+pub fn bidi_levels(s: str, rtl: bool, plain: bool) -> Vec<u8> {
+    let base: u8 = if rtl { 1 } else { 0 }
+    let out = Vec.filled<u8>(s.len() + 1, base)
+    let from: u64 = 0
+    while from < s.len() {
+        // Every forced line is a paragraph of its own.
+        let to = std.text.find_from(s, "\n", from) ?? s.len()
+        if plain {
+            // `unicode-bidi: plaintext`: the first letter decides.
+            let i = from
+            base = 0
+            while i < to { let k = way_of(next_char(s, mut i)); if k == .L { break }; if k == .R || k == .AL { base = 1; break } }
+        }
+        level_isles(s, from, to, base, false, mut out)
+        if to < s.len() { out[to] = base }
+        from = to + 1
+    }
+    out[s.len()] = base
+    out
+}
+/// The level of a stretch inside one of level `up`.
+pub fn next_level(up: u8, rtl: bool) -> u8 { if (up % 2 == 1) == rtl { up + 2 } else { up + 1 } }
+/// Finds the levels of a stretch at `level`. Parts between a mark of direction and its end are worked out on their own and count as one neutral sign outside.
+priv fn level_isles(s: str, from: u64, to: u64, level: u8, forced: bool, mut out: Vec<u8>) {
+    let any = false
+    let i = from
+    while i < to { if s.byte(i) == 0xe2 { let k = i; let c = next_char(s, mut k); if opens9(c) || closes9(c) { any = true; break } }; i += 1 }
+    if !any {
+        if forced { for q in from..to { out[q] = level } } else if level < 2 { level_part(s, from, to, level, mut out) } else {
+            let t = s[from..to].clone()
+            let own = Vec.filled<u8>(t.len() + 1, level % 2)
+            level_part(t, 0, t.len(), level % 2, mut own)
+            for q in 0..t.len() { out[from + q] = own[q] + level - level % 2 }
+        }
+        return
+    }
+    let flat: str = ""
+    let at: Vec<u64> = []
+    i = from
+    while i < to {
+        let k = i
+        let c = next_char(s, mut i)
+        if !opens9(c) { for q in k..i { at.push(q) }; flat.push(s[k..i]); continue }
+        let inner = i
+        let deep: u32 = 1
+        let end = to
+        while i < to { let k = i; let c = next_char(s, mut i); if opens9(c) { deep += 1 } else if closes9(c) { deep -= 1; if deep == 0 { end = k; break } } }
+        let rtl = c == 0x202b || c == 0x202e || c == 0x2067
+        if c == 0x2068 { let j = inner; while j < end { let w = way_of(next_char(s, mut j)); if w == .L { break }; if w == .R || w == .AL { rtl = true; break } } }
+        level_isles(s, inner, end, next_level(level, rtl), c == 0x202d || c == 0x202e, mut out)
+        for q in k..k + 3 { at.push(q) }
+        for q in end..i { out[q] = level }
+        flat.push(std.text.from_scalar(0xfffc))
+    }
+    let own = Vec.filled<u8>(flat.len() + 1, level % 2)
+    if !forced { level_part(flat, 0, flat.len(), level % 2, mut own) }
+    for q in 0..flat.len() { out[at[q]] = own[q] + level - level % 2 }
+}
+priv fn opens9(c: u32) -> bool { c == 0x202a || c == 0x202b || c == 0x202d || c == 0x202e || (c >= 0x2066 && c <= 0x2068) }
+priv fn closes9(c: u32) -> bool { c == 0x202c || c == 0x2069 }
+priv fn level_part(s: str, from: u64, to: u64, base: u8, mut out: Vec<u8>) {
+    let at: Vec<u64> = []
+    let cp: Vec<u32> = []
+    let w: Vec<Way9> = []
+    let i = from
+    while i < to { at.push(i); let c = next_char(s, mut i); cp.push(c); w.push(way_of(c)) }
+    let n = w.len()
+    let raw = w.clone()
+    let edge: Way9 = if base == 1 { .R } else { .L }
+    // Marks and numbers
+    let prev = edge
+    let strong = edge
+    for k in 0..n {
+        if w[k] == .NSM || w[k] == .BN { w[k] = prev }
+        if w[k] == .L || w[k] == .R || w[k] == .AL { strong = w[k] }
+        if w[k] == .EN && strong == .AL { w[k] = .AN }
+        prev = w[k]
+    }
+    for k in 0..n { if w[k] == .AL { w[k] = .R } }
+    for k in 1..std.num.max(n, 1) {
+        if k + 1 >= n { break }
+        if w[k] == .ES && w[k - 1] == .EN && w[k + 1] == .EN { w[k] = .EN }
+        if w[k] == .CS && w[k - 1] == w[k + 1] && (w[k - 1] == .EN || w[k - 1] == .AN) { w[k] = w[k - 1] }
+    }
+    let k: u64 = 0
+    while k < n {
+        if w[k] != .ET { k += 1; continue }
+        let q = k
+        while q < n && w[q] == .ET { q += 1 }
+        let near = (k > 0 && w[k - 1] == .EN) || (q < n && w[q] == .EN)
+        while k < q { w[k] = if near { .EN } else { .ON }; k += 1 }
+    }
+    strong = edge
+    for k in 0..n {
+        if w[k] == .ES || w[k] == .CS || w[k] == .ET { w[k] = .ON }
+        if w[k] == .L || w[k] == .R { strong = w[k] }
+        if w[k] == .EN && strong == .L { w[k] = .L }
+    }
+    // Brackets go with what stands inside them, or with what came before.
+    let stack: Vec<(u32, u64)> = []
+    let pairs: Vec<(u64, u64)> = []
+    for k in 0..n {
+        if w[k] != .ON { continue }
+        let (end, opens) = bracket(cp[k])
+        if end == 0 { continue }
+        if opens { stack.push((end, k)); continue }
+        let q = stack.len()
+        while q > 0 { q -= 1; if stack[q].0 == end { pairs.push((stack[q].1, k)); stack.truncate(q); break } }
+    }
+    pairs.sort_by { a, b => a.0.cmp(b.0) }
+    for p in pairs {
+        let (same, other) = (false, false)
+        for k in p.0 + 1..p.1 { let d = side9(w[k]); if d == edge { same = true } else if d != .ON { other = true } }
+        let to_side: Way9 = .ON
+        if same { to_side = edge } else if other {
+            let before = edge
+            for k in 0..p.0 { let d = side9(w[k]); if d != .ON { before = d } }
+            to_side = if before != edge { before } else { edge }
+        }
+        if to_side != .ON { w[p.0] = to_side; w[p.1] = to_side }
+    }
+    // Neutral runs
+    k = 0
+    while k < n {
+        if side9(w[k]) != .ON { k += 1; continue }
+        let q = k
+        while q < n && side9(w[q]) == .ON { q += 1 }
+        let a = if k > 0 { side9(w[k - 1]) } else { edge }
+        let z = if q < n { side9(w[q]) } else { edge }
+        while k < q { w[k] = if a == z { a } else { edge }; k += 1 }
+    }
+    for k in 0..n {
+        let v: u8 = if base == 0 { if w[k] == .R { 1 } else if w[k] == .AN || w[k] == .EN { 2 } else { 0 } } else if w[k] == .R { 1 } else { 2 }
+        let end = if k + 1 < n { at[k + 1] } else { to }
+        for q in at[k]..end { out[q] = v }
+    }
+    // Spaces at the end of the paragraph and before tabs run with it.
+    k = n
+    while k > 0 && (raw[k - 1] == .WS || raw[k - 1] == .BN) { k -= 1; let end = if k + 1 < n { at[k + 1] } else { to }; for q in at[k]..end { out[q] = base } }
+}
+priv fn side9(k: Way9) -> Way9 { match k { .L => .L, .R | .AN | .EN => .R, _ => .ON } }
+
+/// A piece of a line on its way to its place: a fragment, or the edge of an inline box.
+@derive(Copy)
+priv struct Unit { frag: u32, box: u32, w: f32, level: u8, kind: u8 }
+
+/// Puts the pieces of one line in the order the eye reads them and answers how wide the line is.
+pub fn Layout.reorder(l: Layout, s: Vec<Style>, f: Fonts, items_level: u8, mut frags: Vec<Frag>) -> f32 {
+    // Cut text where the direction changes.
+    let cut: Vec<Frag> = []
+    for fr in frags {
+        if fr.kind != 0 { cut.push(fr); continue }
+        let bx = l.boxes[fr.box.to_u64()]
+        let list = f.shaped[bx.shaped.to_u64()].list
+        let g = fr.from.to_u64()
+        let to = fr.to.to_u64()
+        while g < to {
+            let level = level_at(bx, list[g].at.to_u64(), items_level)
+            let q = g
+            let w: f32 = 0.0
+            while q < to && level_at(bx, list[q].at.to_u64(), items_level) == level { w += list[q].adv; q += 1 }
+            cut.push(Frag { from: g.to_u32(), to: q.to_u32(), w, level, ..fr })
+            g = q
+        }
+    }
+    let units: Vec<Unit> = []
+    let open: Vec<u64> = []
+    for k in 0..cut.len() {
+        let fr = cut[k]
+        while open.len() > 0 && !l.within(fr.box, cut[open[open.len() - 1]].box) { l.close_unit(s, cut[open[open.len() - 1]], open[open.len() - 1], mut units); open.truncate(open.len() - 1) }
+        if fr.kind == 2 {
+            let bx = l.boxes[fr.box.to_u64()]
+            let near = if s[bx.style.to_u64()].inh.rtl { 1u64 } else { 3 }
+            units.push(Unit { frag: k.to_u32(), box: fr.box, w: if fr.starts { edges(bx, near) + bx.margin[near] } else { 0.0 }, level: if bx.levels.len() > 0 { bx.levels[0] } else { 255 }, kind: 2 })
+            open.push(k)
+        } else { units.push(Unit { frag: k.to_u32(), box: fr.box, w: fr.w + (if fr.kind == 1 { l.boxes[fr.box.to_u64()].margin[1] + l.boxes[fr.box.to_u64()].margin[3] } else { 0.0 }), level: if fr.kind == 0 { fr.level } else { l.atom_level(fr, items_level) }, kind: fr.kind }) }
+    }
+    while open.len() > 0 { l.close_unit(s, cut[open[open.len() - 1]], open[open.len() - 1], mut units); open.truncate(open.len() - 1) }
+    // Edges go with the text next to them: an opening one with what follows, a closing one with what came before.
+    let near = items_level
+    for k in 0..units.len() { if units[k].level != 255 { near = units[k].level } else if units[k].kind == 103 { units[k].level = near } }
+    near = items_level
+    let k = units.len()
+    while k > 0 { k -= 1; if units[k].level != 255 { near = units[k].level } else { units[k].level = near } }
+    let top: u8 = 0
+    for x in units { top = std.num.max(top, x.level) }
+    while top > 0 {
+        let a: u64 = 0
+        while a < units.len() {
+            if units[a].level < top { a += 1; continue }
+            let z = a
+            while z < units.len() && units[z].level >= top { z += 1 }
+            let (p, q) = (a, z - 1)
+            while p < q { let t = units[p]; units[p] = units[q]; units[q] = t; p += 1; q -= 1 }
+            a = z
+        }
+        top -= 1
+    }
+    let x: f32 = 0.0
+    let lo = Vec.filled<f32>(cut.len(), 1e9)
+    let hi = Vec.filled<f32>(cut.len(), -1e9)
+    for u in units {
+        let k = u.frag.to_u64()
+        if u.kind == 1 { cut[k].x = x + l.boxes[u.box.to_u64()].margin[3] } else if u.kind != 2 && u.kind != 103 { cut[k].x = x }
+        // The box around a piece reaches from its first to its last part.
+        for q in 0..cut.len() { if cut[q].kind == 2 && (q == k || l.within(u.box, cut[q].box)) { lo[q] = least(lo[q], x); hi[q] = most(hi[q], x + u.w) } }
+        x += u.w
+    }
+    for q in 0..cut.len() { if cut[q].kind == 2 {
+        let bx = l.boxes[cut[q].box.to_u64()]
+        // From here on `starts` means the left end.
+        if s[bx.style.to_u64()].inh.rtl { let t = cut[q].starts; cut[q].starts = cut[q].ends; cut[q].ends = t }
+        let (a, z) = (if cut[q].starts { bx.margin[3] } else { 0.0 }, if cut[q].ends { bx.margin[1] } else { 0.0 })
+        cut[q].x = lo[q] + a
+        cut[q].w = most(0.0, hi[q] - lo[q] - a - z)
+    } }
+    frags = cut
+    x
+}
+priv fn level_at(bx: Bx, at: u64, base: u8) -> u8 { if at < bx.levels.len() { bx.levels[at] } else { base } }
+priv fn Layout.atom_level(l: Layout, fr: Frag, base: u8) -> u8 { if fr.kind == 1 { level_at(l.boxes[fr.box.to_u64()], 0, base) } else { base } }
+priv fn Layout.close_unit(l: Layout, s: Vec<Style>, fr: Frag, at: u64, mut units: Vec<Unit>) {
+    let bx = l.boxes[fr.box.to_u64()]
+    let far = if s[bx.style.to_u64()].inh.rtl { 3u64 } else { 1 }
+    units.push(Unit { frag: at.to_u32(), box: fr.box, w: if fr.ends { edges(bx, far) + bx.margin[far] } else { 0.0 }, level: if bx.levels.len() > 0 { bx.levels[0] } else { 255 }, kind: 103 })
+}
+/// Whether box `b` lies inside the inline box `up`, or is it.
+priv fn Layout.within(l: Layout, b: u32, up: u32) -> bool {
+    let at = b
+    while at != NONE { if at == up { return true }; if at != b && l.boxes[at.to_u64()].kind != .Inline { return false }; at = l.boxes[at.to_u64()].parent }
+    false
+}
+
+test "right to left letters, numbers and brackets take their levels" {
+    assert !has_rtl("halo dunia — “ya”") && has_rtl("a שלום")
+    let v = bidi_levels("abc אבג 12 (x)", false, false)
+    assert v[0] == 0 && v[4] == 1 && v[11] == 2 && v[3] == 0
+    let r = bidi_levels("אב (cd) 7", true, false)
+    assert r[0] == 1 && r[5] == 1 && r[6] == 2 && r[8] == 1 && r[10] == 2
+    let i = bidi_levels("a \u{2067}b ג\u{2069} c", false, false)
+    assert i[0] == 0 && i[5] == 2 && i[7] == 1 && i[13] == 0
+    let o = bidi_levels("\u{202e}ab\u{2069}", false, false)
+    assert o[3] == 1 && o[4] == 1
+}

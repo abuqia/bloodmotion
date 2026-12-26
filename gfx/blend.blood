@@ -1,0 +1,387 @@
+/// Rows of source colors onto rows of pixels, in every blend mode.
+/// The integer modes follow Skia's 8 bit pipeline step by step. The rest mix in floats, as Skia does.
+namespace kilat.gfx
+
+/// Which rounding a source-over uses: Skia keeps an older one for images and layers.
+@derive(Copy, Eq)
+enum Rounding { Old, New }
+
+/// How opaque a row of source is on its way to the pixels: `v` over all of it, or a byte per pixel in `mask`.
+struct Fade { v: u32, mask: [u8], at: u64 }
+
+@inline(always) fn Fade.load(f: Fade, i: u64) -> simd<u16, 16> {
+    if f.v == MASK { cov8(f.mask, f.at + i) } else { w16(f.v.to_u16()) }
+}
+
+/// Source-over with the rounding of Skia's row blitters, which add before they shift. Skia skips pixels without coverage. Here the source
+/// has to be empty in them (`Px.only`), as an opaque one would take a level off the pixel. The sum stops at 255, because WebGL canvases hold
+/// colors brighter than their alpha, which glow.
+@inline(always) @overflow(wrap) fn over_old(s: Px, d: Px, cov: simd<u16, 16>) -> Px {
+    let k = cov + w16(1)
+    let p = w16(65535) - alphas(s.ag) * k
+    let h = p >> w16(8)
+    let inv = h + (((p & w16(255)) + h) >> w16(8))
+    Px { rb: std.simd.u16x16.sat_add(s.rb * k, d.rb * inv) >> w16(8), ag: std.simd.u16x16.sat_add(s.ag * k, d.ag * inv) >> w16(8) }
+}
+
+/// The lanes that `on` lets through, the rest empty.
+@inline(always) fn Px.only(p: Px, on: simd<u16, 16>) -> Px { Px { rb: p.rb & on, ag: p.ag & on } }
+
+/// Puts eight pixels down when they are all opaque or all clear, which needs no mixing.
+@inline(always) fn settled(mut d: [u8], at: u64, s: [u8], sat: u64) -> bool {
+    let v = std.simd.u32x8.load(s, sat)
+    if std.simd.boolx8.all(v >= w32(0xff000000)) {
+        std.simd.u32x8.store(v, mut d, at)
+        return true
+    }
+    std.simd.boolx8.all(v == w32(0))
+}
+
+/// Without any coverage nothing is drawn, as in Skia. The sum would take a level off below an opaque source.
+fn old_row(mut d: [u8], at: u64, s: [u8], sat: u64, n: u64, f: Fade) { if f.v == 0 { return }; if f.v == 255 { whole_row(mut d, at, s, sat, n) } else { thin_row(mut d, at, s, sat, n, f) } }
+/// `old_row` with nothing in the way. Long stretches of clear or opaque pixels go by 32 at a time.
+@overflow(wrap) fn whole_row(mut d: [u8], at: u64, s: [u8], sat: u64, n: u64) {
+    let full = w16(255)
+    let i: u64 = 0
+    while i < n {
+        if i + 32 <= n {
+            let q = s[sat + i * 4..sat + i * 4 + 128]
+            let (a, b, c, e) = (std.simd.u32x8.load(q, 0), std.simd.u32x8.load(q, 32), std.simd.u32x8.load(q, 64), std.simd.u32x8.load(q, 96))
+            if std.simd.boolx8.all((a | b | c | e) == w32(0)) {
+                i += 32
+                continue
+            }
+            if std.simd.boolx8.all((a & b & c & e) >= w32(0xff000000)) {
+                let _ = std.slice.copy_bytes(mut d[at + i * 4..at + i * 4 + 128], q)
+                i += 32
+                continue
+            }
+        }
+        let end = std.num.min(n, i + 32)
+        while i < end {
+            let left = end - i
+            if left < 8 { px_store(over_old(px_load(s, sat + i * 4).only(first(left)), px_load(d, at + i * 4), full & first(left)), mut d, at + i * 4) }
+            else if !settled(mut d, at + i * 4, s, sat + i * 4) { px_store(over_old(px_load(s, sat + i * 4), px_load(d, at + i * 4), full), mut d, at + i * 4) }
+            i += 8
+        }
+    }
+}
+fn thin_row(mut d: [u8], at: u64, s: [u8], sat: u64, n: u64, f: Fade) {
+    let i: u64 = 0
+    while i < n {
+        let cov = f.load(i)
+        let src = px_load(s, sat + i * 4)
+        if n - i < 8 { cov = cov & first(n - i) }
+        if f.v == MASK || n - i < 8 { src = src.only(std.simd.u16x16.select(cov == w16(0), w16(0), w16(65535))) }
+        px_store(over_old(src, px_load(d, at + i * 4), cov), mut d, at + i * 4)
+        i += 8
+    }
+}
+fn copy_row(mut d: [u8], at: u64, s: [u8], sat: u64, n: u64) { let _ = std.slice.copy_bytes(mut d[at..at + n * 4], s[sat..sat + n * 4]) }
+
+/// Modes where thinner coverage is the same as a fainter source.
+fn fades(b: Blend) -> bool { b == .Over || b == .DstOver || b == .Plus || b == .DstOut || b == .SrcAtop || b == .Xor }
+/// Modes that change pixels where the source is empty.
+fn unbounded(b: Blend) -> bool { b == .Copy || b == .DstIn || b == .SrcIn || b == .SrcOut || b == .DstAtop }
+fn in_floats(b: Blend) -> bool { b == .ColorDodge || b == .ColorBurn || b == .SoftLight || b == .Hue || b == .Saturation || b == .Color || b == .Luminosity }
+
+/// Keeps the color lanes of `c` and takes alpha as source-over makes it.
+@inline(always) @overflow(wrap) fn with_alpha(c: Px, s: Px, d: Px, isa: simd<u16, 16>) -> Px {
+    let g = w32(0xffff)
+    let a = s.ag + div255(d.ag * isa)
+    Px { rb: c.rb, ag: as16((as32(c.ag) & g) | (as32(a) & ~g)) }
+}
+
+/// One channel pair of a blend mode. `sa` and `da` are the alphas, `is` and `id` 255 minus them.
+@inline(always) @overflow(wrap) fn mode16(b: Blend, s: simd<u16, 16>, d: simd<u16, 16>, sa: simd<u16, 16>, da: simd<u16, 16>, is_: simd<u16, 16>, id: simd<u16, 16>) -> simd<u16, 16> {
+    match b {
+        .Over => lo16(s + div255(d * is_), w16(255))
+        .DstOver => d + div255(s * id)
+        .Copy => s
+        .SrcIn => div255(s * da)
+        .DstIn => div255(d * sa)
+        .SrcOut => div255(s * id)
+        .DstOut => div255(d * is_)
+        .SrcAtop => div255(s * da + d * is_)
+        .DstAtop => div255(d * sa + s * id)
+        .Xor => div255(s * id + d * is_)
+        .Plus => lo16(s + d, w16(255))
+        .Multiply => div255(s * id + d * is_ + s * d)
+        .Screen => s + d - div255(s * d)
+        .Darken => s + d - div255(hi16(s * da, d * sa))
+        .Lighten => s + d - div255(lo16(s * da, d * sa))
+        .Difference => s + d - w16(2) * div255(lo16(s * da, d * sa))
+        .Exclusion => s + d - w16(2) * div255(s * d)
+        .HardLight => div255(s * id + d * is_ + hard(s, d, sa, da, std.simd.u16x16.select(s + s <= sa, w16(1), w16(0))))
+        .Overlay => div255(s * id + d * is_ + hard(s, d, sa, da, std.simd.u16x16.select(d + d <= da, w16(1), w16(0))))
+        _ => d
+    }
+}
+@inline(always) @overflow(wrap) fn hard(s: simd<u16, 16>, d: simd<u16, 16>, sa: simd<u16, 16>, da: simd<u16, 16>, dark: simd<u16, 16>) -> simd<u16, 16> {
+    std.simd.u16x16.select(dark == w16(1), w16(2) * s * d, sa * da - w16(2) * (sa - s) * (da - d))
+}
+/// Modes defined on colors only, whose alpha is that of source-over.
+fn colors_only(b: Blend) -> bool { b == .Darken || b == .Lighten || b == .Difference || b == .Exclusion || b == .HardLight || b == .Overlay }
+
+@inline(always) @overflow(wrap) fn mode8(b: Blend, only: bool, s: Px, d: Px) -> Px {
+    let sa = alphas(s.ag)
+    let da = alphas(d.ag)
+    let is_ = w16(255) - sa
+    let id = w16(255) - da
+    let p = Px { rb: mode16(b, s.rb, d.rb, sa, da, is_, id), ag: mode16(b, s.ag, d.ag, sa, da, is_, id) }
+    if only { with_alpha(p, s, d, is_) } else { p }
+}
+
+@inline(always) @overflow(wrap) fn mode_row(b: Blend, mut d: [u8], at: u64, s: [u8], sat: u64, n: u64, f: Fade) {
+    let pre = fades(b)
+    let only = colors_only(b)
+    let whole = f.v == 255
+    let i: u64 = 0
+    while i < n {
+        let tail = n - i < 8
+        if b == .Over && whole && !tail && settled(mut d, at + i * 4, s, sat + i * 4) {
+            i += 8
+            continue
+        }
+        let c = f.load(i)
+        if tail { c = c & first(n - i) }
+        let src = px_load(s, sat + i * 4)
+        let dst = px_load(d, at + i * 4)
+        if pre && (!whole || tail) { src = Px { rb: div255(src.rb * c), ag: div255(src.ag * c) } }
+        let r = mode8(b, only, src, dst)
+        if !pre && (!whole || tail) {
+            let ic = w16(255) - c
+            r = Px { rb: div255(dst.rb * ic + r.rb * c), ag: div255(dst.ag * ic + r.ag * c) }
+        }
+        px_store(r, mut d, at + i * 4)
+        i += 8
+    }
+}
+
+/// The colors of eight pixels.
+@derive(Copy)
+struct Rgb8 { r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8> }
+@inline(always) fn lo8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.min(a, b) }
+@inline(always) fn hi8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.max(a, b) }
+@inline(always) fn when8(on: simd<bool, 8>, a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(on, a, b) }
+@inline(always) fn Rgb8.lum(c: Rgb8) -> simd<f32, 8> { c.r * f8(0.3) + c.g * f8(0.59) + c.b * f8(0.11) }
+@inline(always) fn Rgb8.least(c: Rgb8) -> simd<f32, 8> { lo8(c.r, lo8(c.g, c.b)) }
+@inline(always) fn Rgb8.most(c: Rgb8) -> simd<f32, 8> { hi8(c.r, hi8(c.g, c.b)) }
+@inline(always) fn Rgb8.sat(c: Rgb8) -> simd<f32, 8> { c.most() - c.least() }
+@inline(always) fn Rgb8.scale(c: Rgb8, k: simd<f32, 8>) -> Rgb8 { Rgb8 { r: c.r * k, g: c.g * k, b: c.b * k } }
+@inline(always) fn Rgb8.with_sat(c: Rgb8, s: simd<f32, 8>) -> Rgb8 {
+    let (lo, range, none) = (c.least(), c.sat(), f8(0.0))
+    let grey = range == none
+    Rgb8 { r: when8(grey, none, (c.r - lo) * s / range), g: when8(grey, none, (c.g - lo) * s / range), b: when8(grey, none, (c.b - lo) * s / range) }
+}
+/// Moves the luminance to `l`, then pulls the color back into 0..a.
+@inline(always) fn Rgb8.with_lum(c: Rgb8, l: simd<f32, 8>, a: simd<f32, 8>) -> Rgb8 {
+    let k = l - c.lum()
+    let m = Rgb8 { r: c.r + k, g: c.g + k, b: c.b + k }
+    let (lo, hi, y, one) = (m.least(), m.most(), m.lum(), f8(1.0))
+    let down = when8((lo < f8(0.0)) & (y != lo), y / (y - lo), one)
+    let up = when8((hi > a) & (hi != y), (a - y) / (hi - y), one)
+    Rgb8 { r: reach_in(m.r, y, down, up), g: reach_in(m.g, y, down, up), b: reach_in(m.b, y, down, up) }
+}
+@inline(always) fn reach_in(x: simd<f32, 8>, y: simd<f32, 8>, down: simd<f32, 8>, up: simd<f32, 8>) -> simd<f32, 8> {
+    let z = y + (x - y) * down
+    hi8(f8(0.0), y + (z - y) * up)
+}
+
+/// One channel of a mode that needs floats.
+@inline(always) fn mode_f8(b: Blend, s: simd<f32, 8>, d: simd<f32, 8>, sa: simd<f32, 8>, da: simd<f32, 8>) -> simd<f32, 8> {
+    let (one, none) = (f8(1.0), f8(0.0))
+    let (above, under) = (s * (one - da), d * (one - sa))
+    let base = above + under
+    if b == .ColorBurn { return when8(d == da, d + above, when8(s == none, under, sa * (da - lo8(da, (da - d) * sa / s)) + base)) }
+    if b == .ColorDodge { return when8(d == none, above, when8(s == sa, s + under, sa * lo8(da, d * sa / (sa - s)) + base)) }
+    let m = when8(da > none, d / da, none)
+    let two = f8(2.0) * s
+    let m4 = f8(4.0) * m
+    let lift = when8(f8(4.0) * d <= da, (m4 * m4 + m4) * (m - one) + f8(7.0) * m, std.simd.f32x8.sqrt(m) - m)
+    when8(two <= sa, base + d * (sa + (two - sa) * (one - m)), base + d * sa + da * (two - sa) * lift)
+}
+@inline(always) fn mix_f8(b: Blend, s: Rgb8, sa: simd<f32, 8>, d: Rgb8, da: simd<f32, 8>) -> Rgb8 {
+    if b == .ColorBurn || b == .ColorDodge || b == .SoftLight {
+        return Rgb8 { r: mode_f8(b, s.r, d.r, sa, da), g: mode_f8(b, s.g, d.g, sa, da), b: mode_f8(b, s.b, d.b, sa, da) }
+    }
+    let lum = d.lum() * sa
+    let c = match b {
+        .Hue => s.scale(sa).with_sat(d.sat() * sa)
+        .Saturation => d.scale(sa).with_sat(s.sat() * da)
+        .Color => s.scale(da)
+        _ => d.scale(sa)
+    }
+    if b == .Luminosity { lum = s.lum() * da }
+    let m = c.with_lum(lum, sa * da)
+    let (rs, rd) = (f8(1.0) - da, f8(1.0) - sa)
+    Rgb8 { r: s.r * rs + d.r * rd + m.r, g: s.g * rs + d.g * rd + m.g, b: s.b * rs + d.b * rd + m.b }
+}
+@inline(always) fn half_up8(v: simd<f32, 8>) -> simd<u32, 8> { whole8(unit8(v) * f8(255.0) + f8(0.5)) }
+
+@inline(always) @overflow(wrap) fn float_rows(b: Blend, mut d: [u8], at: u64, s: [u8], sat: u64, n: u64, f: Fade) {
+    let i: u64 = 0
+    while i < n {
+        let c = if f.v == MASK { wide8(std.bytes.load_u64_le(f.mask, f.at + i)) } else { w32(f.v) }
+        if n - i < 8 { c = c & std.simd.u32x8.load_slice(LANES, 8 - (n - i)) }
+        if std.simd.u32x8.reduce_max(c) != 0 {
+            let had = std.simd.u32x8.load(d, at + i * 4)
+            let (p, q) = (Px8.of(std.simd.u32x8.load(s, sat + i * 4)), Px8.of(had))
+            let m = mix_f8(b, Rgb8 { r: p.r, g: p.g, b: p.b }, p.a, Rgb8 { r: q.r, g: q.g, b: q.b }, q.a)
+            let k = float8(c) / f8(255.0)
+            let a = p.a + q.a * (f8(1.0) - p.a)
+            let o = half_up8(q.r + (m.r - q.r) * k) | (half_up8(q.g + (m.g - q.g) * k) << w32(8)) | (half_up8(q.b + (m.b - q.b) * k) << w32(16)) | (half_up8(q.a + (a - q.a) * k) << w32(24))
+            std.simd.u32x8.store(std.simd.u32x8.select(c == w32(0), had, o), mut d, at + i * 4)
+        }
+        i += 8
+    }
+}
+fn float_row(b: Blend, mut d: [u8], at: u64, s: [u8], sat: u64, n: u64, f: Fade) {
+    match b {
+        .SoftLight => float_rows(.SoftLight, mut d, at, s, sat, n, f)
+        .ColorDodge => float_rows(.ColorDodge, mut d, at, s, sat, n, f)
+        .ColorBurn => float_rows(.ColorBurn, mut d, at, s, sat, n, f)
+        .Hue => float_rows(.Hue, mut d, at, s, sat, n, f)
+        .Saturation => float_rows(.Saturation, mut d, at, s, sat, n, f)
+        .Color => float_rows(.Color, mut d, at, s, sat, n, f)
+        _ => float_rows(.Luminosity, mut d, at, s, sat, n, f)
+    }
+}
+
+/// Puts `n` source pixels down with a blend mode.
+fn blend_row(b: Blend, how: Rounding, mut d: [u8], at: u64, s: [u8], sat: u64, n: u64, f: Fade) {
+    if b == .Over && how == .Old {
+        old_row(mut d, at, s, sat, n, f)
+        return
+    }
+    if in_floats(b) {
+        float_row(b, mut d, at, s, sat, n, f)
+        return
+    }
+    // One loop per mode, so that the mode is settled outside of it.
+    match b {
+        .Over => mode_row(.Over, mut d, at, s, sat, n, f)
+        .Multiply => mode_row(.Multiply, mut d, at, s, sat, n, f)
+        .Screen => mode_row(.Screen, mut d, at, s, sat, n, f)
+        .DstIn => mode_row(.DstIn, mut d, at, s, sat, n, f)
+        .Plus => mode_row(.Plus, mut d, at, s, sat, n, f)
+        _ => mode_row(b, mut d, at, s, sat, n, f)
+    }
+}
+
+fn test_blend(b: Blend, s: u32, d: u32, cov: u32) -> u32 {
+    let sv: Vec<u8> = Vec.filled<u8>(32 + PAD, 0)
+    let dv: Vec<u8> = Vec.filled<u8>(32 + PAD, 0)
+    std.bytes.store_u32_le(mut sv.items, 8, s)
+    std.bytes.store_u32_le(mut dv.items, 8, d)
+    let to = dv.view_of_mut()
+    blend_row(b, .New, mut to, 0, sv, 0, 5, Fade { v: cov, mask: [], at: 0 })
+    std.bytes.load_u32_le(dv, 8)
+}
+
+test "blend modes on opaque colors" {
+    assert test_blend(.Multiply, 0xff8080ff, 0xff40ff80, 255) == 0xff208080
+    assert test_blend(.Screen, 0xff000000, 0xff40ff80, 255) == 0xff40ff80
+    assert test_blend(.Difference, 0xff102030, 0xff302010, 255) == 0xff200020
+    assert test_blend(.DstIn, 0x80000000, 0xffffffff, 255) == 0x80808080
+    assert test_blend(.ColorDodge, 0xff000000, 0xff40a080, 255) == 0xff40a080
+    assert test_blend(.Luminosity, 0xff808080, 0xff808080, 255) == 0xff808080
+}
+test "a faded layer is added up before it is rounded" {
+    let sv: Vec<u8> = Vec.filled<u8>(32, 255)
+    let dv: Vec<u8> = Vec.filled<u8>(32, 255)
+    for (i, v) in [(0u64, 230u8), (1, 231), (2, 233), (4, 70), (5, 73)] { sv[i] = v }
+    let to = dv.view_of_mut()
+    blend_row(.Over, .Old, mut to, 0, sv, 0, 8, Fade { v: 128, mask: [], at: 0 })
+    assert dv[0..3] == [242u8, 242, 243] && dv[4..6] == [161u8, 163]
+}
+test "a layer that is all but clear leaves every pixel as it was" {
+    let sv: Vec<u8> = Vec.filled<u8>(96, 255)
+    let dv: Vec<u8> = Vec.filled<u8>(96, 235)
+    let to = dv.view_of_mut()
+    blend_row(.Over, .Old, mut to, 0, sv, 0, 18, Fade { v: 0, mask: [], at: 0 })
+    for x in dv { assert x == 235 }
+}
+/// The next of a row of numbers below `n` that look like chance.
+fn dice(mut seed: u32, n: u32) -> u32 { seed = (seed.to_u64() * 48271 % 2147483647).to_u32(); (seed >> 8) % n }
+fn dice_row(n: u64, mut seed: u32) -> Vec<u8> {
+    let o: Vec<u8> = Vec.zeroed_u8(n * 4 + PAD)
+    for i in 0..n { let a = std.num.min(dice(mut seed, 400), 255); for c in 0..3u64 { o[i * 4 + c] = dice(mut seed, a + 1).to_u8() }; o[i * 4 + 3] = a.to_u8() }
+    o
+}
+test "modes in floats give the bytes they gave one pixel at a time" {
+    for (b, want) in [(Blend.SoftLight, 6974791221654907524u64), (.ColorDodge, 10702492109982442070), (.ColorBurn, 16407711016943543156), (.Hue, 16144691446410146675), (.Saturation, 15795182617408219240), (.Color, 9848479250570367342), (.Luminosity, 9081378789144986281)] {
+        let seed: u32 = 4711
+        let n: u64 = 2003
+        let sum: u64 = 7
+        for v in [255u32, 77, MASK] {
+            let (s, d) = (dice_row(n, mut seed), dice_row(n, mut seed))
+            let mask: Vec<u8> = Vec.zeroed_u8(n + PAD)
+            for i in 0..n { mask[i] = dice(mut seed, 256).to_u8() }
+            let to = d.view_of_mut()
+            float_row(b, mut to, 0, s, 0, n, Fade { v, mask, at: 0 })
+            sum = mix_bytes(sum, d)
+        }
+        assert sum == want
+    }
+}
+test "an empty layer leaves the pixel alone" {
+    let sv: Vec<u8> = Vec.filled<u8>(32, 0)
+    let dv: Vec<u8> = Vec.filled<u8>(32, 200)
+    let to = dv.view_of_mut()
+    blend_row(.Over, .Old, mut to, 0, sv, 0, 8, Fade { v: 255, mask: [], at: 0 })
+    assert dv[0] == 200 && dv[31] == 200
+}
+test "opaque and clear pixels come out as if they were mixed" {
+    for color in [0xff917305u32, 0, 0x80402010] {
+        for how in [Rounding.Old, Rounding.New] {
+            // Eight pixels at once may skip the mixing, the ninth never does.
+            let sv: Vec<u8> = Vec.filled<u8>(36 + PAD, 0)
+            let dv: Vec<u8> = Vec.filled<u8>(36 + PAD, 90)
+            for i in 0..9 { std.bytes.store_u32_le(mut sv.items, i * 4, color) }
+            let to = dv.view_of_mut()
+            blend_row(.Over, how, mut to, 0, sv, 0, 9, Fade { v: 255, mask: [], at: 0 })
+            assert std.bytes.load_u32_le(dv, 0) == std.bytes.load_u32_le(dv, 32)
+        }
+    }
+}
+test "pixels past the end of a run and pixels without coverage stay as they are" {
+    for color in [0xff000000u32, 0xff336699, 0xffffffff, 0x80402010] {
+        for how in [Rounding.Old, Rounding.New] {
+            let sv: Vec<u8> = Vec.filled<u8>(64 + PAD, 0)
+            for i in 0..16 { std.bytes.store_u32_le(mut sv.items, i * 4, color) }
+            let holes: Vec<u8> = Vec.filled<u8>(16 + PAD, 0)
+            for i in 0..8 { holes[i * 2] = 255 }
+            for (v, n) in [(255u32, 5u64), (255, 11), (77, 5), (77, 11), (MASK, 16)] {
+                let dv: Vec<u8> = Vec.filled<u8>(64 + PAD, 90)
+                let to = dv.view_of_mut()
+                blend_row(.Over, how, mut to, 0, sv, 0, n, Fade { v, mask: holes, at: 0 })
+                for i in 0..16 { if i >= n || (v == MASK && i % 2 == 1) { assert std.bytes.load_u32_le(dv, i * 4) == 0x5a5a5a5a } }
+            }
+        }
+    }
+}
+test "no coverage leaves the pixel alone in every mode" {
+    for b in [Blend.Over, Blend.Multiply, Blend.Copy, Blend.DstIn, Blend.Plus, Blend.Hue, Blend.Overlay, Blend.Exclusion] {
+        assert test_blend(b, 0x80402010, 0xff917305, 0) == 0xff917305
+    }
+}
+test "cutting out an opaque color is the same as copying clear pixels" {
+    for cov in [0u32, 1, 77, 128, 254, 255] { assert test_blend(.DstOut, 0xff336699, 0xc0917305, cov) == test_blend(.Copy, 0, 0xc0917305, cov) }
+}
+
+test "a whole row skips clear and opaque stretches without a trace" {
+    let n: u64 = 203
+    let s: Vec<u8> = Vec.zeroed_u8(n * 4 + PAD)
+    for i in 0..n {
+        let a: u32 = if i < 70 { 0 } else if i < 140 { 255 } else { (i * 37 % 256).to_u32() }
+        std.bytes.store_u32_le(mut s.items, i * 4, (a << 24) | (a / 2) | ((a / 3) << 8) | (a << 16))
+    }
+    let a: Vec<u8> = Vec.filled<u8>(n * 4 + PAD, 90)
+    let b: Vec<u8> = Vec.filled<u8>(n * 4 + PAD, 90)
+    let to = a.view_of_mut()
+    whole_row(mut to, 0, s, 0, n)
+    let to = b.view_of_mut()
+    thin_row(mut to, 0, s, 0, n, Fade { v: 255, mask: [], at: 0 })
+    assert a == b
+}

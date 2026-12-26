@@ -1,0 +1,40 @@
+/// `encode`: raw pictures from standard input to an H.264 stream, for `tools/encoder`. It is the encoder of a draft and nothing else.
+namespace kilat.app
+
+/// encode <width>x<height> <num>/<den> <out.264> [--shown <file for the pictures a decoder gives>] [--crf n] [--piece n] [--taste a,b,..]
+fn encode_raw(a: [str]) needs { std.sys.Fs, std.sys.Stdio, kilat.media.Pipe } fails { std.sys.IoError } {
+    let size = numbers(a[1], "x")
+    let rate = numbers(a[2], "/")
+    let shown: str = ""
+    let taste = kilat.h264.Taste { crf: 28.0 }
+    let piece: u64 = 60
+    let i: u64 = 4
+    while i + 1 < a.len() {
+        match a[i] {
+            "--shown" => shown = a[i + 1].clone()
+            "--crf" => taste.crf = (std.num.parse_f64(a[i + 1]) ?? 28.0).to_f32()
+            "--piece" => piece = (std.num.parse_f64(a[i + 1]) ?? 60.0).to_u64()
+            "--taste" => { let v = numbers(a[i + 1], ","); taste.whole = v[0].to_f32(); taste.next = v[1].to_f32(); taste.still = v[2].to_f32(); taste.wait = v[3].to_u8(); taste.even = v[4].to_f32(); taste.dark = v[5].to_f32(); if v.len() > 6 { taste.pace = v[6].to_f32(); taste.usual = v[7].to_f32() } }
+            _ => {}
+        }
+        i += 2
+    }
+    let c = kilat.h264.Coder.new(size[0].to_u32(), size[1].to_u32(), rate[0].to_u64(), rate[1].to_u64(), taste)
+    let from = kilat.media.Stream { file: 0, fd: 0 }
+    let px: Vec<u8> = Vec.zeroed_u8((size[0] * size[1] * 1.5).to_u64())
+    let see: Option<kilat.media.Stream> = if shown == "" { .None } else { kilat.media.Stream.open("cat > ${kilat.media.quoted(shown)}", "w") }
+    let (n, spent) = (0u64, 0u64)
+    let out: Vec<u8> = []
+    while from.fill(mut px) {
+        if n % piece == 0 { c.restart() }
+        let t = std.perf.now_ns()
+        c.add(px, [], mut out)
+        spent += std.perf.now_ns() - t
+        if see is .Some(s) { let _ = s.put(c.shown()) }
+        n += 1
+    }
+    std.sys.Fs.write(a[3], out)?
+    if see is .Some(s) { let _ = s.close() }
+    std.sys.Stdio.eprintln("$n pictures, ${spent / std.num.max(1u64, n) / 1000} us each")
+}
+fn numbers(t: str, by: str) -> Vec<f64> { let v: Vec<f64> = []; for x in t.split(by) { v.push(std.num.parse_f64(x) ?? 0.0) }; v }

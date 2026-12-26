@@ -1,0 +1,12 @@
+<!doctype html><!-- at 0.5 --><!-- css -->
+<!-- var() inside keyframes: as the easing, as a whole transform and inside one, and as a colour -->
+<html><head><style>:root{--out:cubic-bezier(.1,.9,.2,1);--far:translateX(300px)}
+@keyframes a{from{transform:none;animation-timing-function:var(--out)}to{transform:translateX(300px)}}
+@keyframes b{from{transform:none}to{transform:var(--far)}}
+@keyframes c{from{transform:translateX(var(--from))}to{transform:translateX(calc(var(--from) + 200px))}}
+@keyframes d{from{background:var(--c1)}to{background:var(--c2)}}
+@keyframes e{0%,10%{transform:none}10%{transform:none;animation-timing-function:var(--out)}100%{transform:translateX(300px)}}
+@keyframes f{0%,10%{transform:translateX(0)}10%{transform:translateX(0);animation-timing-function:cubic-bezier(.1,.9,.2,1)}100%{transform:translateX(300px)}}
+i{position:absolute;left:40px;width:40px;height:36px;background:#b3372c}</style></head><body style="margin:0"><div data-composition-id="main" data-width="640" data-height="360" data-duration="2" style="position:relative;width:640px;height:360px;background:#f6f1e4;color:#2f6f4f">
+<i style="top:10px;animation:a 2s linear infinite"></i><i style="top:60px;animation:b 2s linear infinite"></i><i style="top:110px;--from:100px;animation:c 2s linear infinite"></i><i style="top:160px;--c1:#1d4e89;--c2:#d98b2b;animation:d 2s linear infinite"></i><i style="top:210px;animation:e 2s linear infinite"></i><i style="top:260px;animation:f 2s linear infinite"></i><i style="top:310px;--out:steps(2,end);animation:a 2s linear infinite"></i>
+</div></body></html>

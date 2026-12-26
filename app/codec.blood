@@ -1,0 +1,83 @@
+/// How ffmpeg is asked to encode: the settings HyperFrames 0.10.69 gives each format and quality.
+namespace kilat.app
+
+priv const TAGS: str = "-colorspace:v bt709 -color_primaries:v bt709 -color_trc:v bt709 -color_range tv"
+priv const PARAMS: str = "colorprim=bt709:transfer=bt709:colormatrix=bt709"
+priv const TO_709: str = "scale=out_color_matrix=bt709:out_range=tv:flags=neighbor,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+
+/// What an encoder has to know about the film.
+pub struct Shape { w: u32, h: u32, num: u64, den: u64, frames: u64, len: u64 }
+
+fn step_of(quality: str) -> u64 { if quality == "draft" { 0 } else if quality == "high" || quality == "delivery" { 2 } else { 1 } }
+fn Order.crf_of(o: Order) -> i64 { if o.crf >= 0 { return o.crf }; match step_of(o.quality) { 0 => 28, 2 => 15, _ => 18 } }
+
+/// Whether pictures go to ffmpeg as planes that are ready to encode.
+fn Order.planar(o: Order, s: Shape) -> bool { (o.codec == "h264" || o.codec == "h265") && o.chroma == "420" && s.w % 2 == 0 && s.h % 2 == 0 }
+/// Whether this program encodes the pictures itself: drafts, as long as nobody asks for more than a quality.
+fn Order.own(o: Order, s: Shape) -> bool { o.native && o.codec == "h264" && o.planar(s) && step_of(o.quality) == 0 && !o.in_one_go() && o.key_every <= 0.0 }
+/// Settings that steer the whole film cannot be met by short pieces. Those films are kept without loss first and encoded in one go.
+fn Order.in_one_go(o: Order) -> bool { o.rate != "" || o.cap != "" || o.codec == "gif" }
+/// What a piece of the film is written to.
+fn Order.piece_name(o: Order) -> str { if o.in_one_go() { "v.mkv" } else { match o.codec { "h264" => "v.264", "h265" => "v.265", "vp9" => "v.webm", "prores" => "v.mov", _ => "" } } }
+fn Order.piece_ext(o: Order) -> str { let n = o.piece_name(); if n == "" { "" } else { n[2..].clone() } }
+/// Pictures per piece. Pieces start with a whole picture, so a wanted distance of whole pictures sets their length.
+fn Order.piece_len(o: Order, s: Shape) -> u64 { let g = o.key_frames(s); if g == 0 { PIECE } else if g >= PIECE { g } else { g * (PIECE / g) } }
+fn Order.key_frames(o: Order, s: Shape) -> u64 { if o.key_every <= 0.0 { 0 } else { std.f64.max(1.0, std.f64.round((s.num.to_f64() / s.den.to_f64()) * o.key_every)).to_u64() } }
+
+/// The encoder and its settings.
+fn Order.encoder(o: Order, s: Shape, threads: str) -> str {
+    if o.own(s) { return "own ${o.crf_of()}" }
+    let step = step_of(o.quality)
+    let g = o.key_frames(s)
+    let how = if o.rate != "" { "-b:v ${kilat.media.quoted(o.rate)}" } else { "-crf ${o.crf_of()}" }
+    let cap = if o.cap == "" { "" } else { let c = bits_of(o.cap); " -maxrate ${c.to_u64()} -bufsize ${(if o.buffer == "" { c * 2.0 } else { bits_of(o.buffer) }).to_u64()}" }
+    if o.codec == "h264" || o.codec == "h265" {
+        let (name, flag) = if o.codec == "h264" { ("libx264", "-x264-params") } else { ("libx265", "-x265-params") }
+        let preset = if o.codec == "h264" { match step { 0 => "ultrafast", 2 => "fast", _ => "faster" } } else { match step { 1 => "medium", _ => "fast" } }
+        let looks = if preset == "ultrafast" { "aq-mode=3" } else { "aq-mode=3:aq-strength=0.8:deblock=1,1" }
+        let keys = if g > 0 { " -force_key_frames 'expr:eq(mod(n,$g),0)'" } else if threads != "" && o.codec == "h264" { " -g 250" } else { "" }
+        let more = if o.codec == "h265" { "${if threads == "" { "" } else { ":pools=$threads:frame-threads=1" }}:log-level=error:repeat-headers=1${if g > 0 { ":open-gop=0" } else { "" }}" } else if g > 0 { ":open-gop=0:repeat-headers=1" } else { "" }
+        let pix = if o.chroma == "444" { "yuv444p" } else { "yuv420p" }
+        let filter = if o.planar(s) { "" } else { " -vf 'scale=in_color_matrix=bt601:in_range=pc:flags=neighbor+accurate_rnd,format=gbrp,$TO_709${if o.chroma == "444" { "" } else { ",pad=ceil(iw/2)*2:ceil(ih/2)*2" }}'" }
+        return "$TAGS -c:v $name${if threads == "" { "" } else { " -threads $threads" }} -preset $preset $how$cap$keys -bf 0 $flag $looks:$PARAMS$more$filter -pix_fmt $pix${if o.codec == "h265" { " -tag:v hvc1" } else { "" }}"
+    }
+    if o.codec == "vp9" {
+        let rate = if o.rate == "" { "0" } else { kilat.media.quoted(o.rate) }
+        return "$TAGS -c:v libvpx-vp9 -b:v $rate -crf ${o.crf_of()} -deadline ${if step == 0 { "realtime" } else { "good" }} -row-mt 1 -cpu-used ${o.cpu_used}${if threads == "" { "" } else { " -threads $threads" }} -vf '$TO_709' -auto-alt-ref 0 -metadata:s:v:0 alpha_mode=1 -pix_fmt yuva420p"
+    }
+    let (profile, pix) = match o.prores { "hq" => ("3", "yuv422p10le"), "422" => ("2", "yuv422p10le"), "lt" => ("1", "yuv422p10le"), "proxy" => ("0", "yuv422p10le"), _ => ("4444 -qscale:v 1", "yuva444p10le") }
+    "$TAGS -c:v prores_ks -profile:v ${profile.replace(" -qscale:v 1", "")} -vendor apl0${if o.prores == "4444" { " -qscale:v 1" } else { "" }}${if threads == "" { "" } else { " -threads $threads" }} -vf '$TO_709' -pix_fmt $pix"
+}
+
+/// The command that takes the pictures of one piece from its standard input. `at` is the number of the first one in the film.
+fn Order.piece_command(o: Order, s: Shape, dir: str, at: u64) -> str {
+    let shape = "-s ${s.w}x${s.h} -r ${s.num}/${s.den}"
+    let from = if o.planar(s) { "-f rawvideo -pix_fmt yuv420p $shape -color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709 -i -" } else { "-f rawvideo -pix_fmt rgba $shape -i -" }
+    if o.codec == "png-sequence" { return "ffmpeg -v error -nostdin $from -threads 1 -c:v png -pix_fmt rgba -start_number ${at + 1} -f image2 -y ${kilat.media.quoted("${o.work}/frames/frame_%06d.png")}" }
+    let to = kilat.media.quoted("$dir/${o.piece_name()}")
+    if o.in_one_go() { return "ffmpeg -v error -nostdin $from ${if o.planar(s) { "-c:v libx264 -threads 1 -preset ultrafast -qp 0 -pix_fmt yuv420p $TAGS" } else { "-c:v ffv1 -level 3 -g 1 -threads 1 -pix_fmt bgra" }} -y $to" }
+    let kind = match o.codec { "h264" => "-f h264 ", "h265" => "-f hevc ", _ => "" }
+    "ffmpeg -v error -nostdin $from ${o.encoder(s, "1")} $kind-y $to"
+}
+
+/// The command that makes the film of its pieces, run in the working folder. `list` has the pieces in order, `tail` the sound.
+fn Order.join_command(o: Order, s: Shape, list: Vec<str>, sound: bool, to: str) -> str {
+    let rate = "${s.num}/${s.den}"
+    let into = kilat.media.quoted(to)
+    let heard = if !sound { "" } else if o.format == "webm" { " -c:a libopus -b:a 128k" } else { " -c:a copy" }
+    let tail = if sound { " -i a.m4a -map 0:v -map 1:a" } else { "" }
+    let pieces = "printf \"file '%s'\\n\" ${std.text.join(list, " ")} > list.txt && ffmpeg -v error -nostdin -f concat -safe 0 -r $rate -i list.txt"
+    if o.codec == "gif" {
+        let first = "fps=$rate,palettegen=stats_mode=diff:reserve_transparent=1"
+        let then = "fps=$rate [x]; [x][1:v] paletteuse=dither=sierra2_4a:alpha_threshold=128"
+        return "$pieces -vf '$first' -y palette.png 2>&1 && ffmpeg -v error -nostdin -f concat -safe 0 -r $rate -i list.txt -i palette.png -lavfi '$then' -c:v gif -loop ${o.loops} -y $into 2>&1"
+    }
+    if o.in_one_go() { return "$pieces$tail ${o.encoder(s, "")}$heard${if o.format == "mp4" { " -video_track_timescale 90000 -movflags +faststart" } else { "" }} -y $into 2>&1" }
+    if o.codec == "h264" || o.codec == "h265" {
+        let kind = if o.codec == "h264" { "h264" } else { "hevc" }
+        return "cat ${std.text.join(list, " ")} | ffmpeg -v error -nostdin -r $rate -f $kind -i -$tail -c copy${if o.codec == "h265" { " -tag:v hvc1" } else { "" }} -video_track_timescale 90000 -movflags +faststart -f mp4 -y $into 2>&1"
+    }
+    // Pieces in a container carry rounded times. The number of the picture gives the exact one.
+    let step = "${s.den}/(${s.num}*TB)"
+    "$pieces$tail -c:v copy$heard -bsf:v 'setts=pts=N*$step:dts=N*$step:duration=$step'${if o.codec == "vp9" { " -metadata:s:v:0 alpha_mode=1" } else { "" }} -y $into 2>&1"
+}

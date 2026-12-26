@@ -1,0 +1,3 @@
+#!/bin/bash
+# crowd <production or page.html>...: what the same film costs with 1, 2, 4 and 8 processes. What grows with their number is done again by each of them.
+for f in "$@"; do for w in 1 2 4 8; do "$(dirname "$0")/costs" "$f" -- -w $w | sed "s|^|-w $w |"; done; done

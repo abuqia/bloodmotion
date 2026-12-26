@@ -1,0 +1,120 @@
+/// A page opened for an order: how large its film is, which pictures of it are wanted, and how one of them is drawn.
+namespace kilat.app
+
+pub struct Stage {
+    page: kilat.dom.Page
+    /// Pictures per second as a fraction, and how much larger than the page the film is.
+    num: u64, den: u64, scale: f64, w: u32, h: u32
+    /// The film shows pictures `from` to `to` of a page that has `all`.
+    all: u64, from: u64, to: u64
+    clear: bool
+    /// The page has been moved back in time.
+    back: bool = false
+    /// How often opening the page again was no help.
+    vain: u32 = 0
+    /// What earlier copies of this page asked for that the engine cannot do.
+    found: Vec<str> = []
+    /// How many microseconds decoders may need before each frame of the film can be drawn.
+    early: Vec<f64> = []
+    watch: Watch = Watch { at: 0, spent: [0; 9] }
+}
+
+/// The processor time of a process, by what it was used for. `BM_TIME=1` makes every drawing process tell it.
+@derive(Copy)
+struct Watch { at: i64, spent: [i64; 9] }
+priv const DUTIES: [str; 9] = ["open", "look", "script", "key", "ready", "draw", "planes", "hand", "code"]
+/// Books what was used since the last call.
+fn Watch.lap(mut w: Watch, k: u64) needs { kilat.media.Pipe } { let now = kilat.media.spent(); w.spent[k] += now - w.at; w.at = now }
+fn Watch.tell(w: Watch) -> str { let v: str = "spent"; for i in 0..9u64 { v.push(" ${DUTIES[i]} ${w.spent[i] / 1000}") }; v }
+
+/// Where the font pack is: named by KILAT_FONTS, or next to the program, or one folder up as in a checkout.
+fn font_pack() -> str needs { std.sys.Fs, std.sys.Env } {
+    let named = std.sys.Env.var("KILAT_FONTS") ?? ""
+    if named != "" { return named }
+    let dir = home()
+    if (try std.sys.Fs.exists("$dir/fonts")).ok() ?? false { "$dir/fonts" } else { "$dir/../fonts" }
+}
+/// The folder of the program.
+fn home() -> str needs { std.sys.Fs } { folder_of((try std.sys.Fs.read_link("/proc/self/exe")).ok() ?? "") }
+
+/// The page, ready to be moved through time. `before` is a script that runs ahead of everything else.
+fn open_page(file: str, prelude: str, full: bool, before: str, scale: f64, clear: bool) -> kilat.dom.Page needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, kilat.js.Vm, kilat.media.Pipe, kilat.gl.Gl } fails { std.sys.IoError } {
+    let p = read_page(file)?
+    p.prelude = prelude.clone()
+    p.full = full
+    start_page(mut p, before, scale, clear)
+    p
+}
+fn read_page(file: str) -> kilat.dom.Page needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, kilat.js.Vm } fails { std.sys.IoError } {
+    kilat.js.Vm.open()
+    let html = std.text.from_utf8(std.sys.Fs.read(file)?) ?? ""
+    let p = kilat.dom.Page.open(folder_of(file), 1920.0, 1080.0)
+    p.load(html)
+    p.files.pack = font_pack()
+    if !((try std.sys.Fs.exists("${p.files.pack}/names.json")).ok() ?? false) { std.sys.Stdio.eprintln("no font pack at ${p.files.pack}, letters will come out in other fonts. Set KILAT_FONTS") }
+    p
+}
+fn start_page(mut p: kilat.dom.Page, before: str, scale: f64, clear: bool) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, kilat.js.Vm, kilat.media.Pipe, kilat.gl.Gl } {
+    if clear {
+        // The rule HyperFrames adds before it takes pictures with an alpha channel.
+        let head = p.doc.select(0, kilat.dom.parse_selectors("head"), true)
+        let s = p.doc.make(.Element, "style", false)
+        let t = p.doc.make_text("html,body{background:transparent !important;background-color:transparent !important;background-image:none !important;}")
+        p.doc.append(s, t)
+        p.doc.append(if head.len() > 0 { head[0] } else { p.doc.html }, s)
+    }
+    p.paint.zoom = scale.to_f32()
+    p.before = before.clone()
+    p.boot()
+}
+
+/// Opens the page of an order.
+pub fn Stage.open(o: Order) -> Stage needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, kilat.js.Vm, kilat.media.Pipe, kilat.gl.Gl } fails { std.sys.IoError, Wrong } {
+    let p = read_page(o.file)?
+    p.crowded = o.kind == "piece" && o.jobs != 1
+    if o.work != "" { p.lore = (o.lore(), "${o.work}/asked") }
+    let roots = p.doc.select(0, kilat.dom.parse_selectors("[data-composition-id]"), false)
+    let root = if roots.len() > 0 { roots[0] } else { p.doc.html }
+    for r in roots { if p.doc.attr(r, "data-root") == "true" { root = r; break } }
+    let (num, den) = (o.num, o.den)
+    if num == 0 { let said = p.doc.attr(root, "data-fps").trim().clone(); let (a, b) = rate_of(if said == "" { "30" } else { said })?; num = a; den = b; if o.format == "gif" && num > 30 * den { num = 30; den = 1 } }
+    let (pw, ph) = (std.num.parse_f64(p.doc.attr(root, "data-width")) ?? 0.0, std.num.parse_f64(p.doc.attr(root, "data-height")) ?? 0.0)
+    if pw <= 0.0 || ph <= 0.0 { pw = 1920.0; ph = 1080.0 }
+    let (scale, w, h) = scale_for(o.size, pw, ph)?
+    let clear = o.format != "mp4"
+    fit_variables(mut p, o)?
+    let before: str = "globalThis.__kilat_set={fps:$num/$den,density:$scale,still:${o.still},played:${o.kind != "check" && o.kind != "snapshot"},trace:${o.kind == "check"}};"
+    if o.vars.trim() != "" { before.push("globalThis.__hfVariables=JSON.parse(${json_text(o.vars)});") }
+    // BM_AUDIT names another report script, for work on dom/audit.js without a build.
+    let other = std.sys.Env.var("BM_AUDIT") ?? ""
+    p.audit = if other == "" { kilat.dom.AUDIT.clone() } else { std.text.from_utf8(std.sys.Fs.read(other)?) ?? "" }
+    if o.kind == "check" || o.kind == "snapshot" {
+        let mine = std.sys.Env.var("BM_LOOK") ?? ""
+        let look = if mine == "" { LOOK.clone() } else { std.text.from_utf8(std.sys.Fs.read(mine)?) ?? "" }
+        p.audit.push("\n;($look)(globalThis,${if o.kind == "check" { AUDITS } else { "null" }});")
+    }
+    start_page(mut p, before, scale, clear)
+    let s = Stage { page: p, num, den, scale, w: w.to_u32(), h: h.to_u32(), all: 0, from: 0, to: 0, clear }
+    s.all = frames_of(s.page.info[2], s.rate())
+    s.from = s.frame_at(o.start)
+    s.to = if o.end < 0.0 { s.all } else { std.num.min(s.all, s.frame_at(o.end)) }
+    if s.to <= s.from { let z: str = if o.end < 0.0 { "the end" } else { "${o.end}s" }; fail Wrong { title: "Invalid range", hint: "The range ${o.start}s to $z holds no frame: the film has ${s.all} frames at $num/$den fps." } }
+    s
+}
+pub fn Stage.rate(s: Stage) -> f64 { s.num.to_f64() / s.den.to_f64() }
+pub fn Stage.time(s: Stage, i: u64) -> f64 { if s.den == 1 { i.to_f64() / s.num.to_f64() } else { (i * s.den).to_f64() / s.num.to_f64() } }
+fn Stage.frame_at(s: Stage, t: f64) -> u64 { std.f64.floor(t * s.num.to_f64() / s.den.to_f64() + 0.5).to_u64() }
+fn frames_of(seconds: f64, fps: f64) -> u64 { std.f64.max(1.0, std.f64.ceil(seconds * fps - 0.000001)).to_u64() }
+
+/// Draws the page at a time into `px`: RGBA with the color multiplied by the alpha.
+pub fn Stage.draw(mut s: Stage, t: f64, mut px: Vec<u8>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, kilat.js.Vm, kilat.media.Pipe, kilat.gl.Gl } {
+    s.page.seek(t)
+    s.shoot(mut px)
+}
+/// Draws what was recorded last.
+fn Stage.shoot(mut s: Stage, mut px: Vec<u8>) needs { std.tasks.Tasks } {
+    let scene = kilat.gfx.Scene { ops: std.mem.replace(mut s.page.paint.ops, []) }
+    s.page.paint.raster.render(scene, s.w, s.h, s.ground(), mut px)
+}
+/// What lies under the page.
+fn Stage.ground(s: Stage) -> kilat.gfx.Color { let c: f32 = if s.clear { 0.0 } else { 1.0 }; kilat.gfx.Color { r: c, g: c, b: c, a: c } }

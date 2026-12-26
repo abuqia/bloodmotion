@@ -1,0 +1,2170 @@
+namespace kilat.dom
+
+@derive(Copy, Eq)
+pub enum Inner { Flow, Root, Flex, Grid, Table }
+@derive(Copy, Eq)
+pub enum Place { Static, Relative, Absolute, Fixed, Sticky }
+/// `Start` and `End` are those of the flex container, which its direction turns round. `Near` and `Far` are `start` and `end`, which follow the writing alone.
+@derive(Copy, Eq)
+pub enum Pos { Normal, Auto, Start, End, Center, Stretch, Baseline, Between, Around, Evenly, Left, Right, SafeCenter, AnchorCenter, Near, Far, SafeEnd, SafeFar }
+
+/// An SVG paint.
+@derive(Eq)
+pub enum Ink { None, Color(kilat.gfx.Color), Url(str, Option<kilat.gfx.Color>), Context { stroke: bool } }
+
+/// What children get from their parent.
+@derive(Eq)
+pub struct Inh {
+    pub color: kilat.gfx.Color = kilat.gfx.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    pub families: Vec<str> = []
+    pub size: f32 = 16.0
+    /// The size comes from a length, not from a word or a share of one. Then `monospace` on its own does not make it smaller.
+    pub sized: bool = false
+    pub weight: f32 = 400.0
+    pub italic: bool = false
+    /// Text of a page in a frame, which has fonts of its own.
+    pub framed: bool = false
+    pub stretch: f32 = 100.0
+    /// 0 normal, 1 a multiple of the font size, 2 px.
+    pub line_kind: u8 = 0
+    pub line: f32 = 0.0
+    pub letter: f32 = 0.0
+    pub word: f32 = 0.0
+    pub align: Pos = .Start
+    pub align_last: Pos = .Auto
+    pub tab: f32 = 8.0
+    pub tab_px: bool = false
+    /// `text-underline-position: under`.
+    pub low_line: bool = false
+    /// `text-box-edge`: 0 text, 1 cap, 2 ex over the line, and 1 the baseline under it.
+    pub edge_up: u8 = 0
+    pub edge_down: u8 = 0
+    /// `text-emphasis`: the sign, whether it stands below, and its colour, which is the text's own as long as alpha is under 0.
+    pub sign: str = ""
+    pub sign_low: bool = false
+    pub sign_c: kilat.gfx.Color = kilat.gfx.Color { r: 0.0, g: 0.0, b: 0.0, a: -1.0 }
+    /// 0 none, 1 upper, 2 lower, 3 capitalize.
+    pub case: u8 = 0
+    pub indent: Len = Len {}
+    pub collapse: bool = true
+    pub wrap: bool = true
+    pub breaks: bool = false
+    /// 0 plain, 1 balance, 2 pretty.
+    pub balance: u8 = 0
+    /// 0 normal, 1 break-all, 2 keep-all.
+    pub word_break: u8 = 0
+    /// Long words may break anywhere.
+    pub anywhere: bool = false
+    pub shadows: Vec<Shade> = []
+    pub stroke_w: f32 = 0.0
+    pub stroke_c: kilat.gfx.Color = kilat.gfx.Color { r: 0.0, g: 0.0, b: 0.0, a: -1.0 }
+    pub fill_c: kilat.gfx.Color = kilat.gfx.Color { r: 0.0, g: 0.0, b: 0.0, a: -1.0 }
+    pub stroke_first: bool = false
+    pub visible: bool = true
+    /// Inside a clip that is off: nothing in it shows, whatever it says.
+    pub off: bool = false
+    pub accent: Option<kilat.gfx.Color> = .None
+    pub rtl: bool = false
+    /// `writing-mode`: 0 horizontal-tb, 1 vertical-rl, 2 vertical-lr, 3 sideways-rl, 4 sideways-lr.
+    pub mode: u8 = 0
+    /// `text-orientation`: 0 mixed, 1 upright, 2 sideways.
+    pub stand: u8 = 0
+    /// All `zoom` from the root to here.
+    pub zoom: f32 = 1.0
+    pub list_inside: bool = false
+    /// `border-collapse: collapse`, and `border-spacing`.
+    pub joined: bool = false
+    pub space_x: f32 = 0.0
+    pub space_y: f32 = 0.0
+    pub caption_low: bool = false
+    pub features: Vec<(str, u32)> = []
+    pub variations: Vec<(str, f32)> = []
+    /// `font-size-adjust`: how high an x must be, in ems, or 0.
+    pub x_high: f32 = 0.0
+    pub kern: bool = true
+    /// `font-variant-emoji`: 1 text, 2 emoji, 3 unicode.
+    pub emoji: u8 = 0
+    /// `text-decoration-skip-ink: none`.
+    pub over_ink: bool = false
+    pub fill: Ink = .Color(kilat.gfx.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 })
+    pub stroke: Ink = .None
+    pub fill_opacity: f32 = 1.0
+    pub stroke_opacity: f32 = 1.0
+    pub stroke_width: Len = Len { px: 1.0 }
+    pub cap: kilat.gfx.Cap = .Butt
+    pub join: kilat.gfx.Join = .Miter
+    pub miter: f32 = 4.0
+    pub dash: Vec<Len> = []
+    pub dash_offset: Len = Len {}
+    pub fill_odd: bool = false
+    pub clip_odd: bool = false
+    /// 0 start, 1 middle, 2 end.
+    pub anchor: u8 = 0
+    /// 0 alphabetic, 1 middle, 2 central, 3 hanging, 4 text-after-edge.
+    pub baseline: u8 = 0
+    pub filter_srgb: bool = false
+    pub pixelated: bool = false
+    pub list: str = "disc"
+    pub under_offset: Len = Len { kind: 1 }
+    /// `font-synthesis`: no thickening, no slanting of a font that has no such letters.
+    pub true_weight: bool = false
+    pub true_slant: bool = false
+    /// What `marker-start`, `-mid` and `-end` name, or nothing at all. Then their place among fill and stroke: 0 before both, 1 between, 2 after.
+    pub marks: Vec<str> = []
+    pub marks_at: u8 = 2
+}
+
+/// Whether anything of an element shows. Scripts only hear of `visible`, a clip that is over keeps that to itself.
+pub fn Inh.seen(t: Inh) -> bool { t.visible && !t.off }
+
+/// `background-*` or `mask-*` lists. Layer i takes item i modulo the length of each list.
+@derive(Eq)
+pub struct Backs {
+    pub images: Vec<Img> = []
+    pub at: Vec<(Len, Len)> = []
+    pub sizes: Vec<Size> = []
+    /// x and y: 0 repeat, 1 once, 2 round, 3 space.
+    pub repeats: Vec<(u8, u8)> = []
+    /// 0 border box, 1 padding box, 2 content box, 3 text.
+    pub origins: Vec<u8> = []
+    pub clips: Vec<u8> = []
+    pub blends: Vec<kilat.gfx.Blend> = []
+    /// Mask only: 0 add, 1 subtract, 2 intersect, 3 exclude.
+    pub joins: Vec<u8> = []
+    pub luma: bool = false
+    /// The pictures are a mask, which goes over everything.
+    pub over: bool = false
+}
+/// fit: 0 as given, 1 cover, 2 contain.
+@derive(Copy, Eq)
+pub struct Size { pub fit: u8, pub w: Len, pub h: Len }
+
+/// fr > 0 marks a flexible track.
+@derive(Copy, Eq)
+pub struct Track { pub lo: Len, pub hi: Len, pub fr: f32 }
+@derive(Eq)
+pub struct Tracks { pub list: Vec<Track> = [], pub fill_at: i32 = -1, pub fill: Vec<Track> = [], pub fit: bool = false, pub sub: bool = false, pub names: Vec<(str, u64)> = [] }
+/// kind: 0 auto, 1 line n, 2 span n, 3 named area.
+@derive(Eq)
+pub struct GridLine { pub kind: u8 = 0, pub n: i32 = 1, pub name: str = "" }
+
+@derive(Eq)
+pub struct Anim {
+    pub name: str, pub duration: f32, pub delay: f32, pub count: f32, pub ease: str
+    /// 0 normal, 1 reverse, 2 alternate, 3 alternate-reverse.
+    pub direction: u8
+    pub before: bool, pub after: bool, pub paused: bool
+    /// Where a script put it, below zero when it runs by the clock. `more` adds to the value that is there.
+    pub at: f32 = -100.0, pub live: bool = false, pub more: bool = false
+}
+/// What the `animation-*` properties hold, each a list of its own.
+@derive(Eq)
+pub struct Motion {
+    pub names: Vec<str> = [], pub spans: Vec<f32> = [], pub waits: Vec<f32> = [], pub counts: Vec<f32> = [], pub eases: Vec<str> = []
+    /// As `Anim.direction`. In `fills` 1 is forwards, 2 backwards and 3 both.
+    pub ways: Vec<u8> = [], pub fills: Vec<u8> = [], pub stops: Vec<bool> = []
+}
+
+/// kind: 0 `counter-reset`, 1 `counter-increment`, 2 `counter-set`.
+@derive(Eq)
+pub struct Count { pub kind: u8, pub name: str, pub n: i32 }
+
+@derive(Eq)
+pub struct Style {
+    pub inh: Inh = Inh {}
+    pub shown: bool = true
+    pub contents: bool = false
+    pub inline: bool = true
+    /// Out of the flow, but it would stand in a line.
+    pub in_line: bool = false
+    pub inner: Inner = .Flow
+    pub marker: bool = false
+    /// In a table: 1 row group, 2 row, 3 cell, 4 caption, 5 header group, 6 footer group.
+    pub part: u8 = 0
+    /// Text columns: how many, how wide, the rule between them, `column-fill: auto`, `column-span: all`, and where they may break.
+    pub columns: u32 = 0
+    pub column_w: f32 = 0.0
+    pub rule_w: f32 = 3.0
+    pub rule_line: u8 = 0
+    pub rule_c: kilat.gfx.Color = kilat.gfx.Color { r: 0.0, g: 0.0, b: 0.0, a: -1.0 }
+    pub fill_first: bool = false
+    pub span_all: bool = false
+    pub whole: bool = false
+    pub break_first: bool = false
+    pub break_last: bool = false
+    pub over_rows: u32 = 1
+    pub over_cols: u32 = 1
+    /// `table-layout: fixed`.
+    pub even: bool = false
+    pub place: Place = .Static
+    pub float: u8 = 0
+    pub clear: u8 = 0
+    /// `shape-outside`, with its margin, and the box it is measured on: 0 margin, 1 border, 2 padding, 3 content.
+    pub outside: Shape = .None
+    pub outside_gap: f32 = 0.0
+    pub outside_box: u8 = 0
+    pub outside_on: bool = false
+    /// top, right, bottom, left, here and below.
+    pub inset: [Len; 4] = [Len { kind: 1 }; 4]
+    pub margin: [Len; 4] = [Len {}; 4]
+    pub padding: [Len; 4] = [Len {}; 4]
+    pub border: [f32; 4] = [3.0; 4]
+    /// 0 none, 1 solid, 2 dashed, 3 dotted, 4 double, 5 groove, 6 ridge, 7 inset, 8 outset.
+    pub line: [u8; 4] = [0; 4]
+    pub edge: [kilat.gfx.Color; 4] = [kilat.gfx.Color { r: 0.0, g: 0.0, b: 0.0, a: -1.0 }; 4]
+    pub radius: Vec<Len> = []
+    pub frame: Option<Frame> = .None
+    pub reflect: Option<Mirror> = .None
+    /// `corner-shape`, as exponents: 2 is round.
+    pub curve: [f32; 4] = [2.0; 4]
+    pub w: Len = Len { kind: 1 }
+    pub h: Len = Len { kind: 1 }
+    pub min_w: Len = Len { kind: 1 }
+    pub min_h: Len = Len { kind: 1 }
+    pub max_w: Len = Len { kind: 2 }
+    pub max_h: Len = Len { kind: 2 }
+    pub border_box: bool = false
+    pub clip_x: bool = false
+    /// `contain`: 1 for layout, 2 when its paint ends at the padding box too.
+    pub tight: u8 = 0
+    /// `text-box-trim`: 1 cuts the first line, 2 the last, 3 both.
+    pub trim: u8 = 0
+    pub clip_y: bool = false
+    pub row: bool = true
+    pub backward: bool = false
+    /// 0 one line, 1 wrap, 2 wrap-reverse.
+    pub flex_wrap: u8 = 0
+    pub grow: f32 = 0.0
+    pub shrink: f32 = 1.0
+    pub basis: Len = Len { kind: 1 }
+    pub order: i32 = 0
+    pub justify_content: Pos = .Normal
+    pub align_content: Pos = .Normal
+    /// The look of a form control the page has not dressed, how far along it is, and what its arrow or grip needs.
+    pub theme: u8 = 0
+    pub share: f32 = 0.0
+    pub arrow: bool = false
+    /// It holds boxes with copies of what it hands down.
+    pub holds: bool = false
+    pub grip: bool = false
+    /// The content size a text field asks for.
+    pub asks: [f32; 2] = [0.0; 2]
+    pub align_items: Pos = .Normal
+    pub justify_items: Pos = .Normal
+    pub align_self: Pos = .Auto
+    pub justify_self: Pos = .Auto
+    /// What it says about anchors: nothing or one.
+    pub tied: Vec<Tied> = []
+    pub gap_x: Len = Len {}
+    pub gap_y: Len = Len {}
+    pub cols: Tracks = Tracks {}
+    pub rows: Tracks = Tracks {}
+    pub auto_cols: Vec<Track> = []
+    pub auto_rows: Vec<Track> = []
+    pub areas: Vec<Vec<str>> = []
+    pub flow_col: bool = false
+    pub dense: bool = false
+    /// row start, column start, row end, column end.
+    pub lines: Vec<GridLine> = []
+    pub aspect: f32 = 0.0
+    pub z: Option<i32> = .None
+    pub opacity: f32 = 1.0
+    pub tf: Vec<Tf> = []
+    /// The turning and sizing in `tf`, with more digits.
+    pub lin: [f64; 4] = [1.0, 0.0, 0.0, 1.0]
+    pub move_: Vec<Tf> = []
+    pub turn: Vec<Tf> = []
+    pub scale: Vec<Tf> = []
+    pub way: Way = Way {}
+    pub origin_x: Len = Len { pct: 50.0 }
+    pub origin_y: Len = Len { pct: 50.0 }
+    pub origin_z: f32 = 0.0
+    pub origin_set: bool = false
+    pub fill_box: bool = false
+    pub depth: f32 = 0.0
+    pub depth_x: Len = Len { pct: 50.0 }
+    pub depth_y: Len = Len { pct: 50.0 }
+    pub keep_3d: bool = false
+    pub hide_back: bool = false
+    pub filter: Vec<Fx> = []
+    pub backdrop: Vec<Fx> = []
+    pub blend: kilat.gfx.Blend = .Over
+    pub isolate: bool = false
+    /// `will-change` names something that makes a stacking context.
+    pub will: bool = false
+    /// It names `transform`, or `opacity`, `filter` or a backdrop, which give the element a layer of its own.
+    pub will_move: bool = false
+    /// An animation still moves it.
+    pub lively: bool = false
+    /// The animation does more than shift the box.
+    pub bends: bool = false
+    pub will_fade: bool = false
+    /// Where it comes from whether the element is seen: 0 from what is around it, 2 from the element itself, 1 when only a closer look can tell.
+    pub sees: u8 = 0
+    /// The element takes a value from the one around it that is not handed down by itself, and there is one inside that does so.
+    pub takes: bool = false
+    pub gives: bool = false
+    /// The transform uses a 3D function.
+    pub solid: bool = false
+    pub bg: kilat.gfx.Color = kilat.gfx.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    pub backs: Backs = Backs {}
+    pub mask: Backs = Backs { over: true }
+    /// A <mask> that hides by its alpha, not by its light.
+    pub mask_alpha: bool = false
+    pub clip: Shape = .None
+    pub shadows: Vec<Shade> = []
+    pub outline_w: f32 = 3.0
+    pub outline_line: u8 = 0
+    pub outline_c: kilat.gfx.Color = kilat.gfx.Color { r: 0.0, g: 0.0, b: 0.0, a: -1.0 }
+    pub outline_gap: f32 = 0.0
+    /// 0 fill, 1 contain, 2 cover, 3 none, 4 scale-down.
+    pub fit: u8 = 0
+    pub fit_x: Len = Len { pct: 50.0 }
+    pub fit_y: Len = Len { pct: 50.0 }
+    /// 0 baseline, 1 a length up, 2 top, 3 bottom, 4 middle, 5 text-top, 6 text-bottom, 7 sub, 8 super.
+    pub valign: u8 = 0
+    pub raise: Len = Len {}
+    /// Bits: 1 underline, 2 overline, 4 line-through.
+    pub deco: u8 = 0
+    pub deco_c: kilat.gfx.Color = kilat.gfx.Color { r: 0.0, g: 0.0, b: 0.0, a: -1.0 }
+    /// 0 solid, 1 double, 2 dotted, 3 dashed, 4 wavy.
+    pub deco_line: u8 = 0
+    pub deco_w: Len = Len { kind: 1 }
+    pub content: Option<str> = .None
+    /// `unicode-bidi: plaintext`.
+    pub plain_way: bool = false
+    /// `unicode-bidi`: 1 a direction of its own, 2 for every letter, 3 by its first letter.
+    pub bidi: u8 = 0
+    pub counts: Vec<Count> = []
+    /// The marker of a list item: 1 text, 2 disc, 3 circle, 4 square.
+    pub bullet: u8 = 0
+    pub anims: Motion = Motion {}
+    /// 0 no, 1 inline-size, 2 size.
+    pub container: u8 = 0
+    pub container_names: Vec<str> = []
+    pub ellipsis: bool = false
+    pub clamp: u32 = 0
+    /// `display: -webkit-box`, which `line-clamp` turns into a plain block.
+    pub old_box: bool = false
+    pub break_clone: bool = false
+    /// `initial-letter`: how many lines the first letter is high, 0 for none, and how many it goes down.
+    pub initial: f32 = 0.0
+    pub initial_sink: f32 = 0.0
+    pub cx: Len = Len {}
+    pub cy: Len = Len {}
+    pub r: Len = Len {}
+    pub rx: Len = Len { kind: 1 }
+    pub ry: Len = Len { kind: 1 }
+    pub x: Len = Len {}
+    pub y: Len = Len {}
+    pub d: str = ""
+    pub stop_c: kilat.gfx.Color = kilat.gfx.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    pub stop_a: f32 = 1.0
+    pub flood_c: kilat.gfx.Color = kilat.gfx.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    pub flood_a: f32 = 1.0
+    pub light_c: kilat.gfx.Color = kilat.gfx.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+    pub fixed_stroke: bool = false
+    pub vars: u32 = 0
+}
+
+/// Custom properties set at one element. Lookups go up through `up`.
+pub struct Vars { pub up: u32, pub map: Map<str, str> }
+
+pub fn find_var(all: Vec<Vars>, at: u32, name: str) -> Option<str> {
+    let k = at
+    while k != NONE {
+        if all[k.to_u64()].map.get_view(name) is .Some(v) { return .Some(v.to_owned()) }
+        k = all[k.to_u64()].up
+    }
+    .None
+}
+
+/// Puts variables in place of `var(...)`. None when one is missing and has no fallback.
+pub fn substitute(all: Vec<Vars>, at: u32, text: str, depth: u32) -> Option<str> {
+    if !text.contains("var(") { return .Some(text.clone()) }
+    if depth > 16 { return .None }
+    let out: str = ""
+    let i: u64 = 0
+    loop {
+        let a = std.text.find_from(text, "var(", i) ?? text.len()
+        out.push(text[i..a])
+        if a >= text.len() { return .Some(out) }
+        let e = scan(text, a + 4, ')', ')', ')')
+        let inside = text[a + 4..e].clone()
+        let comma = scan(inside, 0, ',', ',', ',')
+        let name = inside[0..comma].trim()
+        let v = find_var(all, at, name)
+        let raw: str = if v is .Some(t) && t.trim().len() > 0 { t.clone() } else if comma < inside.len() { inside[comma + 1..].trim() } else { return .None }
+        let .Some(done) = substitute(all, at, raw, depth + 1) else { return .None }
+        out.push(done)
+        i = e + 1
+        if i >= text.len() { return .Some(out) }
+    }
+}
+
+priv fn read_pos(s: str) -> Pos {
+    if s.starts_with("safe ") { let p = read_pos(s[5..].clone()); return match p { .Center => .SafeCenter, .End => .SafeEnd, .Far | .Right => .SafeFar, _ => p } }
+    // On its own in a row this is the end.
+    if s == "last baseline" { return .End }
+    match s.replace("unsafe ", "").replace("first ", "") {
+        "auto" => .Auto, "flex-start" => .Start, "flex-end" => .End, "start" | "self-start" => .Near, "end" | "self-end" => .Far, "center" => .Center, "anchor-center" => .AnchorCenter
+        "stretch" => .Stretch, "baseline" => .Baseline, "space-between" => .Between, "space-around" => .Around, "space-evenly" => .Evenly
+        "left" => .Left, "right" => .Right, _ => .Normal
+    }
+}
+pub fn is_plain_number(s: str) -> bool { for i in 0..s.len() { let b = s.byte(i); if !is_digit(b) && b != '.' { return false } }; true }
+priv fn read_line(s: str) -> u8 {
+    match s { "solid" => 1, "dashed" => 2, "dotted" => 3, "double" => 4, "groove" => 5, "ridge" => 6, "inset" => 7, "outset" => 8, _ => 0 }
+}
+priv fn is_line(s: str) -> bool { read_line(s) != 0 || s == "none" || s == "hidden" }
+priv fn read_blend(s: str) -> kilat.gfx.Blend {
+    match s {
+        "multiply" => .Multiply, "screen" => .Screen, "overlay" => .Overlay, "darken" => .Darken, "lighten" => .Lighten, "color-dodge" => .ColorDodge
+        "color-burn" => .ColorBurn, "hard-light" => .HardLight, "soft-light" => .SoftLight, "difference" => .Difference, "exclusion" => .Exclusion
+        "hue" => .Hue, "saturation" => .Saturation, "color" => .Color, "luminosity" => .Luminosity, "plus-lighter" => .Plus, _ => .Over
+    }
+}
+priv fn border_width(s: str, u: Units) -> f32 {
+    let v = match s { "thin" => 1.0, "medium" => 3.0, "thick" => 5.0, _ => len_or(s, u, Len {}).px }
+    if v > 0.0 && v < 1.0 { 1.0 } else { std.f32.floor(v) }
+}
+priv fn ink(s: str) -> Ink {
+    if s == "none" { return .None }
+    // The colour after a link is for when it leads nowhere.
+    if s.starts_with("url(") { let e = std.text.find(s, ")") ?? s.len(); return .Url(url_of(s), if e + 1 < s.len() { read_color(s[e + 1..].trim().clone()) } else { .None }) }
+    if s == "context-fill" || s == "context-stroke" { return .Context { stroke: s == "context-stroke" } }
+    if read_color(s) is .Some(c) { .Color(c) } else { .None }
+}
+
+/// `a/b` with the slash as its own word, outside brackets.
+pub fn slashed(s: str) -> str {
+    let parts = split(s, '/')
+    if parts.len() == 1 { return s.clone() }
+    let out: str = ""
+    for i in 0..parts.len() { if i > 0 { out.push(" / ") }; out.push(parts[i]) }
+    out
+}
+
+priv fn read_repeat(a: str, b: str) -> (u8, u8) {
+    if a == "repeat-x" { return (0, 1) }
+    if a == "repeat-y" { return (1, 0) }
+    (repeat_kind(a), repeat_kind(if b.len() > 0 { b } else { a }))
+}
+priv fn repeat_kind(s: str) -> u8 { match s { "no-repeat" => 1, "round" => 2, "space" => 3, _ => 0 } }
+priv fn is_repeat(s: str) -> bool { s == "repeat" || s == "repeat-x" || s == "repeat-y" || s == "no-repeat" || s == "round" || s == "space" }
+priv fn box_kind(s: str) -> u8 { match s { "padding-box" => 1, "content-box" => 2, "text" => 3, _ => 0 } }
+priv fn read_size(s: str, u: Units) -> Size {
+    if s == "cover" { return Size { fit: 1, w: auto(), h: auto() } }
+    if s == "contain" { return Size { fit: 2, w: auto(), h: auto() } }
+    let w = pieces(s)
+    if w.len() == 0 { return Size { fit: 0, w: auto(), h: auto() } }
+    Size { fit: 0, w: len_or(w[0], u, auto()), h: if w.len() > 1 { len_or(w[1], u, auto()) } else { auto() } }
+}
+priv fn join_kind(s: str) -> u8 { match s { "subtract" | "source-out" => 1, "intersect" | "source-in" => 2, "exclude" | "xor" => 3, _ => 0 } }
+
+/// The `background` or `mask` shorthand. Returns the color of the last layer.
+pub fn read_backs(s: str, u: Units, mut b: Backs, mask: bool) -> kilat.gfx.Color {
+    b = Backs { over: b.over }
+    let color = rgba(0.0, 0.0, 0.0, 0.0)
+    for one in split(s, ',') {
+        let img: Img = .None
+        let at: str = ""
+        let size: str = ""
+        let rep: (u8, u8) = (0, 0)
+        let boxes: Vec<u8> = []
+        let after = false
+        let join: u8 = 0
+        let w = pieces(slashed(one))
+        let i: u64 = 0
+        while i < w.len() {
+            let x = w[i].clone()
+            i += 1
+            if x == "/" { after = true; continue }
+            if after && size.len() == 0 {
+                size = x
+                if i < w.len() && size != "cover" && size != "contain" && read_len(w[i], u) is .Some(_) { size.push(" "); size.push(w[i]); i += 1 }
+                continue
+            }
+            if is_repeat(x) {
+                let two = i < w.len() && is_repeat(w[i]) && x != "repeat-x" && x != "repeat-y"
+                rep = read_repeat(x, if two { w[i].clone() } else { "" })
+                if two { i += 1 }
+                continue
+            }
+            if x == "border-box" || x == "padding-box" || x == "content-box" || x == "text" { boxes.push(box_kind(x)); continue }
+            if x == "luminance" { b.luma = true; continue }
+            if x == "alpha" || x == "match-source" || x == "scroll" || x == "fixed" || x == "local" || x == "add" || x == "none" { continue }
+            if mask && (x == "exclude" || x == "intersect" || x == "subtract") { join = join_kind(x); continue }
+            let g = read_image(x, u)
+            if g != .None { img = g; continue }
+            if read_len(x, u) is .Some(_) || x == "left" || x == "right" || x == "top" || x == "bottom" || x == "center" { if at.len() > 0 { at.push(" ") }; at.push(x); continue }
+            if read_color(x) is .Some(c) { color = c }
+        }
+        b.images.push(img)
+        b.at.push(if at.len() > 0 { read_position(at, u) } else { (Len {}, Len {}) })
+        b.sizes.push(read_size(size, u))
+        b.repeats.push(rep)
+        b.origins.push(if boxes.len() > 0 { boxes[0] } else if mask { 0 } else { 1 })
+        b.clips.push(if boxes.len() > 1 { boxes[1] } else if boxes.len() > 0 { boxes[0] } else { 0 })
+        b.joins.push(join)
+    }
+    color
+}
+
+priv fn read_tracks(s: str, u: Units, mut t: Tracks) {
+    if s == "none" || s == "subgrid" { return }
+    for w in pieces(s) {
+        if w.starts_with("[") {
+            for x in words(w[1..w.len() - 1].clone()) { t.names.push((x.clone(), t.list.len())) }
+            continue
+        }
+        if w.len() < 9 && w.contains("(") { continue }
+        if w.starts_with("repeat(") {
+            let arg = w[7..w.len() - 1].clone()
+            let comma = scan(arg, 0, ',', ',', ',')
+            let n = arg[0..comma].trim()
+            let inside = Tracks {}
+            read_tracks(arg[std.num.min(comma + 1, arg.len())..].trim(), u, mut inside)
+            if n == "auto-fill" || n == "auto-fit" { t.fill_at = t.list.len().to_i32(); t.fill = inside.list; t.fit = n == "auto-fit" }
+            else { for k in 0..(std.text.parse_u64(n) ?? 1) { for x in inside.names { t.names.push((x.0.clone(), x.1 + t.list.len())) }; for x in inside.list { t.list.push(x) } } }
+            continue
+        }
+        t.list.push(read_track(w, u))
+    }
+}
+/// The names a subgrid gives its lines, one bracket per line.
+priv fn read_sub_names(s: str, mut t: Tracks) {
+    let i: u64 = 0
+    for w in pieces(s) { if w.starts_with("[") { for x in words(w[1..w.len() - 1].clone()) { t.names.push((x.clone(), i)) }; i += 1 } }
+}
+priv fn read_track(w: str, u: Units) -> Track {
+    if w.starts_with("minmax(") {
+        let a = split(w[7..w.len() - 1].clone(), ',')
+        if a.len() == 0 { return Track { lo: auto(), hi: auto(), fr: 0.0 } }
+        let hi = read_track(if a.len() > 1 { a[1].clone() } else { "auto" }, u)
+        return Track { lo: len_or(a[0], u, auto()), hi: hi.hi, fr: hi.fr }
+    }
+    if w.starts_with("fit-content(") { let l = len_or(w[12..w.len() - 1].clone(), u, Len {}); return Track { lo: auto(), hi: Len { kind: FIT_CONTENT, ..l }, fr: 0.0 } }
+    if w.ends_with("fr") { return Track { lo: auto(), hi: auto(), fr: number(w) } }
+    let l = len_or(w, u, auto())
+    Track { lo: l, hi: l, fr: 0.0 }
+}
+priv fn read_grid_line(s: str) -> GridLine {
+    let out = GridLine {}
+    let counted = false
+    for w in words(s) {
+        if w == "auto" { return GridLine {} }
+        if w == "span" { out.kind = 2 }
+        else if is_digit(w.byte(0)) || w.byte(0) == '-' && w.len() > 1 && is_digit(w.byte(1)) { out.n = small(w); counted = true }
+        else { out.name = w.clone() }
+    }
+    if out.kind != 2 && (counted || out.name != "") { out.kind = if out.name != "" { 3 } else { 1 } }
+    out
+}
+priv fn put_lines(mut st: Style, a: u64, s: str) {
+    while st.lines.len() < 4 { st.lines.push(GridLine {}) }
+    let p = split(s, '/')
+    st.lines[a] = read_grid_line(p[0])
+    st.lines[a + 2] = if p.len() > 1 { read_grid_line(p[1]) } else if st.lines[a].kind == 3 { st.lines[a].clone() } else { GridLine {} }
+}
+priv fn read_areas(s: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for row in pieces(s) { if row.byte(0) == '"' || row.byte(0) == '\'' { out.push(words(unquote(row))) } }
+    out
+}
+
+priv fn read_ms(s: str) -> f32 { num_or(s, Units {}, 0.0) }
+pub fn is_ease(s: str) -> bool { s.starts_with("cubic-bezier(") || s.starts_with("steps(") || s.starts_with("linear(") || s == "linear" || s == "ease" || s == "ease-in" || s == "ease-out" || s == "ease-in-out" || s == "step-start" || s == "step-end" }
+
+priv fn read_anims(s: str) -> Motion {
+    let m = Motion {}
+    for one in split(s, ',') {
+        let (name, span, wait, count, ease, way, fill, stop): (str, f32, f32, f32, str, u8, u8, bool) = ("none", 0.0, 0.0, 1.0, "ease", 0, 0, false)
+        let times: u64 = 0
+        for w in pieces(one) {
+            match w {
+                "infinite" => count = 1e30
+                "normal" | "running" | "none" => ()
+                "reverse" | "alternate" | "alternate-reverse" => way = read_way(w)
+                "forwards" | "backwards" | "both" => fill = read_fill(w)
+                "paused" => stop = true
+                _ => if is_ease(w) { ease = w.clone() }
+                    else if w.starts_with("calc(") || ((is_digit(w.byte(0)) || w.byte(0) == '.' || w.byte(0) == '-') && w.ends_with("s")) { if times == 0 { span = read_ms(w) } else { wait = read_ms(w) }; times += 1 }
+                    else if is_digit(w.byte(0)) || w.byte(0) == '.' { count = number(w) }
+                    else { name = unquote(w) }
+            }
+        }
+        m.names.push(name); m.spans.push(span); m.waits.push(wait); m.counts.push(count); m.eases.push(ease); m.ways.push(way); m.fills.push(fill); m.stops.push(stop)
+    }
+    m
+}
+priv fn read_way(s: str) -> u8 { match s { "reverse" => 1, "alternate" => 2, "alternate-reverse" => 3, _ => 0 } }
+priv fn read_fill(s: str) -> u8 { match s { "forwards" => 1, "backwards" => 2, "both" => 3, _ => 0 } }
+priv fn read_times(s: str) -> Vec<f32> { let out: Vec<f32> = []; for x in split(s, ',') { out.push(read_ms(x)) }; out }
+/// The animations of an element. There are as many as names, and a list that is shorter starts over.
+pub fn Motion.all(m: Motion) -> Vec<Anim> {
+    let out: Vec<Anim> = []
+    for i in 0..m.names.len() {
+        if m.names[i] == "none" || m.names[i] == "" { continue }
+        let fill = if m.fills.len() > 0 { m.fills[i % m.fills.len()] } else { 0u8 }
+        out.push(Anim {
+            name: m.names[i].clone()
+            duration: if m.spans.len() > 0 { m.spans[i % m.spans.len()] } else { 0.0 }
+            delay: if m.waits.len() > 0 { m.waits[i % m.waits.len()] } else { 0.0 }
+            count: if m.counts.len() > 0 { m.counts[i % m.counts.len()] } else { 1.0 }
+            ease: if m.eases.len() > 0 { m.eases[i % m.eases.len()].clone() } else { "ease" }
+            direction: if m.ways.len() > 0 { m.ways[i % m.ways.len()] } else { 0u8 }
+            after: fill == 1 || fill == 3
+            before: fill >= 2
+            paused: m.stops.len() > 0 && m.stops[i % m.stops.len()]
+        })
+    }
+    out
+}
+
+priv fn is_word(w: str) -> bool {
+    let at: u64 = if w.byte(0) == '-' && w.len() > 1 { 1 } else { 0 }
+    let b = w.byte(at)
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '-' || b == '\\' || b >= 0x80
+}
+priv fn read_families(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in split(s, ',') {
+        if f.len() == 0 { continue }
+        // A name without quotes is made of words, and no word starts with a digit.
+        if f.byte(0) != '"' && f.byte(0) != '\'' { for w in words(f) { if !is_word(w) { return [] } } }
+        out.push(unquote(f))
+    }
+    out
+}
+priv fn put_weight(mut t: Inh, s: str, up: f32) {
+    t.weight = match s { "normal" => 400.0, "bold" => 700.0, "bolder" => if up < 350.0 { 400.0 } else if up < 550.0 { 700.0 } else { 900.0 }, "lighter" => if up < 550.0 { 100.0 } else if up < 750.0 { 400.0 } else { 700.0 }, _ => num_or(s, Units {}, 400.0) }
+}
+priv fn put_line_height(mut t: Inh, s: str, u: Units) {
+    if s == "normal" { t.line_kind = 0; return }
+    let i: u64 = 0
+    let .Some(n) = read_dim(s, mut i, u) else { return }
+    if n.bare { t.line_kind = 1; t.line = (n.a * 100.0).to_f32() } else { t.line_kind = 2; t.line = (n.a + n.pct * u.em.to_f64() / 100.0).to_f32() }
+}
+priv fn font_size(s: str, up: f32, u: Units) -> f32 {
+    match s {
+        "xx-small" => 9.0, "x-small" => 10.0, "small" => 13.0, "medium" => 16.0, "large" => 18.0, "x-large" => 24.0, "xx-large" => 32.0, "xxx-large" => 48.0
+        "larger" => up * 1.2, "smaller" => up / 1.2
+        _ => if read_len(s, Units { em: up, ..u }) is .Some(l) { l.of(up) } else { up }
+    }
+}
+/// Whether a size is a length of its own. What is measured by the parent's is so when that one is.
+priv fn by_length(s: str, up: bool) -> bool {
+    if s == "larger" || s == "smaller" || s.ends_with("%") || (s.ends_with("em") && !s.ends_with("rem")) { return up }
+    s.len() > 0 && (s.byte(0) < 'a' || s.contains("("))
+}
+/// Blink sets text that asks for nothing but `monospace` at 13 px where other text has 16, as long as nobody gave the size as a length.
+pub fn put_pitch(mut t: Inh, up: Inh) {
+    if t.sized { return }
+    let (mine, above) = (is_pitched(t), is_pitched(up))
+    // The sizes that have names have names of their own there.
+    if mine && !above { t.size = match t.size.to_i32() { 9 | 10 => 9.0, 13 => if t.size == 13.0 { 10.0 } else { t.size * 13.0 / 16.0 }, 18 => if t.size == 18.0 { 16.0 } else { t.size * 13.0 / 16.0 }, _ => t.size * 13.0 / 16.0 } } else if above && !mine { t.size *= 16.0 / 13.0 }
+}
+priv fn is_pitched(t: Inh) -> bool { t.families.len() == 1 && t.families[0] == "monospace" }
+/// The `font` shorthand. The size goes into `t.size` against the parent's size `up`.
+priv fn put_font(mut t: Inh, s: str, up: f32, u: Units) {
+    let w = pieces(slashed(s))
+    t.italic = false
+    t.weight = 400.0
+    t.line_kind = 0
+    let i: u64 = 0
+    while i < w.len() {
+        let x = w[i].clone()
+        i += 1
+        if x == "italic" || x == "oblique" { t.italic = true; continue }
+        if x == "small-caps" { t.features.push(("smcp", 1)); continue }
+        if x == "normal" { continue }
+        if x == "bold" || x == "bolder" || x == "lighter" || (i < w.len() && w[i] != "/" && read_dim_bare(x)) { put_weight(mut t, x, 400.0); continue }
+        t.size = font_size(x, up, u)
+        t.sized = by_length(x, t.sized)
+        if i + 1 < w.len() && w[i] == "/" { put_line_height(mut t, w[i + 1], Units { em: t.size, ..u }); i += 2 }
+        t.families = read_families(rest_of(w, i))
+        return
+    }
+}
+priv fn read_dim_bare(s: str) -> bool {
+    let i: u64 = 0
+    if read_dim(s, mut i, Units {}) is .Some(n) { n.bare && i == s.len() } else { false }
+}
+
+priv fn put_border(mut st: Style, side: u64, s: str, u: Units) {
+    st.border[side] = 3.0
+    st.line[side] = 0
+    st.edge[side] = current()
+    for w in pieces(s) {
+        if is_line(w) { st.line[side] = read_line(w) }
+        else if w == "thin" || w == "medium" || w == "thick" || read_len(w, u) is .Some(_) { st.border[side] = border_width(w, u) }
+        else if read_color(w) is .Some(c) { st.edge[side] = c }
+    }
+}
+priv fn sides(s: str) -> Vec<str> {
+    let w = pieces(s)
+    if w.len() == 0 { return ["", "", "", ""] }
+    let n = w.len()
+    let b: u64 = if n > 1 { 1 } else { 0 }
+    let c: u64 = if n > 2 { 2 } else { 0 }
+    let d: u64 = if n > 3 { 3 } else { b }
+    [w[0].clone(), w[b].clone(), w[c].clone(), w[d].clone()]
+}
+priv fn four_len(s: str, u: Units, other: Len) -> [Len; 4] {
+    let w = sides(s)
+    [len_or(w[0], u, other), len_or(w[1], u, other), len_or(w[2], u, other), len_or(w[3], u, other)]
+}
+priv fn read_axis_turn(s: str, u: Units) -> Vec<Tf> {
+    if s == "none" { return [] }
+    let w = pieces(s)
+    let deg: f32 = 0.0
+    let axis: [f32; 3] = [0.0, 0.0, 1.0]
+    let n: u64 = 0
+    for x in w {
+        match x { "x" => axis = [1.0, 0.0, 0.0], "y" => axis = [0.0, 1.0, 0.0], "z" => (), _ => if w.len() == 4 && n < 3 { axis[n] = num_or(x, u, 0.0); n += 1 } else { deg = num_or(x, u, 0.0) } }
+    }
+    [Tf.Turn { x: axis[0], y: axis[1], z: axis[2], deg }]
+}
+
+priv fn put_display(mut st: Style, s: str) {
+    st.old_box = s == "-webkit-box" || s == "-webkit-inline-box"
+    st.shown = s != "none" && s != "table-column" && s != "table-column-group"
+    st.part = match s { "table-row-group" => 1, "table-row" => 2, "table-cell" => 3, "table-caption" => 4, "table-header-group" => 5, "table-footer-group" => 6, _ => 0 }
+    st.contents = s == "contents"
+    st.inline = s.starts_with("inline")
+    st.marker = s == "list-item"
+    st.inner = match s { "flex" | "inline-flex" | "-webkit-box" | "-webkit-flex" => .Flex, "grid" | "inline-grid" => .Grid, "inline-block" | "flow-root" | "table-cell" | "table-caption" => .Root, "table" | "inline-table" => .Table, _ => .Flow }
+}
+
+/// Sets the properties that the rest depend on: font, color, direction.
+pub fn apply_early(mut st: Style, prop: str, s: str, up: Inh, u: Units) -> bool {
+    match prop {
+        "color" => if read_color(s) is .Some(c) { st.inh.color = solid(c, up.color) }
+        "font" => put_font(mut st.inh, s, up.size, u)
+        "font-size" => { st.inh.size = font_size(s, up.size, u); st.inh.sized = by_length(s, up.sized) }
+        "font-family" => { let v = read_families(s); if v.len() > 0 { st.inh.families = v } }
+        "font-weight" => put_weight(mut st.inh, s, up.weight)
+        // Chrome slants only from 14 degrees on.
+        "font-style" => st.inh.italic = if s.starts_with("oblique ") { num_or(s[8..].clone(), u, 14.0) >= 14.0 } else { s != "normal" }
+        "font-stretch" | "font-width" => st.inh.stretch = match s { "condensed" => 75.0, "expanded" => 125.0, "semi-condensed" => 87.5, "semi-expanded" => 112.5, "extra-condensed" => 62.5, "ultra-condensed" => 50.0, "normal" => 100.0, _ => 100.0 * num_or(s, u, 1.0) }
+        "direction" => st.inh.rtl = s == "rtl"
+        "accent-color" => st.inh.accent = if read_color(s) is .Some(c) { Option<kilat.gfx.Color>.Some(solid(c, up.color)) } else { .None }
+        "writing-mode" => st.inh.mode = match s { "vertical-rl" | "tb-rl" | "tb" => 1, "vertical-lr" => 2, "sideways-rl" => 3, "sideways-lr" => 4, _ => 0 }
+        _ => return false
+    }
+    true
+}
+
+/// `zoom` makes every length at the element bigger, also those it got from its parent.
+pub fn put_zoom(mut st: Style, s: str) {
+    let k = if s == "normal" || s == "reset" { 1.0 } else if s.ends_with("%") { number(s[0..s.len() - 1]) / 100.0 } else { number(s) }
+    if k <= 0.0 || k == 1.0 { return }
+    st.inh.zoom *= k
+    st.inh.size *= k
+    st.inh.letter *= k
+    st.inh.word *= k
+    if st.inh.line_kind == 2 { st.inh.line *= k }
+    st.inh.stroke_w *= k
+    for x in mut st.inh.shadows { x.x *= k; x.y *= k; x.blur *= k; x.spread *= k }
+}
+
+/// The sign of `text-emphasis`. Without a shape Chrome takes a dot.
+priv fn read_sign(s: str) -> str {
+    if s == "none" || s == "" { return "" }
+    if s.starts_with("'") || s.starts_with("\"") { return css_escapes(unquote(s)) }
+    let open = s.contains("open")
+    for w in words(s) {
+        match w {
+            "circle" => return if open { "○" } else { "●" }
+            "double-circle" => return if open { "◎" } else { "◉" }
+            "triangle" => return if open { "△" } else { "▲" }
+            "sesame" => return if open { "﹆" } else { "﹅" }
+            _ => {}
+        }
+    }
+    if open { "◦" } else { "•" }
+}
+
+/// `safe center end` is two places, not three words.
+priv fn both_ways(s: str) -> [str; 2] {
+    let out: Vec<str> = []
+    let mark: str = ""
+    for w in words(s) { if w == "safe" || w == "unsafe" || w == "first" || w == "last" { mark = "$w " } else { out.push("$mark$w"); mark = "" } }
+    if out.len() == 0 { return ["normal", "normal"] }
+    [out[0].clone(), out[out.len() - 1].clone()]
+}
+/// Sets every other property. `s` has no `var()` left in it.
+pub fn apply(mut st: Style, prop: str, s: str, u: Units) {
+    let z = Len {}
+    if (st.tied.len() > 0 || s.ends_with(")")) && wait_for_anchor(mut st, prop, s, u) { return }
+    match prop {
+        "display" => put_display(mut st, s)
+        "position" => st.place = match s { "relative" => .Relative, "absolute" => .Absolute, "fixed" => .Fixed, "sticky" => .Sticky, _ => .Static }
+        "float" => st.float = match s { "left" | "inline-start" => 1, "right" | "inline-end" => 2, _ => 0 }
+        "shape-margin" => st.outside_gap = len_or(s, u, z).px
+        "shape-outside" => {
+            st.outside = read_shape(s, u)
+            st.outside_on = s != "none"
+            st.outside_box = if s.contains("border-box") { 1 } else if s.contains("padding-box") { 2 } else if s.contains("content-box") { 3 } else { 0 }
+        }
+        "clear" => st.clear = match s { "left" => 1, "right" => 2, "both" => 3, _ => 0 }
+        "inset" => if s.contains("anchor(") { let w = sides(s); for k in 0..4u64 { apply(mut st, SIDES[k], w[k], u) } } else { st.inset = four_len(s, u, auto()) }
+        "anchor-name" | "anchor-scope" | "position-anchor" | "position-area" | "position-try" | "position-try-fallbacks" => put_tied(mut st, prop, s, u)
+        "top" => st.inset[0] = len_or(s, u, auto())
+        "right" => st.inset[1] = len_or(s, u, auto())
+        "bottom" => st.inset[2] = len_or(s, u, auto())
+        "left" => st.inset[3] = len_or(s, u, auto())
+        "margin" => st.margin = four_len(s, u, z)
+        "margin-top" => st.margin[0] = len_or(s, u, z)
+        "margin-right" => st.margin[1] = len_or(s, u, z)
+        "margin-bottom" => st.margin[2] = len_or(s, u, z)
+        "margin-left" => st.margin[3] = len_or(s, u, z)
+        "padding" => st.padding = four_len(s, u, z)
+        "padding-top" => st.padding[0] = len_or(s, u, z)
+        "padding-right" => st.padding[1] = len_or(s, u, z)
+        "padding-bottom" => st.padding[2] = len_or(s, u, z)
+        "padding-left" => st.padding[3] = len_or(s, u, z)
+        "border" => { st.frame = .None; for k in 0..4u64 { put_border(mut st, k, s, u) } }
+        "border-top" => put_border(mut st, 0, s, u)
+        "border-right" => put_border(mut st, 1, s, u)
+        "border-bottom" => put_border(mut st, 2, s, u)
+        "border-left" => put_border(mut st, 3, s, u)
+        "border-width" => { let w = sides(s); for k in 0..4u64 { st.border[k] = border_width(w[k], u) } }
+        "border-style" => { let w = sides(s); for k in 0..4u64 { st.line[k] = read_line(w[k]) } }
+        "border-color" => { let w = sides(s); for k in 0..4u64 { st.edge[k] = read_color(w[k]) ?? current() } }
+        "border-top-width" => st.border[0] = border_width(s, u)
+        "border-right-width" => st.border[1] = border_width(s, u)
+        "border-bottom-width" => st.border[2] = border_width(s, u)
+        "border-left-width" => st.border[3] = border_width(s, u)
+        "border-top-style" => st.line[0] = read_line(s)
+        "border-right-style" => st.line[1] = read_line(s)
+        "border-bottom-style" => st.line[2] = read_line(s)
+        "border-left-style" => st.line[3] = read_line(s)
+        "border-top-color" => st.edge[0] = read_color(s) ?? current()
+        "border-right-color" => st.edge[1] = read_color(s) ?? current()
+        "border-bottom-color" => st.edge[2] = read_color(s) ?? current()
+        "border-left-color" => st.edge[3] = read_color(s) ?? current()
+        "border-radius" => st.radius = read_radius(s, u)
+        "-webkit-box-reflect" => st.reflect = read_mirror(s, u)
+        "border-image" | "-webkit-border-image" | "border-image-source" | "border-image-slice" | "border-image-width" | "border-image-outset" | "border-image-repeat" => put_frame(mut st, prop, s, u)
+        "text-emphasis" | "-webkit-text-emphasis" => {
+            st.inh.sign_c = kilat.gfx.Color { r: 0.0, g: 0.0, b: 0.0, a: -1.0 }
+            let rest: str = ""
+            for w in pieces(s) { if read_color(w) is .Some(c) { st.inh.sign_c = c } else { rest.push(w); rest.push(" ") } }
+            st.inh.sign = read_sign(rest.trim())
+        }
+        "text-emphasis-style" | "-webkit-text-emphasis-style" => st.inh.sign = read_sign(s)
+        "text-emphasis-color" | "-webkit-text-emphasis-color" => st.inh.sign_c = read_color(s) ?? kilat.gfx.Color { r: 0.0, g: 0.0, b: 0.0, a: -1.0 }
+        "text-emphasis-position" | "-webkit-text-emphasis-position" => st.inh.sign_low = s.contains("under")
+        "corner-shape" | "corner-top-left-shape" | "corner-top-right-shape" | "corner-bottom-right-shape" | "corner-bottom-left-shape" | "corner-top-shape" | "corner-right-shape" | "corner-bottom-shape" | "corner-left-shape" | "corner-start-start-shape" | "corner-start-end-shape" | "corner-end-end-shape" | "corner-end-start-shape" => put_curve(mut st, prop, s)
+        "border-top-left-radius" => put_corner(mut st, 0, s, u)
+        "border-top-right-radius" => put_corner(mut st, 1, s, u)
+        "border-bottom-right-radius" => put_corner(mut st, 2, s, u)
+        "border-bottom-left-radius" => put_corner(mut st, 3, s, u)
+        "width" => st.w = len_or(s, u, auto())
+        "height" => st.h = len_or(s, u, auto())
+        "min-width" => st.min_w = len_or(s, u, auto())
+        "min-height" => st.min_h = len_or(s, u, auto())
+        "max-width" => st.max_w = len_or(s, u, Len { kind: NOTHING })
+        "max-height" => st.max_h = len_or(s, u, Len { kind: NOTHING })
+        "box-sizing" => st.border_box = s == "border-box"
+        "overflow" => { let w = sides(s); st.clip_x = w[0] != "visible"; st.clip_y = w[1] != "visible" }
+        "overflow-x" => st.clip_x = s != "visible"
+        "overflow-y" => st.clip_y = s != "visible"
+        "flex" => put_flex(mut st, s, u)
+        "flex-direction" => { st.row = s.starts_with("row"); st.backward = s.ends_with("reverse") }
+        "flex-wrap" => st.flex_wrap = match s { "wrap" => 1, "wrap-reverse" => 2, _ => 0 }
+        "flex-flow" => for w in words(s) { if w.contains("wrap") { apply(mut st, "flex-wrap", w, u) } else { apply(mut st, "flex-direction", w, u) } }
+        "flex-grow" => st.grow = num_or(s, u, 0.0)
+        "flex-shrink" => st.shrink = num_or(s, u, 1.0)
+        "flex-basis" => st.basis = if s == "content" { Len { kind: MAX_CONTENT } } else { len_or(s, u, auto()) }
+        "order" => st.order = num_or(s, u, 0.0).to_i32()
+        "justify-content" => st.justify_content = read_pos(s)
+        "align-content" => st.align_content = read_pos(s)
+        "align-items" => st.align_items = read_pos(s)
+        "justify-items" => st.justify_items = read_pos(s)
+        "align-self" => st.align_self = read_pos(s)
+        "justify-self" => st.justify_self = read_pos(s)
+        "place-items" => { let w = both_ways(s); st.align_items = read_pos(w[0]); st.justify_items = read_pos(w[1]) }
+        "place-content" => { let w = both_ways(s); st.align_content = read_pos(w[0]); st.justify_content = read_pos(w[1]) }
+        "place-self" => { let w = both_ways(s); st.align_self = read_pos(w[0]); st.justify_self = read_pos(w[1]) }
+        "gap" | "grid-gap" => { let w = sides(s); st.gap_y = len_or(w[0], u, z); st.gap_x = len_or(w[1], u, z) }
+        "column-gap" | "grid-column-gap" => st.gap_x = len_or(s, u, z)
+        "row-gap" | "grid-row-gap" => st.gap_y = len_or(s, u, z)
+        "grid-template-columns" => { st.cols = Tracks {}; if s.starts_with("subgrid") { st.cols.sub = true; read_sub_names(s, mut st.cols) } else { read_tracks(s, u, mut st.cols) } }
+        "grid-template-rows" => { st.rows = Tracks {}; if s.starts_with("subgrid") { st.rows.sub = true; read_sub_names(s, mut st.rows) } else { read_tracks(s, u, mut st.rows) } }
+        "grid-template-areas" => st.areas = read_areas(s)
+        "grid-template" | "grid" => put_grid(mut st, s, u)
+        "grid-auto-columns" => { let t = Tracks {}; read_tracks(s, u, mut t); st.auto_cols = t.list }
+        "grid-auto-rows" => { let t = Tracks {}; read_tracks(s, u, mut t); st.auto_rows = t.list }
+        "grid-auto-flow" => { st.flow_col = s.contains("column"); st.dense = s.contains("dense") }
+        "grid-row" => put_lines(mut st, 0, s)
+        "grid-column" => put_lines(mut st, 1, s)
+        "grid-row-start" | "grid-column-start" | "grid-row-end" | "grid-column-end" => {
+            while st.lines.len() < 4 { st.lines.push(GridLine {}) }
+            st.lines[match prop { "grid-row-start" => 0u64, "grid-column-start" => 1, "grid-row-end" => 2, _ => 3 }] = read_grid_line(s)
+        }
+        "grid-area" => {
+            let p = split(s, '/')
+            st.lines = []
+            for i in 0..4u64 {
+                // What is left out is the name on the other side, when that is a name.
+                let from: u64 = if i < p.len() { i } else if i == 3 && p.len() > 1 { 1 } else { 0 }
+                let q = read_grid_line(p[from])
+                st.lines.push(if i < p.len() || q.kind == 3 { q } else { GridLine {} })
+            }
+        }
+        "aspect-ratio" => { let p = split(s.replace("auto", ""), '/'); let a = num_or(p[0], u, 0.0); let b = if p.len() > 1 { num_or(p[1], u, 1.0) } else { 1.0 }; st.aspect = if b > 0.0 { a / b } else { 0.0 } }
+        "z-index" => st.z = if s == "auto" { .None } else if read_num(s, u) is .Some(v) { .Some(v.to_i32()) } else { .None }
+        "opacity" => st.opacity = unit(num_or(s, u, 1.0))
+        "transform" | "-webkit-transform" => { st.tf = read_transform(s, u); st.lin = read_lin(s, false); st.solid = is_solid(s) }
+        "translate" => { let w = pieces(s); st.move_ = if s == "none" || w.len() == 0 { [] } else { [Tf.Move { x: len_or(w[0], u, z), y: if w.len() > 1 { len_or(w[1], u, z) } else { z }, z: if w.len() > 2 { len_or(w[2], u, z).px } else { 0.0 } }] } }
+        "scale" => { let w = pieces(s); st.scale = if s == "none" || w.len() == 0 { [] } else { [Tf.Scale { x: num_or(w[0], u, 1.0), y: num_or(w[if w.len() > 1 { 1u64 } else { 0 }], u, 1.0), z: if w.len() > 2 { num_or(w[2], u, 1.0) } else { 1.0 } }] } }
+        "rotate" => st.turn = read_axis_turn(s, u)
+        "transform-origin" => { let w = pieces(s); let two = rest_of(w.slice(0, std.num.min(2, w.len())), 0); let (x, y) = read_position(two, u); st.origin_x = x; st.origin_y = y; st.origin_z = if w.len() > 2 { len_or(w[2], u, z).px } else { 0.0 }; st.origin_set = true }
+        "transform-box" => st.fill_box = s == "fill-box" || s == "content-box"
+        "perspective" => st.depth = len_or(s, u, z).px
+        "perspective-origin" => { let (x, y) = read_position(s, u); st.depth_x = x; st.depth_y = y }
+        "transform-style" => st.keep_3d = s == "preserve-3d"
+        "backface-visibility" | "-webkit-backface-visibility" => st.hide_back = s == "hidden"
+        "filter" | "-webkit-filter" => st.filter = read_filters(s, u)
+        "backdrop-filter" | "-webkit-backdrop-filter" => st.backdrop = read_filters(s, u)
+        "mix-blend-mode" => st.blend = read_blend(s)
+        "contain" => { let w = words(s); st.tight = if w.contains("paint") || w.contains("content") || w.contains("strict") { 2 } else if w.contains("layout") { 1 } else { 0 } }
+        "text-box-trim" => st.trim = read_trim(s)
+        "text-box" => { st.trim = if s == "normal" { 0 } else { read_trim(s) }; if s != "normal" && st.trim == 0 { st.trim = 3 }; put_edge(mut st.inh, s) }
+        "isolation" => st.isolate = s == "isolate"
+        "will-change" => {
+            st.will = s.contains("transform") || s.contains("opacity") || s.contains("filter") || s.contains("z-index")
+            st.will_move = s.contains("transform")
+            st.will_fade = s.contains("opacity") || s.contains("filter")
+        }
+        "background" => st.bg = read_backs(s, u, mut st.backs, false)
+        "background-color" => st.bg = read_color(s) ?? rgba(0.0, 0.0, 0.0, 0.0)
+        "mask-type" => { st.mask_alpha = s == "alpha" }
+        "mask" | "-webkit-mask" => { let _ = read_backs(s, u, mut st.mask, true) }
+        "clip-path" | "-webkit-clip-path" => st.clip = read_shape(s, u)
+        "box-shadow" => st.shadows = read_shadows(s, u)
+        "outline" => {
+            st.outline_line = 0
+            st.outline_w = 3.0
+            st.outline_c = current()
+            for w in pieces(s) { if is_line(w) { st.outline_line = read_line(w) } else if read_len(w, u) is .Some(_) { st.outline_w = border_width(w, u) } else if read_color(w) is .Some(c) { st.outline_c = c } }
+        }
+        "outline-width" => st.outline_w = border_width(s, u)
+        "outline-style" => st.outline_line = read_line(s)
+        "outline-color" => st.outline_c = read_color(s) ?? current()
+        "outline-offset" => {
+            // On whole pixels like a border, and never less than one when there is any.
+            let v = len_or(s, u, z).px
+            st.outline_gap = if v == 0.0 { 0.0 } else if v > 0.0 { std.f32.max(1.0, std.f32.trunc(v)) } else { std.f32.min(-1.0, std.f32.trunc(v)) }
+        }
+        "object-fit" => st.fit = match s { "contain" => 1, "cover" => 2, "none" => 3, "scale-down" => 4, _ => 0 }
+        "object-position" => { let (x, y) = read_position(s, u); st.fit_x = x; st.fit_y = y }
+        "vertical-align" => {
+            st.valign = match s { "baseline" => 0, "top" => 2, "bottom" => 3, "middle" => 4, "text-top" => 5, "text-bottom" => 6, "sub" => 7, "super" => 8, _ => 1 }
+            if st.valign == 1 { st.raise = len_or(s, u, z) }
+        }
+        "text-decoration" | "text-decoration-line" => {
+            st.deco = (if s.contains("underline") { 1u8 } else { 0 }) | (if s.contains("overline") { 2u8 } else { 0 }) | (if s.contains("line-through") { 4u8 } else { 0 })
+            if prop == "text-decoration" {
+                st.deco_c = current()
+                st.deco_w = auto()
+                st.deco_line = 0
+                for w in pieces(s) { if is_deco(w) { st.deco_line = read_deco(w) } else if read_len(w, u) is .Some(l) && l.kind == FIXED { st.deco_w = l } else if w == "from-font" { st.deco_w = Len { kind: FROM_FONT } } else if read_color(w) is .Some(c) { st.deco_c = c } }
+            }
+        }
+        "text-decoration-color" => st.deco_c = read_color(s) ?? current()
+        "text-decoration-style" => st.deco_line = read_deco(s)
+        "text-decoration-thickness" => st.deco_w = if s == "from-font" { Len { kind: FROM_FONT } } else { len_or(s, u, auto()) }
+        "content" => st.content = if s == "none" || s == "normal" { .None } else { .Some(s.clone()) }
+        "-bm-over-rows" => st.over_rows = std.num.max(1, number(s).to_i32()).to_u32()
+        "-bm-over-cols" => st.over_cols = std.num.max(1, number(s).to_i32()).to_u32()
+        "columns" => { st.columns = 0; st.column_w = 0.0; for w in pieces(s) { if read_dim_bare(w) { st.columns = std.num.max(0, number(w).to_i32()).to_u32() } else if w != "auto" { st.column_w = len_or(w, u, z).px } } }
+        "column-count" => st.columns = if s == "auto" { 0 } else { std.num.max(0, number(s).to_i32()).to_u32() }
+        "column-width" => st.column_w = if s == "auto" { 0.0 } else { len_or(s, u, z).px }
+        "column-fill" => st.fill_first = s == "auto"
+        "column-span" => st.span_all = s == "all"
+        "column-rule" => { st.rule_w = 3.0; st.rule_line = 0; st.rule_c = current(); for w in pieces(s) { if is_line(w) { st.rule_line = read_line(w) } else if read_len(w, u) is .Some(_) { st.rule_w = border_width(w, u) } else if read_color(w) is .Some(c) { st.rule_c = c } } }
+        "column-rule-width" => st.rule_w = border_width(s, u)
+        "column-rule-style" => st.rule_line = read_line(s)
+        "column-rule-color" => st.rule_c = read_color(s) ?? current()
+        "break-inside" => st.whole = s.starts_with("avoid")
+        "break-before" => st.break_first = s == "column"
+        "break-after" => st.break_last = s == "column"
+        "unicode-bidi" => { st.plain_way = s == "plaintext"; st.bidi = match s { "embed" | "isolate" => 1, "bidi-override" | "isolate-override" => 2, "plaintext" => 3, _ => 0 } }
+        "table-layout" => st.even = s == "fixed"
+        "counter-reset" => put_counts(mut st, s, 0)
+        "counter-increment" => put_counts(mut st, s, 1)
+        "counter-set" => put_counts(mut st, s, 2)
+        "animation" | "-webkit-animation" => st.anims = read_anims(s)
+        "animation-name" | "-webkit-animation-name" => { st.anims.names = []; for x in split(s, ',') { st.anims.names.push(unquote(x)) } }
+        "animation-duration" | "-webkit-animation-duration" => st.anims.spans = read_times(s)
+        "animation-delay" | "-webkit-animation-delay" => st.anims.waits = read_times(s)
+        "animation-iteration-count" | "-webkit-animation-iteration-count" => { st.anims.counts = []; for x in split(s, ',') { st.anims.counts.push(if x == "infinite" { 1e30 } else { number(x) }) } }
+        "animation-timing-function" | "-webkit-animation-timing-function" => st.anims.eases = split(s, ',')
+        "animation-direction" | "-webkit-animation-direction" => { st.anims.ways = []; for x in split(s, ',') { st.anims.ways.push(read_way(x)) } }
+        "animation-fill-mode" | "-webkit-animation-fill-mode" => { st.anims.fills = []; for x in split(s, ',') { st.anims.fills.push(read_fill(x)) } }
+        "animation-play-state" | "-webkit-animation-play-state" => { st.anims.stops = []; for x in split(s, ',') { st.anims.stops.push(x == "paused") } }
+        "container-type" => st.container = match s { "size" => 2, "inline-size" => 1, _ => 0 }
+        "container" => {
+            let p = split(s, '/')
+            st.container_names = if p[0] == "none" { [] } else { words(p[0]) }
+            st.container = if p.len() < 2 { 0 } else { match p[1] { "size" => 2, "inline-size" => 1, _ => 0 } }
+        }
+        "container-name" => st.container_names = if s == "none" { [] } else { words(s) }
+        "initial-letter" | "-webkit-initial-letter" => {
+            let w = words(s)
+            let n = if w.len() > 0 { num_or(w[0], u, 0.0) } else { 0.0 }
+            st.initial = if n >= 1.0 { n } else { 0.0 }
+            st.initial_sink = if w.len() > 1 { if w[1] == "drop" { std.f32.floor(n) } else if w[1] == "raise" { 1.0 } else { num_or(w[1], u, 1.0) } } else { std.f32.floor(n) }
+        }
+        "text-overflow" => st.ellipsis = s.contains("ellipsis")
+        "-webkit-line-clamp" | "line-clamp" => st.clamp = num_or(s, u, 0.0).to_u32()
+        "box-decoration-break" | "-webkit-box-decoration-break" => st.break_clone = s == "clone"
+        "cx" => st.cx = len_or(s, u, z)
+        "cy" => st.cy = len_or(s, u, z)
+        "r" => st.r = len_or(s, u, z)
+        "rx" => st.rx = len_or(s, u, auto())
+        "ry" => st.ry = len_or(s, u, auto())
+        "x" => st.x = len_or(s, u, z)
+        "y" => st.y = len_or(s, u, z)
+        "d" => st.d = if s.starts_with("path(") { unquote(s[5..s.len() - 1].clone()) } else { s.clone() }
+        "stop-color" => st.stop_c = read_color(s) ?? rgba(0.0, 0.0, 0.0, 1.0)
+        "stop-opacity" => st.stop_a = unit(num_or(s, u, 1.0))
+        "lighting-color" => st.light_c = read_color(s) ?? rgba(1.0, 1.0, 1.0, 1.0)
+        "flood-color" => st.flood_c = read_color(s) ?? rgba(0.0, 0.0, 0.0, 1.0)
+        "flood-opacity" => st.flood_a = unit(num_or(s, u, 1.0))
+        "vector-effect" => st.fixed_stroke = s == "non-scaling-stroke"
+        _ => if prop.starts_with("background-") { put_back(mut st.backs, prop[11..].clone(), s, u) }
+            else if prop.starts_with("mask-") { put_back(mut st.mask, prop[5..].clone(), s, u) }
+            else if prop.starts_with("-webkit-mask-") { put_back(mut st.mask, prop[13..].clone(), s, u) }
+            else if prop == "-webkit-background-clip" { put_back(mut st.backs, "clip", s, u) }
+            else if put_logical(mut st, prop, s, u) { }
+            else if prop == "offset" { put_way(mut st.way, "", s, u) }
+            else if prop.starts_with("offset-") { put_way(mut st.way, prop[7..].clone(), s, u) }
+            else { apply_text(mut st.inh, prop, s, u) }
+    }
+}
+
+/// The side a line of text or a block starts or ends at: 0 top, 1 right, 2 bottom, 3 left.
+pub fn flow_side(t: Inh, inline: bool, end: bool) -> u64 {
+    if t.mode == 0 { return if inline { if end != t.rtl { 1 } else { 3 } } else if end { 2 } else { 0 } }
+    if inline { return if (end != t.rtl) != (t.mode == 4) { 2 } else { 0 } }
+    if end == (t.mode == 2 || t.mode == 4) { 1 } else { 3 }
+}
+priv const SIDES: [str; 4] = ["top", "right", "bottom", "left"]
+/// The properties named after the flow of the text: `margin-inline-start`, `border-start-end-radius`, `block-size` and so on.
+priv fn put_logical(mut st: Style, prop: str, s: str, u: Units) -> bool {
+    let up = st.inh.mode != 0
+    if prop.ends_with("inline-size") || prop.ends_with("block-size") {
+        let wide = prop.ends_with("inline-size") != up
+        let head = prop[0..prop.len() - (if prop.ends_with("inline-size") { 11u64 } else { 10 })].clone()
+        if head != "" && head != "min-" && head != "max-" { return false }
+        apply(mut st, "$head${if wide { "width" } else { "height" }}", s, u)
+        return true
+    }
+    if prop.starts_with("border-") && prop.ends_with("-radius") {
+        let (a, b) = (flow_side(st.inh, false, prop.starts_with("border-end-")), flow_side(st.inh, true, prop.ends_with("-end-radius")))
+        let (y, x) = if a % 2 == 0 { (a, b) } else { (b, a) }
+        put_corner(mut st, if y == 0 { if x == 3 { 0 } else { 1 } } else if x == 1 { 2 } else { 3 }, s, u)
+        return true
+    }
+    let inline = prop.contains("-inline")
+    let .Some(at) = (try std.text.find_from(prop, if inline { "-inline" } else { "-block" }, 0)).ok() else { return false }
+    let base = prop[0..at].clone()
+    if base != "margin" && base != "padding" && base != "inset" && base != "border" { return false }
+    let tail = prop[at + (if inline { 7u64 } else { 6 })..].clone()
+    let from: u64 = if tail.starts_with("-end") { 1 } else { 0 }
+    let to: u64 = if tail.starts_with("-start") { 1 } else { 2 }
+    let what = if tail.starts_with("-start") { tail[6..].clone() } else if tail.starts_with("-end") { tail[4..].clone() } else { tail.clone() }
+    let w = pieces(s)
+    if w.len() == 0 { return true }
+    let pair = to - from == 2 && !(base == "border" && what == "")
+    for k in from..to {
+        let side = SIDES[flow_side(st.inh, inline, k == 1)]
+        apply(mut st, if base == "inset" { side.clone() } else { "$base-$side$what" }, if pair { w[if k == 1 && w.len() > 1 { 1u64 } else { 0 }].clone() } else { s.clone() }, u)
+    }
+    true
+}
+
+priv fn put_corner(mut st: Style, k: u64, s: str, u: Units) {
+    while st.radius.len() < 8 { st.radius.push(Len {}) }
+    let w = pieces(s)
+    st.radius[k * 2] = len_or(w[0], u, Len {})
+    st.radius[k * 2 + 1] = len_or(w[w.len() - 1], u, Len {})
+}
+priv fn is_deco(s: str) -> bool { s == "solid" || s == "double" || s == "dotted" || s == "dashed" || s == "wavy" || s == "underline" || s == "overline" || s == "line-through" || s == "none" }
+/// Works out `if()` and the functions a page has made with `@function`, once the variables are in.
+pub fn call_own(sh: Sheet, all: Vec<Vars>, at: u32, text: str, depth: u32) -> str {
+    if depth > 8 { return text.clone() }
+    let out: str = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let from = i
+        if text.byte(i) == '-' || is_alpha(text.byte(i)) { while i < text.len() && (is_alpha(text.byte(i)) || is_digit(text.byte(i)) || text.byte(i) == '-' || text.byte(i) == '_') { i += 1 } }
+        if i == from { let _ = next_char(text, mut i); out.push(text[from..i]); continue }
+        let name = text[from..i].clone()
+        if i >= text.len() || text.byte(i) != '(' || !(name == "if" || name.starts_with("--")) { out.push(name); continue }
+        let e = scan(text, i + 1, ')', ')', ')')
+        let arg = text[i + 1..e].clone()
+        i = std.num.min(e + 1, text.len())
+        if name == "if" {
+            for one in split(arg, ';') {
+                let colon = scan(one, 0, ':', ':', ':')
+                if colon >= one.len() { continue }
+                let cond = one[0..colon].trim()
+                let ok = cond == "else" || (if cond.starts_with("style(") { style_ok(cond[6..cond.len() - 1].clone(), all, at) } else if cond.starts_with("media(") { cond_ok(cond[5..].clone(), sh.vw, sh.vh, Units { vw: sh.vw, vh: sh.vh, cqw: sh.vw, cqh: sh.vh }, [], NONE) } else { cond.starts_with("supports(") })
+                if ok { out.push(call_own(sh, all, at, one[colon + 1..].trim(), depth + 1)); break }
+            }
+            continue
+        }
+        let hit = sh.calls.len()
+        for k in 0..sh.calls.len() { if sh.calls[k].name == name { hit = k } }
+        if hit == sh.calls.len() { out.push("$name($arg)"); continue }
+        let given = split(arg, ',')
+        let map: Map<str, str> = Map.new()
+        for k in 0..sh.calls[hit].params.len() {
+            let p = sh.calls[hit].params[k].clone()
+            map.insert(p.0, if k < given.len() && given[k] != "" { given[k].clone() } else { p.1 })
+        }
+        // Inside, only the arguments and the names of the function itself come before those of the page.
+        let result: str = ""
+        for d in sh.calls[hit].body { if d.prop.starts_with("--") { map.insert(d.prop.clone(), d.value.clone()) } else if d.prop == "result" { result = d.value.clone() } }
+        let inner = all.clone()
+        inner.push(Vars { up: at, map })
+        let here = (inner.len() - 1).to_u32()
+        out.push(call_own(sh, inner, here, substitute(inner, here, result, 0) ?? "", depth + 1).trim())
+    }
+    out
+}
+priv fn read_trim(s: str) -> u8 { if s.contains("trim-both") { 3 } else if s.contains("trim-start") { 1 } else if s.contains("trim-end") { 2 } else { 0 } }
+priv fn put_edge(mut t: Inh, s: str) {
+    t.edge_up = if s.contains("cap") { 1 } else if words(s).contains("ex") { 2 } else { 0 }
+    t.edge_down = if s.contains("alphabetic") { 1 } else { 0 }
+}
+priv fn read_deco(s: str) -> u8 { match s { "double" => 1, "dotted" => 2, "dashed" => 3, "wavy" => 4, _ => 0 } }
+
+priv fn put_counts(mut st: Style, s: str, kind: u8) {
+    st.counts.retain { x => x.kind != kind }
+    if s == "none" { return }
+    // Counters only know whole numbers. Another one makes the whole list void.
+    for w in words(s) { if read_dim_bare(w) && w.contains(".") { return } }
+    for w in words(s) {
+        let last = st.counts.len()
+        if read_dim_bare(w) { if last > 0 { st.counts[last - 1].n = number(w).to_i32() } }
+        else { st.counts.push(Count { kind, name: w.clone(), n: if kind == 1 { 1 } else { 0 } }) }
+    }
+}
+priv fn put_flex(mut st: Style, s: str, u: Units) {
+    match s {
+        "none" => { st.grow = 0.0; st.shrink = 0.0; st.basis = auto(); return }
+        "auto" => { st.grow = 1.0; st.shrink = 1.0; st.basis = auto(); return }
+        "initial" => { st.grow = 0.0; st.shrink = 1.0; st.basis = auto(); return }
+        _ => ()
+    }
+    st.grow = 1.0
+    st.shrink = 1.0
+    st.basis = Len {}
+    let n: u64 = 0
+    for w in pieces(s) {
+        if read_dim_bare(w) && n < 2 { if n == 0 { st.grow = num_or(w, u, 0.0) } else { st.shrink = num_or(w, u, 1.0) }; n += 1 }
+        else { st.basis = len_or(w, u, auto()) }
+    }
+}
+priv fn put_grid(mut st: Style, s: str, u: Units) {
+    let p = split(s, '/')
+    st.areas = read_areas(p[0])
+    st.rows = Tracks {}
+    st.cols = Tracks {}
+    if st.areas.len() > 0 {
+        let quoted = false
+        for w in pieces(p[0]) {
+            if w.byte(0) == '"' || w.byte(0) == '\'' { if quoted { st.rows.list.push(read_track("auto", u)) }; quoted = true }
+            else { st.rows.list.push(read_track(w, u)); quoted = false }
+        }
+        if quoted { st.rows.list.push(read_track("auto", u)) }
+    } else { read_tracks(p[0], u, mut st.rows) }
+    if p.len() > 1 { read_tracks(p[1], u, mut st.cols) }
+}
+
+priv fn put_back(mut b: Backs, what: str, s: str, u: Units) {
+    let v = split(s, ',')
+    // A list with a hole in it says nothing.
+    if v.len() == 0 || v.any({ x => x.trim() == "" }) { return }
+    match what {
+        "image" => { b.images = []; for x in v { b.images.push(read_image(x, u)) } }
+        "position" => { b.at = []; for x in v { b.at.push(read_position(x, u)) } }
+        "position-x" => for i in 0..v.len() { while b.at.len() <= i { b.at.push((Len {}, Len {})) }; b.at[i] = (read_position(v[i], u).0, b.at[i].1) }
+        "position-y" => for i in 0..v.len() { while b.at.len() <= i { b.at.push((Len {}, Len {})) }; b.at[i] = (b.at[i].0, if v[i] == "top" { pct(0.0) } else if v[i] == "bottom" { pct(100.0) } else { len_or(v[i], u, pct(50.0)) }) }
+        "size" => { b.sizes = []; for x in v { b.sizes.push(read_size(x, u)) } }
+        "repeat" => { b.repeats = []; for x in v { let w = words(x); b.repeats.push(read_repeat(w[0], if w.len() > 1 { w[1].clone() } else { "" })) } }
+        "origin" => { b.origins = []; for x in v { b.origins.push(box_kind(x)) } }
+        "clip" => { b.clips = []; for x in v { b.clips.push(box_kind(x)) } }
+        "blend-mode" => { b.blends = []; for x in v { b.blends.push(read_blend(x)) } }
+        "composite" => { b.joins = []; for x in v { b.joins.push(join_kind(x)) } }
+        "mode" => b.luma = s == "luminance"
+        _ => ()
+    }
+}
+
+/// Inherited properties.
+priv fn apply_text(mut t: Inh, prop: str, s: str, u: Units) {
+    let z = Len {}
+    match prop {
+        "line-height" => put_line_height(mut t, s, u)
+        "letter-spacing" => t.letter = len_or(s, u, z).of(u.em)
+        "word-spacing" => t.word = len_or(s, u, z).of(u.em)
+        "text-align-last" => t.align_last = match s { "left" => .Left, "right" => .Right, "center" => .Center, "start" => .Start, "end" => .End, "justify" => .Stretch, _ => .Auto }
+        "tab-size" | "-moz-tab-size" => { t.tab_px = !is_plain_number(s); t.tab = if t.tab_px { len_or(s, u, Len {}).px } else { number(s) } }
+        "text-underline-position" => t.low_line = s.contains("under")
+        "line-break" => t.word_break = if s == "anywhere" { 1 } else { 0 }
+        "text-align" => t.align = match s { "left" => .Left, "right" => .Right, "center" | "-webkit-center" => .Center, "end" => .End, "justify" => .Stretch, _ => .Start }
+        "text-transform" => t.case = match s { "uppercase" => 1, "lowercase" => 2, "capitalize" => 3, _ => 0 }
+        "text-indent" => t.indent = len_or(s, u, z)
+        "white-space" => match s {
+            "nowrap" => { t.collapse = true; t.wrap = false; t.breaks = false }
+            "pre" => { t.collapse = false; t.wrap = false; t.breaks = true }
+            "pre-wrap" | "break-spaces" => { t.collapse = false; t.wrap = true; t.breaks = true }
+            "pre-line" => { t.collapse = true; t.wrap = true; t.breaks = true }
+            _ => { t.collapse = true; t.wrap = true; t.breaks = false }
+        }
+        "white-space-collapse" => { t.collapse = s.starts_with("collapse") || s == "preserve-breaks"; t.breaks = s.starts_with("preserve") }
+        "text-wrap" | "text-wrap-mode" | "text-wrap-style" => for w in words(s) { match w { "nowrap" => t.wrap = false, "balance" => { t.balance = 1; if prop == "text-wrap" { t.wrap = true } }, "pretty" => t.balance = 2, _ => { t.wrap = true; t.balance = 0 } } }
+        "word-break" => { t.word_break = match s { "break-all" => 1, "keep-all" => 2, _ => 0 }; if s == "break-word" { t.anywhere = true } }
+        "overflow-wrap" | "word-wrap" => t.anywhere = s != "normal"
+        "text-shadow" => t.shadows = read_shadows(s, u)
+        "-webkit-text-stroke" => { t.stroke_w = 0.0; t.stroke_c = current(); for w in pieces(s) { if read_len(w, u) is .Some(l) { t.stroke_w = l.px } else if read_color(w) is .Some(c) { t.stroke_c = c } } }
+        "-webkit-text-stroke-width" => t.stroke_w = len_or(s, u, z).px
+        "-webkit-text-stroke-color" => t.stroke_c = read_color(s) ?? current()
+        "-webkit-text-fill-color" => t.fill_c = read_color(s) ?? current()
+        "paint-order" => {
+            let w = words(s)
+            for x in ["fill", "stroke", "markers"] { if !w.contains(x) { w.push(x.clone()) } }
+            let kinds: Vec<str> = []
+            for x in w { if x == "fill" || x == "stroke" || x == "markers" { kinds.push(x.clone()) } }
+            t.stroke_first = kinds[0] == "stroke" || (kinds[0] == "markers" && kinds[1] == "stroke")
+            t.marks_at = if kinds[0] == "markers" { 0 } else if kinds[1] == "markers" { 1 } else { 2 }
+        }
+        "visibility" => t.visible = s == "visible"
+        "border-collapse" => t.joined = s == "collapse"
+        "border-spacing" => { let w = pieces(s); if w.len() > 0 { t.space_x = len_or(w[0], u, z).px; t.space_y = len_or(w[w.len() - 1], u, z).px } }
+        "caption-side" => t.caption_low = s == "bottom"
+        "text-box-edge" => put_edge(mut t, s)
+        "text-orientation" => t.stand = match s { "upright" => 1, "sideways" => 2, _ => 0 }
+        "font-feature-settings" => { t.features = read_features(s) }
+        "font-size-adjust" => t.x_high = if s == "none" { 0.0 } else { let w = words(s); number(w[w.len() - 1]) }
+        "font-variation-settings" => { t.variations = []; for f in split(s, ',') { if f.byte(0) == '"' || f.byte(0) == '\'' { let w = pieces(f); t.variations.push((unquote(w[0]), if w.len() > 1 { num_or(w[1], u, 0.0) } else { 0.0 })) } } }
+        "font-variant-numeric" | "font-variant" | "font-variant-ligatures" | "font-variant-caps" => {
+            for w in words(s) {
+                match w {
+                    "tabular-nums" => t.features.push(("tnum", 1)), "proportional-nums" => t.features.push(("pnum", 1)), "lining-nums" => t.features.push(("lnum", 1)), "oldstyle-nums" => t.features.push(("onum", 1))
+                    "slashed-zero" => t.features.push(("zero", 1)), "ordinal" => t.features.push(("ordn", 1)), "small-caps" | "petite-caps" => t.features.push(("smcp", 1)), "all-small-caps" | "all-petite-caps" => { t.features.push(("smcp", 1)); t.features.push(("c2sc", 1)) }, "unicase" => t.features.push(("unic", 1)), "diagonal-fractions" => t.features.push(("frac", 1))
+                    "no-common-ligatures" | "none" => { t.features.push(("liga", 0)); t.features.push(("clig", 0)) }
+                    _ => ()
+                }
+            }
+        }
+        "font-kilat-framed" => t.framed = true
+        "font-kerning" => t.kern = s != "none"
+        "font-synthesis" => { t.true_weight = !s.contains("weight"); t.true_slant = !s.contains("style") }
+        "font-synthesis-weight" => t.true_weight = s == "none"
+        "font-synthesis-style" => t.true_slant = s == "none"
+        "font-variant-emoji" => t.emoji = match s { "text" => 1, "emoji" => 2, "unicode" => 3, _ => 0 }
+        "fill" => t.fill = ink(s)
+        "stroke" => t.stroke = ink(s)
+        "marker" | "marker-start" | "marker-mid" | "marker-end" => {
+            let u = if s.starts_with("url(") { url_of(s) } else { "" }
+            if t.marks.len() == 0 { if u == "" { return }; t.marks = ["", "", ""] }
+            if prop != "marker-mid" && prop != "marker-end" { t.marks[0] = u.clone() }
+            if prop != "marker-start" && prop != "marker-end" { t.marks[1] = u.clone() }
+            if prop != "marker-start" && prop != "marker-mid" { t.marks[2] = u.clone() }
+        }
+        "fill-opacity" => t.fill_opacity = unit(num_or(s, u, 1.0))
+        "stroke-opacity" => t.stroke_opacity = unit(num_or(s, u, 1.0))
+        "stroke-width" => t.stroke_width = len_or(s, u, px(1.0))
+        "stroke-linecap" => t.cap = match s { "round" => .Round, "square" => .Square, _ => .Butt }
+        "stroke-linejoin" => t.join = match s { "round" => .Round, "bevel" => .Bevel, _ => .Miter }
+        "stroke-miterlimit" => t.miter = num_or(s, u, 4.0)
+        "stroke-dasharray" => { t.dash = []; if s != "none" { for w in pieces(s.replace(",", " ")) { t.dash.push(len_or(w, u, z)) } } }
+        "stroke-dashoffset" => t.dash_offset = len_or(s, u, z)
+        "fill-rule" => t.fill_odd = s == "evenodd"
+        "clip-rule" => t.clip_odd = s == "evenodd"
+        "text-anchor" => t.anchor = match s { "middle" => 1, "end" => 2, _ => 0 }
+        "dominant-baseline" | "alignment-baseline" => t.baseline = match s { "middle" => 1, "central" => 2, "hanging" | "text-before-edge" => 3, "text-after-edge" | "ideographic" => 4, _ => 0 }
+        "color-interpolation-filters" => t.filter_srgb = s == "sRGB" || s == "srgb"
+        "image-rendering" => t.pixelated = s == "pixelated" || s == "crisp-edges"
+        "list-style" => { t.list = "disc"; t.list_inside = false; for w in pieces(s) { if w == "inside" { t.list_inside = true } else if w != "outside" && !w.starts_with("url(") { t.list = w.clone() } } }
+        "list-style-type" => t.list = s.clone()
+        "list-style-position" => t.list_inside = s == "inside"
+        "text-decoration-skip-ink" => t.over_ink = s == "none"
+        "text-underline-offset" => t.under_offset = len_or(s, u, auto())
+        _ => ()
+    }
+}
+
+priv fn take_side(mut st: Style, from: Style, k: u64) { st.border[k] = from.border[k]; st.line[k] = from.line[k]; st.edge[k] = from.edge[k] }
+/// `inherit`, `initial` and `unset`: takes the property from another style.
+pub fn take(mut st: Style, from: Style, prop: str) {
+    match prop {
+        "color" => st.inh.color = from.inh.color
+        "font" => { st.inh.families = from.inh.families.clone(); st.inh.size = from.inh.size; st.inh.weight = from.inh.weight; st.inh.italic = from.inh.italic; st.inh.line_kind = from.inh.line_kind; st.inh.line = from.inh.line }
+        "font-size" => st.inh.size = from.inh.size
+        "font-family" => st.inh.families = from.inh.families.clone()
+        "font-weight" => st.inh.weight = from.inh.weight
+        "font-style" => st.inh.italic = from.inh.italic
+        "line-height" => { st.inh.line_kind = from.inh.line_kind; st.inh.line = from.inh.line }
+        "letter-spacing" => st.inh.letter = from.inh.letter
+        "text-align" => st.inh.align = from.inh.align
+        "text-align-last" => st.inh.align_last = from.inh.align_last
+        "text-shadow" => st.inh.shadows = from.inh.shadows.clone()
+        "-webkit-text-stroke" => { st.inh.stroke_w = from.inh.stroke_w; st.inh.stroke_c = from.inh.stroke_c }
+        "white-space" => { st.inh.collapse = from.inh.collapse; st.inh.wrap = from.inh.wrap; st.inh.breaks = from.inh.breaks }
+        "fill" => st.inh.fill = from.inh.fill.clone()
+        "stroke" => st.inh.stroke = from.inh.stroke.clone()
+        "visibility" => st.inh.visible = from.inh.visible
+        "width" => st.w = from.w
+        "height" => st.h = from.h
+        "display" => { st.part = from.part; st.shown = from.shown; st.inline = from.inline; st.inner = from.inner; st.contents = from.contents }
+        "position" => st.place = from.place
+        "border-radius" => st.radius = from.radius.clone()
+        "corner-shape" => st.curve = from.curve
+        "border-image" => st.frame = from.frame.clone()
+        "background" => { st.bg = from.bg; st.backs = from.backs.clone() }
+        "background-color" => st.bg = from.bg
+        "background-image" => st.backs.images = from.backs.images.clone()
+        "background-size" => st.backs.sizes = from.backs.sizes.clone()
+        "background-position" => st.backs.at = from.backs.at.clone()
+        "border-color" => st.edge = from.edge
+        "opacity" => st.opacity = from.opacity
+        "transform" => { st.tf = from.tf.clone(); st.lin = from.lin; st.solid = from.solid }
+        "filter" => st.filter = from.filter.clone()
+        "box-shadow" => st.shadows = from.shadows.clone()
+        "margin" => st.margin = from.margin
+        "padding" => st.padding = from.padding
+        "z-index" => st.z = from.z
+        "overflow" => { st.clip_x = from.clip_x; st.clip_y = from.clip_y }
+        "clip-path" => st.clip = from.clip.clone()
+        "animation" => st.anims = from.anims.clone()
+        "top" => st.inset[0] = from.inset[0]
+        "right" => st.inset[1] = from.inset[1]
+        "bottom" => st.inset[2] = from.inset[2]
+        "left" => st.inset[3] = from.inset[3]
+        "flex-direction" => { st.row = from.row; st.backward = from.backward }
+        "object-fit" => st.fit = from.fit
+        "min-width" => st.min_w = from.min_w
+        "min-height" => st.min_h = from.min_h
+        "max-width" => st.max_w = from.max_w
+        "max-height" => st.max_h = from.max_h
+        "margin-top" => st.margin[0] = from.margin[0]
+        "margin-right" => st.margin[1] = from.margin[1]
+        "margin-bottom" => st.margin[2] = from.margin[2]
+        "margin-left" => st.margin[3] = from.margin[3]
+        "padding-top" => st.padding[0] = from.padding[0]
+        "padding-right" => st.padding[1] = from.padding[1]
+        "padding-bottom" => st.padding[2] = from.padding[2]
+        "padding-left" => st.padding[3] = from.padding[3]
+        "inset" => st.inset = from.inset
+        "border" => { st.border = from.border; st.line = from.line; st.edge = from.edge }
+        "border-width" => st.border = from.border
+        "border-style" => st.line = from.line
+        "border-top" => take_side(mut st, from, 0)
+        "border-right" => take_side(mut st, from, 1)
+        "border-bottom" => take_side(mut st, from, 2)
+        "border-left" => take_side(mut st, from, 3)
+        "outline" => { st.outline_w = from.outline_w; st.outline_line = from.outline_line; st.outline_c = from.outline_c }
+        "box-sizing" => st.border_box = from.border_box
+        "float" => st.float = from.float
+        "clear" => st.clear = from.clear
+        "flex" => { st.grow = from.grow; st.shrink = from.shrink; st.basis = from.basis }
+        "flex-grow" => st.grow = from.grow
+        "flex-shrink" => st.shrink = from.shrink
+        "flex-basis" => st.basis = from.basis
+        "flex-wrap" => st.flex_wrap = from.flex_wrap
+        "order" => st.order = from.order
+        "gap" => { st.gap_x = from.gap_x; st.gap_y = from.gap_y }
+        "justify-content" => st.justify_content = from.justify_content
+        "align-content" => st.align_content = from.align_content
+        "align-items" => st.align_items = from.align_items
+        "justify-items" => st.justify_items = from.justify_items
+        "align-self" => st.align_self = from.align_self
+        "justify-self" => st.justify_self = from.justify_self
+        "aspect-ratio" => st.aspect = from.aspect
+        "translate" => st.move_ = from.move_.clone()
+        "rotate" => st.turn = from.turn.clone()
+        "scale" => st.scale = from.scale.clone()
+        "transform-origin" => { st.origin_x = from.origin_x; st.origin_y = from.origin_y; st.origin_z = from.origin_z; st.origin_set = from.origin_set }
+        "perspective" => st.depth = from.depth
+        "backdrop-filter" => st.backdrop = from.backdrop.clone()
+        "mix-blend-mode" => st.blend = from.blend
+        "text-decoration" => { st.deco = from.deco; st.deco_c = from.deco_c; st.deco_line = from.deco_line; st.deco_w = from.deco_w }
+        "vertical-align" => { st.valign = from.valign; st.raise = from.raise }
+        "content" => st.content = from.content.clone()
+        "mask" => st.mask = from.mask.clone()
+        "background-repeat" => st.backs.repeats = from.backs.repeats.clone()
+        "background-clip" => st.backs.clips = from.backs.clips.clone()
+        "direction" => st.inh.rtl = from.inh.rtl
+        "accent-color" => st.inh.accent = from.inh.accent
+        "writing-mode" => st.inh.mode = from.inh.mode
+        "text-transform" => st.inh.case = from.inh.case
+        "text-indent" => st.inh.indent = from.inh.indent
+        "word-spacing" => st.inh.word = from.inh.word
+        "word-break" => st.inh.word_break = from.inh.word_break
+        "overflow-wrap" => st.inh.anywhere = from.inh.anywhere
+        "text-wrap" => { st.inh.wrap = from.inh.wrap; st.inh.balance = from.inh.balance }
+        "list-style" => { st.inh.list = from.inh.list.clone(); st.inh.list_inside = from.inh.list_inside }
+        "list-style-type" => st.inh.list = from.inh.list.clone()
+        "font-feature-settings" | "font-variant" | "font-variant-numeric" => st.inh.features = from.inh.features.clone()
+        "font-variation-settings" => st.inh.variations = from.inh.variations.clone()
+        _ => ()
+    }
+}
+
+// Mixing two values as text, for keyframes
+
+/// A number the way scripts print it: no trailing `.0`.
+pub fn show(v: f64) -> str {
+    if v == std.f64.trunc(v) && std.f64.abs(v) < 1e15 { "${v.to_i64()}" } else { "$v" }
+}
+
+priv fn color_text(c: kilat.gfx.Color) -> str { "rgba(${c.r * 255.0} ${c.g * 255.0} ${c.b * 255.0} / ${c.a})" }
+priv fn mix_color(a: kilat.gfx.Color, b: kilat.gfx.Color, t: f32) -> kilat.gfx.Color {
+    let alpha = a.a + (b.a - a.a) * t
+    if alpha <= 0.0 { return rgba(0.0, 0.0, 0.0, 0.0) }
+    let (p, q) = (a.a * (1.0 - t) / alpha, b.a * t / alpha)
+    rgba(a.r * p + b.r * q, a.g * p + b.g * q, a.b * p + b.b * q, alpha)
+}
+
+/// `a` moved toward `b` by `t`. Values of the same shape blend number by number; others flip halfway.
+pub fn mix_text(a: str, b: str, t: f32) -> str {
+    if a == b { return a.clone() }
+    if read_color(a) is .Some(x) && read_color(b) is .Some(y) { return color_text(mix_color(x, y, t)) }
+    let half: str = if t < 0.5 { a.clone() } else { b.clone() }
+    let (la, lb) = (split(a, ','), split(b, ','))
+    if la.len() > 1 && la.len() == lb.len() { return mix_list(la, lb, t, ", ") }
+    let (wa, wb) = (pieces(a), pieces(b))
+    if wa.len() > 1 && wa.len() == wb.len() { return mix_list(wa, wb, t, " ") }
+    if wa.len() != wb.len() {
+        if a == "none" && b.contains("(") { return mix_text(neutral(b), b, t) }
+        if b == "none" && a.contains("(") { return mix_text(a, neutral(a), t) }
+        return half
+    }
+    if (is_math(a) && (is_math(b) || is_amount(b))) || (is_math(b) && is_amount(a)) {
+        let (p, q) = (show((1.0 - t).to_f64()), show(t.to_f64()))
+        if !is_math(a) && number(a) == 0.0 { return "calc(($b) * $q)" }
+        if !is_math(b) && number(b) == 0.0 { return "calc(($a) * $p)" }
+        return "calc(($a) * $p + ($b) * $q)"
+    }
+    let (oa, ob) = (std.text.find(a, "(") ?? a.len(), std.text.find(b, "(") ?? b.len())
+    if oa < a.len() && ob < b.len() && a.ends_with(")") && b.ends_with(")") {
+        if a[0..oa] != b[0..ob] { return half }
+        return "${a[0..oa]}(${mix_text(a[oa + 1..a.len() - 1].clone(), b[ob + 1..b.len() - 1].clone(), t)})"
+    }
+    if a == "none" && ob < b.len() { return mix_text(neutral(b), b, t) }
+    if b == "none" && oa < a.len() { return mix_text(a, neutral(a), t) }
+    let i: u64 = 0
+    let j: u64 = 0
+    let na = read_number(a, mut i)
+    let nb = read_number(b, mut j)
+    if na is .Some(x) && nb is .Some(y) {
+        let unit_a: str = a[i..].clone()
+        let unit_b: str = b[j..].clone()
+        let v = x + (y - x) * t.to_f64()
+        if unit_a == unit_b || unit_a.len() == 0 || x == 0.0 { return "${show(v)}${unit_b}" }
+        if unit_b.len() == 0 || y == 0.0 { return "${show(v)}${unit_a}" }
+        return "calc(${show(x * (1.0 - t.to_f64()))}${unit_a} + ${show(y * t.to_f64())}${unit_b})"
+    }
+    half
+}
+priv fn is_math(s: str) -> bool { s.starts_with("calc(") || s.starts_with("min(") || s.starts_with("max(") || s.starts_with("clamp(") || s.starts_with("round(") }
+priv fn is_amount(s: str) -> bool { let i: u64 = 0; read_number(s, mut i) is .Some(_) }
+priv fn mix_list(a: Vec<str>, b: Vec<str>, t: f32, sep: str) -> str {
+    let out: str = ""
+    for i in 0..a.len() { if i > 0 { out.push(sep) }; out.push(mix_text(a[i], b[i], t)) }
+    out
+}
+/// The same functions doing nothing.
+priv fn neutral(s: str) -> str {
+    let out: str = ""
+    for f in pieces(s) {
+        let open = std.text.find(f, "(") ?? f.len()
+        if open == f.len() { return "none" }
+        let name = lower(f[0..open].clone())
+        let v = if name.starts_with("scale") || name == "brightness" || name == "contrast" || name == "saturate" || name == "opacity" { "1" } else if name.starts_with("translate") || name == "blur" { "0px" } else if name.starts_with("rotate") || name.starts_with("skew") || name == "hue-rotate" { "0deg" } else { "0" }
+        let n = split(f[open + 1..f.len() - 1].clone(), ',').len()
+        if out.len() > 0 { out.push(" ") }
+        out.push(name)
+        out.push("(")
+        for k in 0..n { if k > 0 { out.push(", ") }; out.push(v) }
+        out.push(")")
+    }
+    out
+}
+
+pub fn ease_at(ease: str, t: f32) -> f32 {
+    match ease {
+        "linear" => t
+        "ease" | "" => bezier(0.25, 0.1, 0.25, 1.0, t)
+        "ease-in" => bezier(0.42, 0.0, 1.0, 1.0, t)
+        "ease-out" => bezier(0.0, 0.0, 0.58, 1.0, t)
+        "ease-in-out" => bezier(0.42, 0.0, 0.58, 1.0, t)
+        "step-start" => if t > 0.0 { 1.0 } else { 0.0 }
+        "step-end" => if t >= 1.0 { 1.0 } else { 0.0 }
+        _ => {
+            let open = std.text.find(ease, "(") ?? ease.len()
+            if open == ease.len() { return t }
+            let a = split(ease[open + 1..ease.len() - 1].clone(), ',')
+            if ease.starts_with("linear") { return along(a, t) }
+            if ease.starts_with("cubic") && a.len() == 4 { return bezier(number(a[0]), number(a[1]), number(a[2]), number(a[3]), t) }
+            if ease.starts_with("steps") {
+                let n = std.f32.max(1.0, number(a[0]))
+                let how: str = if a.len() > 1 { a[1].clone() } else { "end" }
+                let done = std.f32.floor(t * n) + (if how == "start" || how == "jump-start" || how == "jump-both" { 1.0 } else { 0.0 })
+                return std.f32.min(1.0, done / (if how == "jump-none" { std.f32.max(1.0, n - 1.0) } else if how == "jump-both" { n + 1.0 } else { n }))
+            }
+            t
+        }
+    }
+}
+/// `linear(...)`: values at places in time, joined by straight lines. Places left out are spread evenly.
+priv fn along(list: Vec<str>, t: f32) -> f32 {
+    let at: Vec<f32> = []
+    let v: Vec<f32> = []
+    for one in list {
+        let y: f32 = 0.0
+        let places: Vec<f32> = []
+        for w in pieces(one) { if w.ends_with("%") { places.push(number(w) / 100.0) } else { y = number(w) } }
+        if places.len() == 0 { places.push(-1.0) }
+        for q in places { at.push(q); v.push(y) }
+    }
+    let n = at.len()
+    if n == 0 { return t }
+    if n == 1 { return v[0] }
+    if at[0] < 0.0 { at[0] = 0.0 }
+    if at[n - 1] < 0.0 { at[n - 1] = std.f32.max(1.0, at[0]) }
+    let k: u64 = 1
+    while k < n {
+        if at[k] >= 0.0 { at[k] = std.f32.max(at[k], at[k - 1]); k += 1; continue }
+        let e = k
+        while at[e] < 0.0 { e += 1 }
+        let (from, step) = (at[k - 1], (std.f32.max(at[e], at[k - 1]) - at[k - 1]) / (e - k + 1).to_f32())
+        for q in k..e { at[q] = from + step * (q - k + 1).to_f32() }
+        k = e
+    }
+    let i: u64 = 0
+    while i + 2 < n && at[i + 1] <= t { i += 1 }
+    let span = at[i + 1] - at[i]
+    if span <= 0.0 { return v[i + 1] }
+    v[i] + (v[i + 1] - v[i]) * (t - at[i]) / span
+}
+priv fn bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
+    if x <= 0.0 { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    let t = x
+    for i in 0..24u64 {
+        let v = 3.0 * (1.0 - t) * (1.0 - t) * t * x1 + 3.0 * (1.0 - t) * t * t * x2 + t * t * t
+        if v < x { lo = t } else { hi = t }
+        t = (lo + hi) / 2.0
+    }
+    3.0 * (1.0 - t) * (1.0 - t) * t * y1 + 3.0 * (1.0 - t) * t * t * y2 + t * t * t
+}
+
+/// Of `@keyframes` with the same name the last one holds.
+priv fn last_frames(frames: Vec<Keyframes>, name: str) -> Option<u64> {
+    let i = frames.len()
+    while i > 0 { i -= 1; if frames[i].name == name { return .Some(i) } }
+    .None
+}
+/// The keyframes of an animation with the element's variables filled in, or none when they read no variables.
+pub fn filled_frames(frames: Vec<Keyframes>, all: Vec<Vars>, at: u32, name: str) -> Option<Vec<Keyframes>> {
+    let .Some(k) = last_frames(frames, name) else { return .None }
+    if !frames[k].reads { return .None }
+    let keys: Vec<Key> = []
+    for key in frames[k].keys {
+        let decls: Vec<Decl> = []
+        for d in key.decls {
+            if d.prop.starts_with("--") || !d.value.contains("var(") { decls.push(d.clone()); continue }
+            if substitute(all, at, d.value, 0) is .Some(v) { decls.push(Decl { prop: d.prop.clone(), value: v.trim(), important: false }) }
+        }
+        keys.push(Key { at: key.at, ease: key.ease.clone(), decls })
+    }
+    .Some([Keyframes.of(name.clone(), keys)])
+}
+
+/// Whether an animation that has not ended at `now` changes where a box is, or how it is laid over the rest.
+pub fn stirs(frames: Vec<Keyframes>, a: Anim, now: f32) -> (bool, bool, bool) {
+    let .Some(k) = last_frames(frames, a.name) else { return (false, false, false) }
+    if a.at > -100.0 { if !a.live { return (false, false, false) } } else if (if a.paused { 0.0 } else { now }) - a.delay >= a.duration * a.count { return (false, false, false) }
+    (frames[k].moves, frames[k].fades, frames[k].bends)
+}
+pub fn Keyframes.of(move name: str, move keys: Vec<Key>) -> Keyframes {
+    let out = Keyframes { name, keys }
+    for key in out.keys {
+        for d in key.decls {
+            if d.value.contains("var(") { out.reads = true }
+            match d.prop {
+                "transform" | "translate" | "rotate" | "scale" => {
+                    out.moves = true
+                    let st = Style {}
+                    apply(mut st, d.prop, d.value, Units {})
+                    if !only_moves(own_transform(st, 0.0, 0.0, 1.0, 1.0)) { out.bends = true }
+                }
+                "offset-distance" | "offset-rotate" | "offset-path" => out.moves = true
+                "opacity" | "filter" | "backdrop-filter" => out.fades = true
+                _ => {}
+            }
+        }
+    }
+    out
+}
+/// The declarations an animation sets at `now` seconds, or nothing when it has no effect then.
+pub fn animate(frames: Vec<Keyframes>, a: Anim, now: f32, own: [Decl], st: Style, full: Units) -> Vec<Decl> {
+    // What comes out grows by the zoom once more, and an `em` has grown already.
+    let k = 1.0 / st.inh.zoom
+    let u = if k == 1.0 { full } else { Units { em: full.em * k, ex: full.ex * k, ch: full.ch * k, lh: full.lh * k, ..full } }
+    let out: Vec<Decl> = []
+    let .Some(k) = last_frames(frames, a.name) else { return out }
+    let t = (if a.paused { 0.0 } else { now }) - a.delay
+    if t < 0.0 && !a.before { return out }
+    let whole = a.duration * a.count
+    if t >= whole && !a.after { return out }
+    let turns = if a.duration <= 0.0 { a.count } else { std.f32.min(std.f32.max(t, 0.0) / a.duration, a.count) }
+    let lap = std.f32.floor(turns)
+    let p = turns - lap
+    if p == 0.0 && turns > 0.0 && t >= whole { p = 1.0; lap -= 1.0 }
+    if a.at > -100.0 { p = a.at }
+    let odd = std.f32.rem_euclid(lap, 2.0) >= 1.0
+    if a.direction == 1 || (a.direction == 2 && odd) || (a.direction == 3 && !odd) { p = 1.0 - p }
+    let keys = frames[k].keys
+    let names: Vec<str> = []
+    for key in keys { for d in key.decls { if d.prop != "animation-timing-function" && !names.contains(d.prop) { names.push(d.prop.clone()) } } }
+    for name in names {
+        let lo: Option<u64> = .None
+        let hi: Option<u64> = .None
+        for i in 0..keys.len() {
+            if !has_decl(keys[i].decls, name) { continue }
+            if keys[i].at <= p { lo = .Some(i) } else if hi is .None { hi = .Some(i) }
+        }
+        // A property that no key names at an end starts or stops at the element's own value.
+        let from = if lo is .Some(i) { decl_value(keys[i].decls, name) } else { own_value(own, st, name) }
+        let (i, j) = (lo ?? 0, hi ?? keys.len())
+        let (low, high): (f32, f32) = (if lo is .Some(_) { keys[i].at } else { 0.0 }, if hi is .Some(_) { keys[j].at } else { 1.0 })
+        // An easing that overshoots goes on along the last stretch, or back along the first.
+        if a.at > -100.0 && (p > 1.0 || p < 0.0) {
+            let has: Vec<u64> = []
+            for q in 0..keys.len() { if has_decl(keys[q].decls, name) { has.push(q) } }
+            if has.len() > 1 {
+                let (i0, j0) = if p > 1.0 { (has[has.len() - 2], has[has.len() - 1]) } else { (has[0], has[1]) }
+                let gap = keys[j0].at - keys[i0].at
+                if gap > 0.0 { out.push(Decl { prop: name.clone(), value: add_value(a.more, name, own, st, mix_value(name, decl_value(keys[i0].decls, name), decl_value(keys[j0].decls, name), (p - keys[i0].at) / gap, u)), important: false }); continue }
+            }
+        }
+        if hi is .None && low >= 1.0 { out.push(Decl { prop: name.clone(), value: add_value(a.more, name, own, st, from), important: false }); continue }
+        let to = if hi is .Some(_) { decl_value(keys[j].decls, name) } else { own_value(own, st, name) }
+        // Such a value that cannot be told is still the one that counts in the second half of a step.
+        if to.len() == 0 && hi is .None && p >= 1.0 { continue }
+        if to.len() == 0 { if from.len() > 0 { out.push(Decl { prop: name.clone(), value: add_value(a.more, name, own, st, from), important: false }) }; continue }
+        if from.len() == 0 { continue }
+        let span = high - low
+        let local = if span > 0.0 { (p - low) / span } else { 1.0 }
+        // The easing of a missing first key is that of the animation, or of a key at the start that names other properties.
+        let ease = a.ease.clone()
+        for key in keys { if key.at == low && key.ease.len() > 0 { ease = key.ease.clone() } }
+        out.push(Decl { prop: name.clone(), value: add_value(a.more && (lo is .Some(_) || hi is .Some(_)), name, own, st, mix_value(name, from, to, ease_at(ease, local), u)), important: false })
+    }
+    out
+}
+/// The custom properties an animation sets at `now`. One without a type jumps halfway, as Chrome has it.
+pub fn animate_vars(sheet: Sheet, all: Vec<Vars>, a: Anim, now: f32, st: Style, u: Units) -> Vec<Decl> {
+    let out: Vec<Decl> = []
+    let .Some(k) = last_frames(sheet.frames, a.name) else { return out }
+    let own: Vec<Decl> = []
+    for key in sheet.frames[k].keys { for d in key.decls {
+        if d.prop.starts_with("--") && !has_decl(own, d.prop) { own.push(Decl { prop: d.prop.clone(), value: find_var(all, st.vars, d.prop) ?? "", important: false }) }
+    } }
+    if own.len() == 0 { return out }
+    for x in animate(sheet.frames, a, now, own, st, u) {
+        if !x.prop.starts_with("--") { continue }
+        let syntax: str = "*"
+        for p in sheet.props { if p.name == x.prop { syntax = p.syntax.clone() } }
+        out.push(if syntax == "*" { Decl { prop: x.prop.clone(), value: jump(sheet.frames, a, now, own, st, u, x.prop), important: false } } else { x.clone() })
+    }
+    out
+}
+/// The value of a property that cannot be mixed: the first one up to the middle, then the second.
+priv fn jump(frames: Vec<Keyframes>, a: Anim, now: f32, own: [Decl], st: Style, u: Units, name: str) -> str {
+    let list: Vec<Keyframes> = []
+    for f in frames { if f.name == a.name {
+        let keys: Vec<Key> = []
+        for key in f.keys { if has_decl(key.decls, name) { keys.push(Key { at: key.at, ease: key.ease.clone(), decls: [Decl { prop: "opacity", value: "${keys.len()}", important: false }] }) } }
+        let some = keys.len()
+        if some == 0 { continue }
+        list.push(Keyframes { name: f.name.clone(), keys })
+        let at = decl_value(animate(list, a, now, [Decl { prop: "opacity", value: "0", important: false }], st, u), "opacity")
+        let want = std.f32.floor(number(at) + 0.5).to_u64()
+        let n: u64 = 0
+        for key in f.keys { if has_decl(key.decls, name) { if n == want { return decl_value(key.decls, name) }; n += 1 } }
+    } }
+    decl_value(own.to_vec(), name)
+}
+
+/// `composite: add`: the value on top of the one the element has without the animation.
+priv fn add_value(more: bool, name: str, own: [Decl], st: Style, v: str) -> str {
+    if !more { return v.clone() }
+    let base = own_value(own, st, name)
+    match name {
+        "transform" | "filter" | "backdrop-filter" => if base == "none" || base == "" { v.clone() } else if v == "none" { base } else { "$base $v" }
+        "translate" | "rotate" | "scale" | "box-shadow" | "text-shadow" => v.clone()
+        _ => {
+            if (try std.num.parse_f64(base)).ok() is .Some(a) { if (try std.num.parse_f64(v)).ok() is .Some(b) { return tidy((a + b).to_f32()) } }
+            if is_digit(if v.len() > 0 { v.byte(0) } else { 'x' }) || v.starts_with("-") || v.starts_with("calc") { if base != "" && base != "auto" { return "calc($base + $v)" } }
+            v.clone()
+        }
+    }
+}
+/// What an element has for a property when no animation touches it.
+priv fn own_value(own: [Decl], st: Style, name: str) -> str {
+    let i = own.len()
+    while i > 0 {
+        i -= 1
+        if own[i].prop == name && own[i].value.len() > 0 { if is_wide(own[i].value) { break }; return own[i].value.clone() }
+    }
+    let now = st.inh.color
+    match name {
+        "opacity" => tidy(st.opacity)
+        "background-color" => color_text(solid(st.bg, now))
+        "color" => color_text(now)
+        "border-color" | "border-top-color" => color_text(solid(st.edge[0], now))
+        "border-right-color" => color_text(solid(st.edge[1], now))
+        "border-bottom-color" => color_text(solid(st.edge[2], now))
+        "border-left-color" => color_text(solid(st.edge[3], now))
+        "width" => len_text(st.w)
+        "height" => len_text(st.h)
+        "top" => len_text(st.inset[0])
+        "right" => len_text(st.inset[1])
+        "bottom" => len_text(st.inset[2])
+        "left" => len_text(st.inset[3])
+        "margin-top" => len_text(st.margin[0])
+        "margin-right" => len_text(st.margin[1])
+        "margin-bottom" => len_text(st.margin[2])
+        "margin-left" => len_text(st.margin[3])
+        "padding-top" => len_text(st.padding[0])
+        "padding-right" => len_text(st.padding[1])
+        "padding-bottom" => len_text(st.padding[2])
+        "padding-left" => len_text(st.padding[3])
+        "offset-distance" => len_text(st.way.dist)
+        "word-spacing" => px_text(st.inh.word)
+        "row-gap" => len_text(st.gap_y)
+        "column-gap" => len_text(st.gap_x)
+        "background-position" => "0% 0%"
+        "font-size" => px_text(st.inh.size)
+        "font-weight" => tidy(st.inh.weight)
+        "letter-spacing" => px_text(st.inh.letter)
+        "stroke-dashoffset" => len_text(st.inh.dash_offset)
+        "stroke-width" => len_text(st.inh.stroke_width)
+        "stroke-opacity" => tidy(st.inh.stroke_opacity)
+        "fill-opacity" => tidy(st.inh.fill_opacity)
+        "fill" => if st.inh.fill is .Color(c) { color_text(solid(c, now)) } else { "none" }
+        "stroke" => if st.inh.stroke is .Color(c) { color_text(solid(c, now)) } else { "none" }
+        "transform" | "filter" | "backdrop-filter" | "box-shadow" | "text-shadow" | "clip-path" | "translate" | "rotate" => "none"
+        "scale" => "1"
+        "border-radius" => "0px"
+        "visibility" => if st.inh.visible { "visible" } else { "hidden" }
+        _ => ""
+    }
+}
+
+/// Mixes two values of a property.
+fn mix_value(name: str, a: str, b: str, t: f32, u: Units) -> str {
+    if a == b { return a.clone() }
+    match name {
+        "margin" | "padding" | "inset" | "border-width" | "border-color" | "gap" => mix_text(spelled(a, if name == "gap" { 2 } else { 4 }), spelled(b, if name == "gap" { 2 } else { 4 }), t)
+        "border-radius" => {
+            let (p, q) = (split(a, '/'), split(b, '/'))
+            if p.len() == 0 || q.len() == 0 { return mix_text(a, b, t) }
+            if p.len() == 1 && q.len() == 1 { return mix_text(spelled(a, 4), spelled(b, 4), t) }
+            "${mix_text(spelled(p[0], 4), spelled(q[0], 4), t)} / ${mix_text(spelled(p[p.len() - 1], 4), spelled(q[q.len() - 1], 4), t)}"
+        }
+        "background-position" | "mask-position" | "-webkit-mask-position" | "object-position" if names_side(a) || names_side(b) => mix_text(full_spots(a), full_spots(b), t)
+        "clip-path" if !a.starts_with("path(") => mix_text(full_shape(a), full_shape(b), t)
+        "transform" => mix_transform(a, b, t, u)
+        "box-shadow" | "text-shadow" => {
+            let (p, q) = (if a == "none" { [] } else { split(a, ',') }, if b == "none" { [] } else { split(b, ',') })
+            let out: Vec<str> = []
+            for i in 0..std.num.max(p.len(), q.len()) {
+                let (x, y) = (if i < p.len() { shade_parts(p[i]) } else { Shades.none(shade_parts(q[i])) }, if i < q.len() { shade_parts(q[i]) } else { Shades.none(shade_parts(p[i])) })
+                if x.inset != y.inset { return if t < 0.5 { a.clone() } else { b.clone() } }
+                let one: str = if x.inset { "inset" } else { "" }
+                for k in 0..4u64 { one.push(" "); one.push(mix_text(x.v[k], y.v[k], t)) }
+                one.push(" ")
+                one.push(mix_text(x.color, y.color, t))
+                out.push(one.trim())
+            }
+            joined(out, ", ")
+        }
+        "translate" => mix_text(if a == "none" { "0px 0px" } else if pieces(a).len() == 1 { "$a 0px" } else { a.clone() }, if b == "none" { "0px 0px" } else if pieces(b).len() == 1 { "$b 0px" } else { b.clone() }, t)
+        "rotate" => mix_text(if a == "none" { "0deg" } else { a.clone() }, if b == "none" { "0deg" } else { b.clone() }, t)
+        "scale" => mix_text(if a == "none" { "1 1" } else if pieces(a).len() == 1 { "$a $a" } else { a.clone() }, if b == "none" { "1 1" } else if pieces(b).len() == 1 { "$b $b" } else { b.clone() }, t)
+        "d" | "clip-path" | "offset-path" if (name == "d" || a.starts_with("path(")) => {
+            if name != "d" && !b.starts_with("path(") { return mix_text(a, b, t) }
+            let (rule, from) = path_words(a)
+            let (other, to) = path_words(b)
+            if rule == other { if mix_path(from, to, t) is .Some(p) { return "path($rule\"$p\")" } }
+            if t < 0.5 { a.clone() } else { b.clone() }
+        }
+        "visibility" => if t > 0.0 && t < 1.0 { "visible" } else if t <= 0.0 { a.clone() } else { b.clone() }
+        _ => mix_text(a, b, t)
+    }
+}
+/// One to four values written out for every side, so that two lists can be mixed one by one.
+priv fn spelled(s: str, n: u64) -> str {
+    let v = pieces(s)
+    if v.len() == 0 || v.len() >= n { return s.clone() }
+    if n == 2 { return "${v[0]} ${v[0]}" }
+    let w = sides(s)
+    "${w[0]} ${w[1]} ${w[2]} ${w[3]}"
+}
+priv fn names_side(s: str) -> bool { s.contains("left") || s.contains("right") || s.contains("top") || s.contains("bottom") || s.contains("center") }
+/// Positions with every side as a share and a length from the left and the top, so that all of them mix.
+priv fn full_spots(s: str) -> str {
+    let out: str = ""
+    for one in split(s, ',') {
+        let v = pieces(one)
+        let (x, y): (str, str) = ("50%", "50%")
+        let (got_x, got_y) = (false, false)
+        let i: u64 = 0
+        while i < v.len() {
+            let w = lower(v[i])
+            let by: str = if v.len() > 2 && i + 1 < v.len() && !names_side(v[i + 1]) { v[i + 1].clone() } else { "" }
+            let far = w == "right" || w == "bottom"
+            let at: str = if w == "center" { "50%" } else if !names_side(w) { w.clone() } else if by == "" { if far { "100%" } else { "0%" } } else if far { "calc(100% - $by)" } else { by.clone() }
+            let down = w == "top" || w == "bottom" || (w != "left" && w != "right" && (got_x || (i == 0 && v.len() > 1 && (lower(v[1]) == "left" || lower(v[1]) == "right"))))
+            if down { y = at; got_y = true } else { x = at; got_x = true }
+            i += if by == "" { 1 } else { 2 }
+        }
+        let _ = got_y
+        if out != "" { out.push(", ") }
+        out.push("$x $y")
+    }
+    out
+}
+/// `inset()` with its four sides and corners, `circle()` and `ellipse()` with their middle.
+priv fn full_shape(s: str) -> str {
+    let v = lower(s)
+    if v.starts_with("inset(") && v.ends_with(")") {
+        let q = v[6..v.len() - 1].clone()
+        let at = std.text.find(q, "round") ?? q.len()
+        let r: str = if at < q.len() { q[at + 5..].trim() } else { "0px" }
+        let half = split(r, '/')
+        return "inset(${spelled(q[0..at].trim(), 4)} round ${spelled(half[0], 4)} / ${spelled(half[half.len() - 1], 4)})"
+    }
+    if (v.starts_with("circle(") || v.starts_with("ellipse(")) && v.ends_with(")") {
+        let open = (std.text.find(v, "(") ?? 0) + 1
+        let q = v[open..v.len() - 1].clone()
+        let at = std.text.find(q, "at ") ?? q.len()
+        let size: str = q[0..at].trim()
+        if size == "" { size = if open == 7 { "closest-side" } else { "closest-side closest-side" } }
+        let place: Vec<str> = []
+        if at < q.len() { for w in pieces(q[at + 3..].trim()) { place.push(match w { "left" | "top" => "0%", "right" | "bottom" => "100%", "center" => "50%", _ => w.clone() }) } }
+        if at < q.len() && (q[at + 3..].trim().starts_with("top") || q[at + 3..].trim().starts_with("bottom")) && place.len() == 2 { place.reverse() }
+        if place.len() == 1 { if q.ends_with("top") || q.ends_with("bottom") { place = ["50%", place[0].clone()] } else { place.push("50%") } }
+        if place.len() == 0 { place = ["50%", "50%"] }
+        if place.len() != 2 { return s.clone() }
+        return "${v[0..open]}$size at ${place[0]} ${place[1]})"
+    }
+    s.clone()
+}
+/// The fill rule with its comma, and the data, of `path(evenodd, "...")` or of a `d` attribute.
+priv fn path_words(s: str) -> (str, str) {
+    if !s.starts_with("path(") { return ("", s.clone()) }
+    let q = s[5..s.len() - 1].trim()
+    let rule: str = if q.starts_with("evenodd") { "evenodd," } else { "" }
+    let from = std.num.min(std.text.find(q, "\"") ?? q.len(), std.text.find(q, "'") ?? q.len())
+    (rule, unquote(q[from..].clone()))
+}
+priv fn joined(list: [str], sep: str) -> str {
+    let out: str = ""
+    for i in 0..list.len() { if i > 0 { out.push(sep) }; out.push(list[i]) }
+    out
+}
+priv struct Shades { inset: bool, v: Vec<str>, color: str }
+priv fn Shades.none(s: Shades) -> Shades { Shades { inset: s.inset, v: ["0px", "0px", "0px", "0px"], color: "transparent" } }
+priv fn shade_parts(s: str) -> Shades {
+    let out = Shades { inset: false, v: [], color: "currentcolor" }
+    for w in pieces(s) {
+        if lower(w) == "inset" { out.inset = true } else if read_color(w) is .Some(_) { out.color = w.clone() } else { out.v.push(w.clone()) }
+    }
+    while out.v.len() < 4 { out.v.push("0px") }
+    out
+}
+
+priv struct Call { name: str, args: Vec<str> }
+priv fn calls(s: str) -> Vec<Call> {
+    let out: Vec<Call> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let a = std.text.find_from(s, "(", i) ?? s.len()
+        if a >= s.len() { break }
+        let b = scan(s, a + 1, ')', ')', ')')
+        out.push(Call { name: lower(s[i..a].trim()), args: split(s[a + 1..b].clone(), ',') })
+        i = b + 1
+    }
+    out
+}
+priv fn Call.text(c: Call) -> str { "${c.name}(${joined(c.args, ", ")})" }
+/// The function of a kind that does nothing.
+priv fn Call.still(c: Call) -> Call {
+    let v: str = if c.name.starts_with("scale") { "1" } else if c.name.starts_with("translate") { "0px" } else if c.name.starts_with("rotate") || c.name.starts_with("skew") { "0deg" } else { "0" }
+    if c.name == "matrix" { return Call { name: c.name.clone(), args: ["1", "0", "0", "1", "0", "0"] } }
+    if c.name == "matrix3d" { return Call { name: c.name.clone(), args: ["1", "0", "0", "0", "0", "1", "0", "0", "0", "0", "1", "0", "0", "0", "0", "1"] } }
+    if c.name == "rotate3d" { let q = c.args.clone(); q[q.len() - 1] = "0deg"; return Call { name: c.name.clone(), args: q } }
+    if c.name == "perspective" { return Call { name: c.name.clone(), args: ["none"] } }
+    let q: Vec<str> = []
+    for _ in c.args { q.push(v.clone()) }
+    Call { name: c.name.clone(), args: q }
+}
+/// Moves and sizes along any axes as one function of three.
+priv fn Call.wide(c: Call) -> Call {
+    let move_ = c.name.starts_with("translate")
+    if !move_ && !c.name.starts_with("scale") { return Call { name: if c.name == "rotatez" { "rotate" } else { c.name.clone() }, args: c.args.clone() } }
+    let v: str = if move_ { "0px" } else { "1" }
+    let q: Vec<str> = [v.clone(), v.clone(), v]
+    if c.name.ends_with("x") { q[0] = c.args[0].clone() } else if c.name.ends_with("y") { q[1] = c.args[0].clone() } else if c.name.ends_with("z") { q[2] = c.args[0].clone() } else {
+        for i in 0..std.num.min(c.args.len(), 3) { q[i] = c.args[i].clone() }
+        if !move_ && c.args.len() == 1 { q[1] = c.args[0].clone() }
+    }
+    Call { name: if move_ { "translate3d" } else { "scale3d" }, args: q }
+}
+/// Mixes two lists of transform functions: pair by pair as long as the kinds agree, and the rest as matrices.
+fn mix_transform(a: str, b: str, t: f32, u: Units) -> str {
+    let (p, q) = (calls(a), calls(b))
+    let half = if t < 0.5 { a.clone() } else { b.clone() }
+    let out: Vec<str> = []
+    let n = std.num.max(p.len(), q.len())
+    for i in 0..n {
+        let x = if i < p.len() { p[i].wide() } else { q[i].wide().still() }
+        let y = if i < q.len() { q[i].wide() } else { p[i].wide().still() }
+        // Turns about other axes go the short way round as one turn. A lens mixes by one over its distance.
+        if is_turn(x) && is_turn(y) && (x.name != y.name || x.name == "rotate3d") { out.push(mix_turns(x, y, t.to_f64(), u)); continue }
+        if x.name == "perspective" && y.name == "perspective" {
+            let v = toward(nearness(x, u), nearness(y, u), t.to_f64())
+            if v > 0.0 { out.push("perspective(${show(1.0 / v)}px)") }
+            continue
+        }
+        if x.name.starts_with("matrix") && y.name.starts_with("matrix") {
+            let .Some(m) = mix_matrix(read_transform(x.text(), u), read_transform(y.text(), u), t.to_f64()) else { return half }
+            out.push(m)
+            continue
+        }
+        if x.name != y.name || x.args.len() != y.args.len() {
+            let (l, r): (Vec<str>, Vec<str>) = ([], [])
+            for k in i..p.len() { l.push(p[k].text()) }
+            for k in i..q.len() { r.push(q[k].text()) }
+            if mix_matrix(read_transform(joined(l, " "), u), read_transform(joined(r, " "), u), t.to_f64()) is .Some(m) { out.push(m); return joined(out, " ") }
+            return half
+        }
+        let args: Vec<str> = []
+        for k in 0..x.args.len() { args.push(mix_text(x.args[k], y.args[k], t)) }
+        // Flat functions stay flat.
+        if x.name.ends_with("3d") && x.name != "rotate3d" && is_zero_or_one(x.args[2]) && is_zero_or_one(y.args[2]) { args.truncate(2); out.push("${if x.name == "scale3d" { "scale" } else { "translate" }}(${joined(args, ", ")})") }
+        else { out.push("${x.name}(${joined(args, ", ")})") }
+    }
+    joined(out, " ")
+}
+priv fn is_zero_or_one(s: str) -> bool { s == "0px" || s == "1" || s == "0" }
+/// A flat map apart: moves, the turn in radians, the slant and the sizes.
+priv fn taken_apart(m: [f64; 16]) -> Option<[f64; 6]> {
+    if m[2] != 0.0 || m[3] != 0.0 || m[6] != 0.0 || m[7] != 0.0 || m[8] != 0.0 || m[9] != 0.0 || m[10] != 1.0 || m[11] != 0.0 || m[14] != 0.0 || m[15] != 1.0 { return .None }
+    let (a, b, c, d) = (m[0], m[1], m[4], m[5])
+    let det = a * d - b * c
+    if det == 0.0 { return .None }
+    let (sx, sy): (f64, f64) = (1.0, 1.0)
+    if det < 0.0 { if a < d { sx = -1.0 } else { sy = -1.0 } }
+    sx *= std.f64.sqrt(a * a + b * b)
+    a /= sx
+    b /= sx
+    let slant: f64 = a * c + b * d
+    c -= a * slant
+    d -= b * slant
+    sy *= std.f64.sqrt(c * c + d * d)
+    slant /= sy
+    .Some([m[12], m[13], std.f64.atan2(b, a), slant, sx, sy])
+}
+/// One over the distance of a lens, and 0 for `none`.
+priv fn nearness(c: Call, u: Units) -> f64 {
+    for f in read_transform(c.text(), u) { if f is .Depth { d } { return 1.0 / d.to_f64() } }
+    0.0
+}
+priv fn toward(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+priv fn half_root(v: f64) -> f64 { std.f64.sqrt(std.f64.max(v, 0.0)) * 0.5 }
+priv fn is_turn(c: Call) -> bool { c.name.starts_with("rotate") }
+/// The axis, one long, and the degrees of a turn. No axis is the z axis.
+priv fn axis_of(c: Call, u: Units) -> [f64; 4] {
+    let name: str = if c.name == "rotate" { "rotatez" } else { c.name.clone() }
+    let got = read_transform("$name(${joined(c.args, ", ")})", u)
+    for f in got {
+        let .Turn { x, y, z, deg } = f else { continue }
+        let l = std.f64.sqrt((x * x + y * y + z * z).to_f64())
+        if l > 0.0 { return [x.to_f64() / l, y.to_f64() / l, z.to_f64() / l, deg.to_f64()] }
+    }
+    [0.0, 0.0, 1.0, 0.0]
+}
+/// Two turns mixed. About one axis the angle mixes, and a turn of nothing takes the axis of the other.
+priv fn mix_turns(a: Call, b: Call, t: f64, u: Units) -> str {
+    let (p, q) = (axis_of(a, u), axis_of(b, u))
+    if p[3] == 0.0 { for k in 0..3u64 { p[k] = q[k] } }
+    if q[3] == 0.0 { for k in 0..3u64 { q[k] = p[k] } }
+    let dot = p[0] * q[0] + p[1] * q[1] + p[2] * q[2]
+    if std.f64.abs(dot) > 0.99999 {
+        let to = if dot < 0.0 { -q[3] } else { q[3] }
+        return "rotate3d(${show(p[0])}, ${show(p[1])}, ${show(p[2])}, ${show(p[3] + (to - p[3]) * t)}deg)"
+    }
+    let v = mix_quat(quat_of(p), quat_of(q), t)
+    let l = std.f64.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    if l < 0.000001 { return "rotate3d(0, 0, 1, 0deg)" }
+    "rotate3d(${show(v[0] / l)}, ${show(v[1] / l)}, ${show(v[2] / l)}, ${show(std.f64.atan2(l, v[3]) * 114.59155902616465)}deg)"
+}
+priv fn quat_of(a: [f64; 4]) -> [f64; 4] {
+    let h = a[3] / 114.59155902616465
+    let s = std.f64.sin(h)
+    [a[0] * s, a[1] * s, a[2] * s, std.f64.cos(h)]
+}
+/// Two turns mixed along the shorter way.
+priv fn mix_quat(a: [f64; 4], b: [f64; 4], t: f64) -> [f64; 4] {
+    let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+    let side: f64 = if dot < 0.0 { -1.0 } else { 1.0 }
+    dot *= side
+    let (k, l) = (1.0 - t, t * side)
+    if dot < 0.99999 {
+        let sn = std.f64.sqrt(1.0 - dot * dot)
+        let w = std.f64.atan2(sn, dot)
+        k = std.f64.sin((1.0 - t) * w) / sn
+        l = std.f64.sin(t * w) / sn * side
+    }
+    [a[0] * k + b[0] * l, a[1] * k + b[1] * l, a[2] * k + b[2] * l, a[3] * k + b[3] * l]
+}
+/// A map in space apart: moves, the turn as four numbers, the three slants, the sizes and the lens.
+priv struct Apart { move_: [f64; 3], quat: [f64; 4], slant: [f64; 3], size: [f64; 3], lens: [f64; 4] }
+priv fn space_apart(m0: [f64; 16]) -> Option<Apart> {
+    if m0[15] == 0.0 { return .None }
+    let m = m0
+    for k in 0..16u64 { m[k] /= m0[15] }
+    let c: [[f64; 3]; 3] = [[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]]
+    let det = dot3(c[0], cross3(c[1], c[2]))
+    if std.f64.abs(det) < 0.00000001 { return .None }
+    // The last row is the lens times the rest.
+    let r = [m[3], m[7], m[11]]
+    let lens: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    let (x, y, z) = (cross3(c[1], c[2]), cross3(c[2], c[0]), cross3(c[0], c[1]))
+    for k in 0..3u64 { lens[k] = (r[0] * x[k] + r[1] * y[k] + r[2] * z[k]) / det }
+    lens[3] = 1.0 - lens[0] * m[12] - lens[1] * m[13] - lens[2] * m[14]
+    let (size, slant): ([f64; 3], [f64; 3]) = ([0.0; 3], [0.0; 3])
+    size[0] = std.f64.sqrt(dot3(c[0], c[0]))
+    c[0] = plus3(c[0], c[0], 1.0 / size[0], 0.0)
+    slant[0] = dot3(c[0], c[1])
+    c[1] = plus3(c[1], c[0], 1.0, -slant[0])
+    size[1] = std.f64.sqrt(dot3(c[1], c[1]))
+    c[1] = plus3(c[1], c[1], 1.0 / size[1], 0.0)
+    slant[0] /= size[1]
+    slant[1] = dot3(c[0], c[2])
+    c[2] = plus3(c[2], c[0], 1.0, -slant[1])
+    slant[2] = dot3(c[1], c[2])
+    c[2] = plus3(c[2], c[1], 1.0, -slant[2])
+    size[2] = std.f64.sqrt(dot3(c[2], c[2]))
+    c[2] = plus3(c[2], c[2], 1.0 / size[2], 0.0)
+    slant[1] /= size[2]
+    slant[2] /= size[2]
+    if dot3(c[0], cross3(c[1], c[2])) < 0.0 { for k in 0..3u64 { size[k] = -size[k]; c[k] = plus3(c[k], c[k], -1.0, 0.0) } }
+    let quat: [f64; 4] = [half_root(1.0 + c[0][0] - c[1][1] - c[2][2]), half_root(1.0 - c[0][0] + c[1][1] - c[2][2]), half_root(1.0 - c[0][0] - c[1][1] + c[2][2]), half_root(1.0 + c[0][0] + c[1][1] + c[2][2])]
+    if c[1][2] < c[2][1] { quat[0] = -quat[0] }
+    if c[2][0] < c[0][2] { quat[1] = -quat[1] }
+    if c[0][1] < c[1][0] { quat[2] = -quat[2] }
+    .Some(Apart { move_: [m[12], m[13], m[14]], quat, slant, size, lens })
+}
+priv fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+priv fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+priv fn plus3(a: [f64; 3], b: [f64; 3], k: f64, l: f64) -> [f64; 3] { [a[0] * k + b[0] * l, a[1] * k + b[1] * l, a[2] * k + b[2] * l] }
+priv fn mix_space(a: Apart, b: Apart, t: f64) -> [f64; 16] {
+    let q = mix_quat(a.quat, b.quat, t)
+    let (x, y, z, w) = (q[0], q[1], q[2], q[3])
+    let turn = m4_id()
+    turn[0] = 1.0 - 2.0 * (y * y + z * z); turn[1] = 2.0 * (x * y + z * w); turn[2] = 2.0 * (x * z - y * w)
+    turn[4] = 2.0 * (x * y - z * w); turn[5] = 1.0 - 2.0 * (x * x + z * z); turn[6] = 2.0 * (y * z + x * w)
+    turn[8] = 2.0 * (x * z + y * w); turn[9] = 2.0 * (y * z - x * w); turn[10] = 1.0 - 2.0 * (x * x + y * y)
+    let (lens, place, slant) = (m4_id(), m4_id(), m4_id())
+    for k in 0..4u64 { lens[k * 4 + 3] = toward(a.lens[k], b.lens[k], t) }
+    for k in 0..3u64 { place[12 + k] = toward(a.move_[k], b.move_[k], t) }
+    slant[4] = toward(a.slant[0], b.slant[0], t); slant[8] = toward(a.slant[1], b.slant[1], t); slant[9] = toward(a.slant[2], b.slant[2], t)
+    for k in 0..3u64 { let s = toward(a.size[k], b.size[k], t); for r in 0..3u64 { slant[k * 4 + r] *= s } }
+    m4_mul(m4_mul(lens, place), m4_mul(turn, slant))
+}
+/// Two maps mixed by their parts. Moves keep their share of the box.
+/// One over the distance of a `perspective()`. Chrome takes no distance under a pixel.
+priv fn mix_matrix(a: [Tf], b: [Tf], t: f64) -> Option<str> {
+    let rows: Vec<[f64; 8]> = []
+    let maps: Vec<[f64; 16]> = []
+    let shares: Vec<[f64; 2]> = []
+    for list in [a, b] {
+        let (m, w, h) = (m4_id(), m4_id(), m4_id())
+        for f in list { m = m4_mul(m, m4_of(f, 0.0, 0.0)); w = m4_mul(w, m4_of(f, 100.0, 0.0)); h = m4_mul(h, m4_of(f, 0.0, 100.0)) }
+        maps.push(m)
+        shares.push([w[12] - m[12], h[13] - m[13]])
+        let .Some(v) = taken_apart(m) else { continue }
+        rows.push([v[0], v[1], v[2], v[3], v[4], v[5], w[12] - m[12], h[13] - m[13]])
+    }
+    if rows.len() < 2 {
+        let .Some(p) = space_apart(maps[0]) else { return .None }
+        let .Some(q) = space_apart(maps[1]) else { return .None }
+        let words: Vec<str> = []
+        for v in mix_space(p, q, t) { words.push(show(v)) }
+        return .Some("translate(${show(toward(shares[0][0], shares[1][0], t))}%, ${show(toward(shares[0][1], shares[1][1], t))}%) matrix3d(${joined(words, ", ")})")
+    }
+    let (x, y) = (rows[0], rows[1])
+    let pi = 3.141592653589793f64
+    let turn = y[2] - x[2]
+    if turn > pi { turn -= pi * 2.0 } else if turn < -pi { turn += pi * 2.0 }
+    let v: [f64; 8] = [0.0; 8]
+    for k in 0..8u64 { v[k] = x[k] + (if k == 2 { turn } else { y[k] - x[k] }) * t }
+    let (cs, sn) = (std.f64.cos(v[2]), std.f64.sin(v[2]))
+    .Some("translate(calc(${show(v[0])}px + ${show(v[6])}%), calc(${show(v[1])}px + ${show(v[7])}%)) matrix(${show(cs * v[4])}, ${show(sn * v[4])}, ${show((cs * v[3] - sn) * v[5])}, ${show((sn * v[3] + cs) * v[5])}, 0, 0)")
+}
+test "transforms of other kinds mix as matrices, and missing ones as nothing" {
+    let u = Units {}
+    assert mix_transform("none", "translateX(-50%)", 0.5, u) == "translate(-25%, 0px)"
+    assert mix_transform("translateY(20px)", "translateY(0px) scale(2)", 0.5, u) == "translate(0px, 10px) scale(1.5, 1.5)"
+    let m = read_transform(mix_transform("translateY(20px)", "scale(3)", 0.5, u), u)
+    let at = m4_id()
+    for f in m { at = m4_mul(at, m4_of(f, 100.0, 100.0)) }
+    assert at[0] == 2.0 && at[5] == 2.0 && at[13] == 10.0
+    assert mix_value("box-shadow", "none", "0px 10px 20px 4px red", 0.5, u).starts_with("0px 5px 10px 2px")
+}
+priv fn has_decl(list: Vec<Decl>, name: str) -> bool { for d in list { if d.prop == name { return true } }; false }
+priv fn decl_value(list: Vec<Decl>, name: str) -> str { for d in list { if d.prop == name { return d.value.clone() } }; "" }
+
+test "shorthands land in the right fields" {
+    let st = Style {}
+    let u = Units { cqw: 1080.0, cqh: 1920.0 }
+    apply(mut st, "background", "#efe6d2 url('a.jpg') center/cover", u)
+    assert st.backs.images.len() == 1 && st.backs.sizes[0].fit == 1 && st.bg == (read_color("#efe6d2") ?? current())
+    let up = Inh {}
+    assert apply_early(mut st, "font", "900 9cqw/1 system-ui,-apple-system,'Segoe UI'", up, u)
+    assert st.inh.weight == 900.0 && st.inh.families.len() == 3 && st.inh.line == 100.0 && std.f32.abs(st.inh.size - 97.2) < 0.001
+    apply(mut st, "grid-template-columns", "repeat(2, 1fr) minmax(10px, auto) 20%", u)
+    assert st.cols.list.len() == 4 && st.cols.list[0].fr == 1.0 && st.cols.list[3].hi == pct(20.0)
+    apply(mut st, "border", "2px solid red", u)
+    assert st.border[2] == 2.0 && st.line[0] == 1
+    apply(mut st, "border-radius", "10px 20px / 5px", u)
+    assert st.radius[0].px == 10.0 && st.radius[1].px == 5.0 && st.radius[2].px == 20.0
+    assert mix_text("translate(0px, 10px) rotate(0deg)", "translate(10px, 20px) rotate(90deg)", 0.5) == "translate(5px, 15px) rotate(45deg)"
+}
+priv fn is_solid(s: str) -> bool { let t = lower(s); t.contains("3d(") || t.contains("translatez(") || t.contains("rotatex(") || t.contains("rotatey(") || t.contains("scalez(") }
+
+/// The value of `font-feature-settings`.
+pub fn read_features(s: str) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    for f in split(s, ',') { if f == "" { continue }; if f.byte(0) == '"' || f.byte(0) == '\'' { let w = words(f); out.push((unquote(w[0]), if w.len() < 2 || w[1] == "on" { 1 } else if w[1] == "off" { 0 } else { number(w[1]).to_u32() })) } }
+    out
+}

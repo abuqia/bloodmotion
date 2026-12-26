@@ -1,0 +1,23 @@
+<!doctype html><html><head><meta charset="utf-8"><style>.cell{font:20px/30px Arial}p,ul{margin:0;padding:0;list-style:none}
+.n1{background:#fc8;b{color:red}& > b{font-size:28px}}
+.n2{background:#8cf;&.on{background:#cf8}i{&::before{content:"["}color:blue}}
+.n3{color:green;.wrap &{background:#eee}&:first-child{padding-left:20px}}
+.n4{b{display:inline-block;width:20px;background:#ddd;&:nth-child(2){background:#f88}&+&{margin-left:6px}}}
+.n5{> span{background:#ff0}~ div{color:red}+ div{color:red}:is(em,i){background:#0ff}}
+.n6{color:red;@media (min-width:100px){background:#def;&{padding:10px}}color:purple}
+.n7{li{float:left;width:40px;&.k{background:#fa0}}}
+.n8,.zz{u{color:red;.n8 &{background:#ddd}}&.z{padding:5px;border:1px solid}}
+.n9{@supports (display:grid){b{color:#fff;background:#333}}@layer x{b{background:red}}}
+.n10{b{background:#afa}#q&{border:3px solid blue}}</style></head><body style="margin:0;background:#fff">
+<div data-composition-id="main" data-start="0" data-duration="4" data-width="600" data-height="120" style="position:relative;width:600px;height:120px;overflow:hidden">
+<div class="cell" style="position:absolute;left:0px;top:0px;width:120px;height:60px;overflow:hidden"><div class="n1"><b>a</b> c</div></div>
+<div class="cell" style="position:absolute;left:120px;top:0px;width:120px;height:60px;overflow:hidden"><div class="n2 on"><i>x</i> y</div></div>
+<div class="cell" style="position:absolute;left:240px;top:0px;width:120px;height:60px;overflow:hidden"><div class="wrap"><p class="n3">p</p></div></div>
+<div class="cell" style="position:absolute;left:360px;top:0px;width:120px;height:60px;overflow:hidden"><div class="n4"><b>1</b><b>2</b><b>3</b></div></div>
+<div class="cell" style="position:absolute;left:480px;top:0px;width:120px;height:60px;overflow:hidden"><div class="n5"><span>s</span><em>e</em></div></div>
+<div class="cell" style="position:absolute;left:0px;top:60px;width:120px;height:60px;overflow:hidden"><div class="n6">after</div></div>
+<div class="cell" style="position:absolute;left:120px;top:60px;width:120px;height:60px;overflow:hidden"><ul class="n7"><li>1</li><li class=k>2</li></ul></div>
+<div class="cell" style="position:absolute;left:240px;top:60px;width:120px;height:60px;overflow:hidden"><div class="n8 z"><u>u</u></div></div>
+<div class="cell" style="position:absolute;left:360px;top:60px;width:120px;height:60px;overflow:hidden"><div class="n9"><b>x</b></div></div>
+<div class="cell" style="position:absolute;left:480px;top:60px;width:120px;height:60px;overflow:hidden"><div class="n10" id=q><b>x</b></div></div>
+</div></body></html>

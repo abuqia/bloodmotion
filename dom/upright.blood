@@ -1,0 +1,163 @@
+namespace kilat.dom
+
+// `writing-mode`. The content of a vertical box is laid out lying down: its lines run along x, and widths, margins and borders change places with them.
+// All of it hangs in one box, the turned one, which is painted through a matrix that stands it up. Boxes and pictures inside are turned back when they are painted.
+
+/// Sides of the lying box, from those of the page.
+priv fn lay_down<T: Copy>(m: u8, p: [T; 4]) -> [T; 4] {
+    match m { 2 => [p[3], p[2], p[1], p[0]], 4 => [p[3], p[0], p[1], p[2]], _ => [p[1], p[2], p[3], p[0]] }
+}
+priv fn stand_up<T: Copy>(m: u8, l: [T; 4]) -> [T; 4] {
+    match m { 2 => [l[3], l[2], l[1], l[0]], 4 => [l[1], l[2], l[3], l[0]], _ => [l[3], l[0], l[1], l[2]] }
+}
+priv fn lying(st: Style) -> Style {
+    let m = st.inh.mode
+    let out = st.clone()
+    out.w = st.h; out.h = st.w; out.min_w = st.min_h; out.min_h = st.min_w; out.max_w = st.max_h; out.max_h = st.max_w
+    out.margin = lay_down(m, st.margin); out.padding = lay_down(m, st.padding); out.border = lay_down(m, st.border); out.line = lay_down(m, st.line); out.inset = lay_down(m, st.inset)
+    out.clip_x = st.clip_y; out.clip_y = st.clip_x
+    if st.aspect > 0.0 { out.aspect = 1.0 / st.aspect }
+    out
+}
+/// Whether a box starts a flow of its own because it runs another way than what is around it.
+pub fn Cascade.turns(c: Cascade, d: Doc, n: u32) -> bool {
+    let mode = c.pool[c.of[n.to_u64()].to_u64()].inh.mode
+    if mode == 0 { return false }
+    let up = d.nodes[n.to_u64()].parent
+    while up != NONE && (up.to_u64() >= c.of.len() || c.of[up.to_u64()] == NONE) { up = d.nodes[up.to_u64()].parent }
+    up == NONE || c.pool[c.of[up.to_u64()].to_u64()].inh.mode == 0
+}
+/// Puts the content of `b` into a turned box and lays all styles in it down.
+pub fn Layout.turn(mut l: Layout, mut c: Cascade, b: u32, item: bool) {
+    let i = b.to_u64()
+    let st = c.pool[l.boxes[i].style.to_u64()].clone()
+    let out = l.boxes[i].out
+    let inner = Style { inh: st.inh.clone(), vars: st.vars, inline: false, inner: if st.inner == .Flow { .Root } else { st.inner }, isolate: true, columns: st.columns, column_w: st.column_w, rule_w: st.rule_w, rule_line: st.rule_line, rule_c: st.rule_c,
+        row: st.row, backward: st.backward, flex_wrap: st.flex_wrap, justify_content: st.justify_content, align_content: st.align_content, align_items: st.align_items, justify_items: st.justify_items, gap_x: st.gap_x, gap_y: st.gap_y,
+        cols: st.cols.clone(), rows: st.rows.clone(), auto_cols: st.auto_cols.clone(), auto_rows: st.auto_rows.clone(), areas: st.areas.clone(), flow_col: st.flow_col, dense: st.dense }
+    let from = l.boxes[i].style
+    let sid = c.own(inner, from)
+    st.inner = .Root
+    st.columns = 0
+    st.column_w = 0.0
+    // Its width is that of its lines, not of the room it has.
+    if st.w.is_auto() && !item && !out && st.float == 0 && !st.inline { st.w = Len { kind: MAX_CONTENT } }
+    l.boxes[i].style = c.own_whole(st, from)
+    let k = l.boxes[i].first
+    l.boxes[i].first = NONE
+    l.boxes[i].last = NONE
+    let t = l.add(b, Bx { node: NONE, style: sid, kind: .Block, turned: c.pool[sid.to_u64()].inh.mode })
+    while k != NONE { let next = l.boxes[k.to_u64()].next; l.adopt(t, k); k = next }
+    let seen: Map<u32, u32> = Map.new()
+    l.lay_kids(mut c, t, mut seen)
+}
+priv fn Layout.lay_kids(mut l: Layout, mut c: Cascade, b: u32, mut seen: Map<u32, u32>) {
+    let k = l.boxes[b.to_u64()].first
+    while k != NONE {
+        let i = k.to_u64()
+        if l.boxes[i].kind != .Text && l.boxes[i].kind != .Break {
+            let was = l.boxes[i].style
+            let now = seen.lookup(was) ?? NONE
+            if now == NONE { now = c.own_whole(lying(c.pool[was.to_u64()]), was); seen.insert(was, now) }
+            l.boxes[i].real = was
+            l.boxes[i].style = now
+            let (w, h) = (l.boxes[i].nat_w, l.boxes[i].nat_h)
+            l.boxes[i].nat_w = h
+            l.boxes[i].nat_h = w
+            if l.boxes[i].ratio > 0.0 { l.boxes[i].ratio = 1.0 / l.boxes[i].ratio }
+            if l.boxes[i].kind != .Picture { l.lay_kids(mut c, k, mut seen) }
+        }
+        k = l.boxes[i].next
+    }
+}
+/// The turned box right inside `b`, or NONE.
+pub fn Layout.turned_in(l: Layout, b: u32) -> u32 {
+    let k = l.boxes[b.to_u64()].first
+    if k != NONE && l.boxes[k.to_u64()].turned != 0 { k } else { NONE }
+}
+/// Lays out the turned box in the room `w` by `h` of the box around it, and gives back how wide and high it stands.
+pub fn Layout.fill_turned(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32, t: u32, w: f32, h: f32) -> (f32, f32) {
+    let along = h
+    if is_open(along) {
+        // Lines without a given length run as long as they like, up to the height of the page.
+        let (lo, hi) = l.intrinsic(s, f, t)
+        along = least(most(lo, l.vh), hi)
+    }
+    l.boxes[t.to_u64()].done = false
+    l.put(s, f, t, along, w, along, w)
+    l.boxes[t.to_u64()].x = edges(l.boxes[b.to_u64()], 3)
+    l.boxes[t.to_u64()].y = edges(l.boxes[b.to_u64()], 0)
+    (l.boxes[t.to_u64()].h, l.boxes[t.to_u64()].w)
+}
+
+/// From the lying box `w` by `h` to the page, both from the corner of the box.
+pub fn upright_map(m: u8, w: f32, h: f32) -> [f64; 16] {
+    let q = m4_id()
+    q[0] = 0.0; q[5] = 0.0
+    match m {
+        2 => { q[1] = 1.0; q[4] = 1.0 }
+        4 => { q[1] = -1.0; q[4] = 1.0; q[13] = w.to_f64() }
+        _ => { q[1] = 1.0; q[4] = -1.0; q[12] = h.to_f64() }
+    }
+    q
+}
+/// The way back: from a box as it stands on the page to the same box lying at `x`, `y`.
+pub fn lying_map(m: u8, x: f32, y: f32, w: f32, h: f32) -> [f64; 16] {
+    let q = m4_id()
+    q[0] = 0.0; q[5] = 0.0
+    match m {
+        2 => { q[1] = 1.0; q[4] = 1.0; q[12] = x.to_f64(); q[13] = y.to_f64() }
+        4 => { q[1] = 1.0; q[4] = -1.0; q[12] = (x + w).to_f64(); q[13] = y.to_f64() }
+        _ => { q[1] = -1.0; q[4] = 1.0; q[12] = x.to_f64(); q[13] = (y + h).to_f64() }
+    }
+    q
+}
+/// A lying box as it stands: with its own style, and its sides back in their places.
+pub fn standing(c: Cascade, bx: Bx) -> Bx {
+    let m = c.pool[bx.style.to_u64()].inh.mode
+    let out = bx.clone()
+    out.style = bx.real
+    out.real = NONE
+    out.w = bx.h
+    out.h = bx.w
+    out.border = stand_up(m, bx.border)
+    out.padding = stand_up(m, bx.padding)
+    out.margin = stand_up(m, bx.margin)
+    out
+}
+
+/// In `vertical-lr` lines follow each other from the left, but their upper side is still the right one. What stands in a line changes sides here, once all is laid out.
+pub fn Layout.flip_lines(mut l: Layout, s: Vec<Style>, from: u64) {
+    for i in from..l.boxes.len() {
+        if !l.boxes[i].inline_ctx || l.boxes[i].lines.len() == 0 || s[l.boxes[i].style.to_u64()].inh.mode != 2 { continue }
+        for ln in l.boxes[i].lines.clone() {
+            let both = ln.y + ln.y + ln.h
+            for k in ln.from.to_u64()..ln.to.to_u64() {
+                let fr = l.boxes[i].frags[k]
+                let n = fr.box.to_u64()
+                if fr.kind == 0 || fr.kind == 3 { l.boxes[i].frags[k].both = both; continue }
+                if fr.kind == 2 {
+                    l.boxes[i].frags[k].y = both - fr.y - fr.h
+                    if fr.starts { l.boxes[n].y = both - l.boxes[n].y - l.boxes[n].h }
+                } else if fr.kind == 1 {
+                    let to = both - l.boxes[n].y - l.boxes[n].h
+                    l.boxes[i].frags[k].y += to - l.boxes[n].y
+                    l.boxes[n].y = to
+                }
+            }
+        }
+    }
+}
+/// Where letters stand in a vertical line: their middle is on the middle of the line. This is how far below the middle line of the letters the baseline lies.
+pub fn central(t: Inh, a: f32, d: f32) -> (f32, f32) {
+    if t.mode == 0 || t.mode > 2 || t.stand == 2 { return (a, d) }
+    let low = std.f32.floor((a + d) / 2.0)
+    (a + d - low, low)
+}
+
+test "sides lie down and stand up again" {
+    for m in 1u8..=4 { assert stand_up(m, lay_down(m, [1u8, 2, 3, 4])) == [1u8, 2, 3, 4] }
+    let q = m4_mul(upright_map(1, 30.0, 10.0), lying_map(1, 0.0, 0.0, 30.0, 10.0))
+    assert q == m4_id()
+    assert m4_mul(upright_map(4, 30.0, 10.0), lying_map(4, 0.0, 0.0, 30.0, 10.0)) == m4_id()
+}

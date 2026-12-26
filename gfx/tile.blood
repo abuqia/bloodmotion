@@ -1,0 +1,222 @@
+/// The last frame, band by band. Every tile remembers its steps, so that only tiles that changed are drawn again, and those only from the
+/// first step that differs: the pixels below a thing that moves are put aside once and fetched for every further frame.
+namespace kilat.gfx
+
+priv const TILE: i32 = 128
+/// Below this much work it is not worth to put pixels aside. A plain color costs one per pixel, and a tile has 8192 of them.
+priv const WORTH: u32 = 32768
+
+/// The steps that show in a tile. After each of them: the key of all until there, what they cost together, and between which steps of the plan
+/// the drawing can stop. Layers count as one step, and what lies below a step that hides the whole tile is left out.
+struct Trail { keys: Vec<u64>, costs: Vec<u32>, from: Vec<u32>, next: Vec<u32> }
+fn Trail.cost(t: Trail, n: u64) -> u32 { if n == 0 { 0 } else { t.costs[n - 1] } }
+/// The steps of the plan before which the drawing can stop when `n` steps of the tile are done: any of them, the first to the last.
+fn Trail.gap(t: Trail, n: u64, end: u32) -> Gap { Gap { lo: if n == 0 { 0 } else { t.next[n - 1] }, hi: if n < t.from.len() { t.from[n] } else { end } } }
+
+@derive(Copy, Eq)
+struct Gap { lo: u32, hi: u32 }
+fn Gap.with(a: Gap, b: Gap) -> Gap { Gap { lo: std.num.max(a.lo, b.lo), hi: std.num.min(a.hi, b.hi) } }
+
+/// Where the pixels come from that a region starts with.
+@derive(Copy, Eq)
+enum Base { Ground, Aside, Here }
+/// A region to draw: what it starts with, the step it goes on from, and the step before which its pixels are put aside.
+@derive(Copy)
+struct Todo { area: Area, base: Base, start: Gap, keep: Option<Gap> }
+/// Adds a tile, to the region on its left if both can be drawn in one go.
+fn join_todo(mut v: Vec<Todo>, t: Todo) {
+    if v.len() > 0 {
+        let i = v.len() - 1
+        let a = v[i]
+        let start = a.start.with(t.start)
+        let (both, fits): (Option<Gap>, bool) = match a.keep {
+            .None => (.None, t.keep is .None)
+            .Some(p) => if t.keep is .Some(q) { let g = p.with(q); (.Some(g), g.lo <= g.hi) } else { (.None, false) }
+        }
+        if a.area.x1 == t.area.x0 && a.base == t.base && start.lo <= start.hi && fits { v[i] = Todo { area: Area { x1: t.area.x1, ..a.area }, base: a.base, start, keep: both }; return }
+    }
+    v.push(t)
+}
+
+/// The pixels of one band, those it put aside, what it needs to draw them, and the regions it has to draw.
+struct Lane { px: Vec<u8>, aside: Vec<u8>, bench: Bench, todo: Vec<Todo> }
+fn Lane.draw(mut l: Lane, plan: Plan, s: Store, sheet: Sheet, ground: u32) {
+    let todo = std.mem.replace(mut l.todo, [])
+    if todo.len() == 0 { return }
+    let list = cmds_in(plan, 0, sheet.at)
+    let (px, aside) = (std.mem.replace(mut l.px, []), std.mem.replace(mut l.aside, []))
+    if aside.len() == 0 { for t in todo { if t.keep is .Some(_) { aside = Vec.zeroed_u8(px.len()); break } } }
+    let (d, kept) = (px.view_of_mut(), aside.view_of_mut())
+    for t in todo {
+        let r = t.area
+        l.bench.clip_id = 0
+        let at: u64 = 0
+        if t.base == .Ground {
+            at = first_seen(plan, list, 0, r)
+            let hidden = at < list.len() && plan.cmds[list[at].to_u64()].solid.covers(r)
+            if !hidden { for y in r.y0..r.y1 { flood(mut d, sheet.byte(r.x0, y), r.w(), ground) } }
+        } else {
+            if t.base == .Aside { for y in r.y0..r.y1 { copy_row(mut d, sheet.byte(r.x0, y), kept, sheet.byte(r.x0, y), r.w()) } }
+            at = place_in(list, t.start.lo)
+        }
+        if t.keep is .Some(g) {
+            let stop = place_in(list, g.lo)
+            if stop > at { paint_list(plan, s, list, at, stop, r, mut l.bench, mut d, sheet); at = stop }
+            for y in r.y0..r.y1 { copy_row(mut kept, sheet.byte(r.x0, y), d, sheet.byte(r.x0, y), r.w()) }
+        }
+        paint_list(plan, s, list, at, list.len(), r, mut l.bench, mut d, sheet)
+    }
+    l.px = move px
+    l.aside = move aside
+}
+/// The first of the listed steps that is not before `step`.
+fn place_in(list: [u32], step: u32) -> u64 { let i: u64 = 0; while i < list.len() && list[i] < step { i += 1 }; i }
+
+/// `aside` holds for each tile the key of the pixels put aside, 0 when there are none. `kept` says whether a tile shows the same as in the frame before.
+struct Last { view: Area, keys: Vec<u64>, trails: Vec<Trail>, aside: Vec<u64>, lanes: Vec<Lane>, kept: Vec<bool> }
+fn Last.new() -> Last { Last { view: NOWHERE, keys: [], trails: [], aside: [], lanes: [], kept: [] } }
+
+/// Draws the tiles that changed and copies the whole frame to `out`.
+fn Last.paint(mut l: Last, plan: Plan, s: Store, view: Area, ground: u32, mut out: Vec<u8>) needs { std.tasks.Tasks } {
+    l.changed(plan, view, ground)
+    let stride = view.w() * 4
+    std.tasks.par_for_chunks_mut(mut l.lanes, 1, |i: u64, mut lane: [Lane]| -> () { lane[0].draw(plan, s, Sheet { at: band_of(view, i), stride }, ground) })
+    let size = stride * view.h()
+    if out.len() != size {
+        out.clear()
+        out.resize_u8(size, 0)
+    }
+    let to = out.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut to, stride * BAND.to_u64(), |i: u64, mut d: [u8]| -> () { copy_row(mut d, 0, l.lanes[i].px, 0, d.len() / 4) })
+}
+
+/// Finds the regions to draw again and remembers the new keys.
+fn Last.changed(mut l: Last, plan: Plan, view: Area, ground: u32) {
+    let (across, down) = (tiles(view.w(), TILE), tiles(view.h(), BAND))
+    if l.view != view {
+        l.view = view
+        l.keys.clear()
+        l.trails.clear()
+        l.aside = Vec.filled<u64>(across * down, 0)
+        l.lanes.clear()
+        for j in 0..down { l.lanes.push(Lane { px: Vec.zeroed_u8(view.w() * band_of(view, j).h() * 4), aside: [], bench: Bench.new(), todo: [] }) }
+    }
+    let (keys, trails) = trails_of(plan, view, ground)
+    let end = plan.cmds.len().to_u32()
+    l.kept.clear()
+    for j in 0..down {
+        let row: Vec<Todo> = []
+        for i in 0..across {
+            let k = j * across + i
+            l.kept.push(k < l.keys.len() && l.keys[k] == keys[k])
+            if !l.kept[k] { join_todo(mut row, l.way(k, trails[k], tile_area(view, i, j), end)) }
+        }
+        l.lanes[j].todo = move row
+    }
+    l.keys = move keys
+    l.trails = move trails
+}
+/// How a tile gets from its last steps to `now` with the least work.
+fn Last.way(mut l: Last, k: u64, now: Trail, area: Area, end: u32) -> Todo {
+    let bare = Todo { area, base: .Ground, start: Gap { lo: 0, hi: end }, keep: .None }
+    if k >= l.trails.len() { l.aside[k] = 0; return bare }
+    // How many steps stay, and after how many the pixels were put aside.
+    let (same, had) = (0u64, 0u64)
+    let was = l.trails[k].keys.len()
+    while same < was && same < now.keys.len() && l.trails[k].keys[same] == now.keys[same] { same += 1 }
+    if l.aside[k] != 0 { for i in 0..now.keys.len() { if now.keys[i] == l.aside[k] { had = i + 1 } } }
+    let more = same > had && now.cost(same) - now.cost(had) >= WORTH
+    let keep: Option<Gap> = if more { .Some(now.gap(same, end)) } else { .None }
+    if more { l.aside[k] = now.keys[same - 1] }
+    // With all old steps still in place the pixels are right as they are.
+    if same > 0 && same == was { return Todo { area, base: .Here, start: now.gap(same, end), keep } }
+    if had == 0 { return Todo { keep, ..bare } }
+    Todo { area, base: .Aside, start: now.gap(had, end), keep }
+}
+fn tiles(size: u64, tile: i32) -> u64 { (size + tile.to_u64() - 1) / tile.to_u64() }
+fn tile_area(view: Area, i: u64, j: u64) -> Area {
+    let x = view.x0 + i.to_i32() * TILE
+    let y = view.y0 + j.to_i32() * BAND
+    Area { x0: x, y0: y, x1: std.num.min(view.x1, x + TILE), y1: std.num.min(view.y1, y + BAND) }
+}
+
+/// What a step costs per pixel, next to filling with a plain color.
+fn Cmd.weight(c: Cmd) -> u32 {
+    if c.form is .Pop { return 0 }
+    if c.form is .Push { .. } { return 6 }
+    if !(c.ink is .Solid { .. }) { return 8 }
+    match c.form { .Whole => 1, .Box { .. } => 1, .Stamps { .. } => 2, _ => 4 }
+}
+/// A key per tile over the steps that show in it, and these steps.
+fn trails_of(plan: Plan, view: Area, ground: u32) -> (Vec<u64>, Vec<Trail>) {
+    let across = tiles(view.w(), TILE)
+    let down = tiles(view.h(), BAND)
+    let bare = mix(13, ground.to_u64())
+    let keys: Vec<u64> = Vec.filled<u64>(across * down, bare)
+    let costs: Vec<u32> = Vec.filled<u32>(across * down, 0)
+    let begin: Vec<u32> = Vec.filled<u32>(across * down, 0)
+    let trails: Vec<Trail> = []
+    for k in 0..across * down { trails.push(Trail { keys: [], costs: [], from: [], next: [] }) }
+    for n in 0..plan.cmds.len() {
+        let c = plan.cmds[n]
+        let a = c.area.meet(view)
+        if a.empty() { continue }
+        let weight = c.weight()
+        let layer = c.form is .Push { .. }
+        for j in (a.y0 / BAND).to_u64()..((a.y1 - 1) / BAND + 1).to_u64() {
+            for i in (a.x0 / TILE).to_u64()..((a.x1 - 1) / TILE + 1).to_u64() {
+                let t = tile_area(view, i, j)
+                let k = j * across + i
+                let part = a.meet(t)
+                let hides = c.depth == 0 && c.solid.covers(t)
+                if hides { trails[k].keys.clear(); trails[k].costs.clear(); trails[k].from.clear(); trails[k].next.clear(); costs[k] = 0 }
+                keys[k] = mix(mix_area(if hides { 0 } else { keys[k] }, part), c.key)
+                costs[k] += weight * (part.w() * part.h()).to_u32()
+                if c.depth > 0 { continue }
+                if layer { begin[k] = n.to_u32(); continue }
+                trails[k].keys.push(keys[k])
+                trails[k].costs.push(costs[k])
+                trails[k].from.push(if c.form is .Pop { begin[k] } else { n.to_u32() })
+                trails[k].next.push(n.to_u32() + 1)
+            }
+        }
+    }
+    (move keys, move trails)
+}
+
+fn tint(red: f32, a: f32) -> Paint { .Solid { color: Color { r: red, g: 0.4, b: 0.7, a } } }
+fn lean(at: [f32], i: u64) -> kilat.geom.Mat { kilat.geom.Mat { a: 1.0, b: at[i] * 0.001, c: 0.0 - at[i] * 0.001, d: 1.0, e: at[i], f: 20.0 * i.to_f32() } }
+/// A page of seven steps that stand where `at` says, some with a layer or a clip around them.
+fn stacked(at: [f32]) -> Scene {
+    let stops: Vec<Stop> = [Stop { at: 0.0, color: Color { r: 0.9, g: 0.2, b: 0.1, a: 1.0 } }, Stop { at: 1.0, color: Color { r: 0.1, g: 0.3, b: 0.8, a: 1.0 } }]
+    let whole = RRect { x: 0.0, y: 0.0, w: 420.0, h: 260.0 }
+    let box = RRect { x: 0.0, y: 0.0, w: 230.0, h: 90.0 }
+    Scene { ops: [
+        .Box { rect: whole, mat: kilat.geom.Mat {}, paint: .Linear { x0: at[0], y0: 0.0, x1: 420.0, y1: 260.0, stops, spread: .Pad, premul: true, mat: kilat.geom.Mat {} } },
+        .Box { rect: box, mat: lean(at, 1), paint: tint(0.1, 1.0) },
+        .Push { layer: Layer { opacity: 0.6 } }, .Box { rect: box, mat: lean(at, 2), paint: tint(0.8, 1.0) }, .Box { rect: box, mat: lean(at, 3), paint: tint(0.5, 0.5) }, .Pop,
+        .Shadow { rect: box, hole: box, sigma: 6.0, inset: false, color: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.5 }, mat: lean(at, 4) },
+        .ClipBox { rect: RRect { x: 30.0, y: 30.0, w: 300.0, h: 200.0 }, mat: kilat.geom.Mat {} }, .Box { rect: box, mat: lean(at, 5), paint: tint(0.9, 0.8) }, .Pop,
+        .Box { rect: RRect { x: 0.0, y: 0.0, w: 60.0, h: 60.0 }, mat: lean(at, 6), paint: tint(0.2, 0.7) },
+    ] }
+}
+test "a tile that goes on from the steps that stayed has the pixels of one drawn from nothing" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let r = Raster.new()
+        let at: Vec<f32> = [0.0, 30.0, 90.0, 60.0, 150.0, 10.0, 0.0]
+        let (goes_on, bare): (Vec<u8>, Vec<u8>) = ([], [])
+        let (seed, used) = (12345u64, 0u64)
+        for n in 0..120u64 {
+            // Mostly the upper steps move, now and then one far below or nothing at all.
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let i = if seed / 65536 % 4 == 0 { seed / 1048576 % 7 } else { 4 + seed / 1048576 % 3 }
+            if n % 9 > 0 { at[i] = (seed / 4096 % 300).to_f32() }
+            r.render(stacked(at), 420, 260, Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, mut goes_on)
+            let fresh = Raster.new()
+            fresh.render(stacked(at), 420, 260, Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, mut bare)
+            assert goes_on == bare
+            for k in r.last.aside { if k != 0 { used += 1 } }
+        }
+        assert used > 200
+    }
+}

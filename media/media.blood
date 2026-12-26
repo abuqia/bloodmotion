@@ -1,0 +1,244 @@
+namespace kilat.media
+
+pub extern service Pipe {
+    fn popen(@ptr cmd: [u8], @ptr mode: [u8]) -> i64 = "popen"
+    fn pclose(file: i64) -> i32 = "pclose"
+    fn fileno(file: i64) -> i32 = "fileno"
+    fn read(fd: i32, mut buf: [u8]) -> i64 = "read"
+    fn write(fd: i32, buf: [u8]) -> i64 = "write"
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl"
+    fn usleep(us: u32) -> i32 = "usleep"
+    fn clock() -> i64 = "clock"
+}
+/// The processor time this process has used, in millionths of a second.
+pub fn spent() -> i64 needs { Pipe } { Pipe.clock() }
+/// Waits a thousandth of a second.
+pub fn blink() needs { Pipe } { let _ = Pipe.usleep(1000) }
+
+priv fn c_text(s: str) -> Vec<u8> { let v: Vec<u8> = []; for i in 0..s.len() { v.push(s.byte(i)) }; v.push(0); v }
+/// A word for the shell that stands for itself.
+pub fn quoted(s: str) -> str { let t = s.replace("'", "'\\''"); "'$t'" }
+
+/// One end of a running command.
+pub struct Stream { file: i64, fd: i32 }
+pub fn Stream.open(cmd: str, mode: str) -> Option<Stream> needs { Pipe } {
+    let file = Pipe.popen(c_text(cmd), c_text(mode))
+    if file == 0 { return .None }
+    let fd = Pipe.fileno(file)
+    let _ = Pipe.fcntl(fd, 1031, 1048576)
+    .Some(Stream { file, fd })
+}
+/// Fills the buffer, or says that the command had less to give.
+pub fn Stream.fill(s: Stream, mut buf: [u8]) -> bool needs { Pipe } {
+    let at: u64 = 0
+    while at < buf.len() {
+        let n = Pipe.read(s.fd, mut buf[at..])
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+pub fn Stream.put(s: Stream, buf: [u8]) -> bool needs { Pipe } {
+    let at: u64 = 0
+    while at < buf.len() {
+        let n = Pipe.write(s.fd, buf[at..buf.len()])
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+pub fn Stream.close(s: Stream) -> i32 needs { Pipe } { Pipe.pclose(s.file) }
+/// Reads up to a mark and gives what stood before it. What came after the mark is lost.
+pub fn Stream.until(s: Stream, mark: str) -> Option<str> needs { Pipe } {
+    let all: Vec<u8> = []
+    let part: Vec<u8> = Vec.filled<u8>(65536, 0)
+    while true {
+        let n = Pipe.read(s.fd, mut part)
+        if n <= 0 { return .None }
+        for i in 0..n.to_u64() { all.push(part[i]) }
+        let text = std.text.from_utf8(all.clone()) ?? ""
+        if (try std.text.rfind(text, mark)).ok() is .Some(at) { return .Some(text[0..at].clone()) }
+    }
+    .None
+}
+/// Everything a stream still gives, and how its command ended.
+pub fn Stream.rest(s: Stream) -> (Vec<u8>, i32) needs { Pipe } {
+    let all: Vec<u8> = []
+    let part: Vec<u8> = Vec.filled<u8>(1048576, 0)
+    while true {
+        let n = Pipe.read(s.fd, mut part)
+        if n <= 0 { break }
+        let at = all.len()
+        all.resize_u8(at + n.to_u64(), 0)
+        let to = all.view_of_mut()
+        let _ = std.slice.copy_bytes(mut to[at..], part[0..n.to_u64()])
+    }
+    (all, s.close())
+}
+/// A time as ffmpeg reads it. An exponent, as in 3.3e-5, makes it give up.
+pub fn plain(v: f64) -> str {
+    let n = std.f64.floor(std.f64.abs(v) * 1000000000.0 + 0.5).to_u64()
+    let rest = "${n % 1000000000}"
+    while rest.len() < 9 { rest = "0$rest" }
+    "${if v < 0.0 && n > 0 { "-" } else { "" }}${n / 1000000000}.$rest"
+}
+/// Everything a command prints.
+pub fn output(cmd: str) -> str needs { Pipe } {
+    let .Some(s) = Stream.open(cmd, "r") else { return "" }
+    let (all, _) = s.rest()
+    std.text.from_utf8(all) ?? ""
+}
+
+/// A video file, read at a steady picture rate from `start` seconds on.
+pub struct Clip {
+    path: str
+    pub w: u32
+    pub h: u32
+    pub seconds: f64
+    pub alpha: bool
+    codec: str
+    pub matrix: str
+    rate: f64
+    lead: f64
+    /// Where the file's own clock stands when a browser starts it at zero.
+    shift: f64
+    fps: f64
+    start: f64
+    stream: Option<Stream>
+    /// Number of the picture the stream gives next, and of the one held.
+    next: i64
+    pub held: i64
+    pub px: Vec<u8>
+    spare: Vec<u8>
+    ended: bool
+    /// `px` holds planes, brightness first, then the two halved ones for color. `full` when black is 0 and white 255.
+    pub planes: bool
+    pub full: bool
+    /// Many programs share the cores, so this one's decoder keeps to a single thread. That takes a third less processor time.
+    pub crowded: bool = false
+    /// When its key frames are shown, as far as that is known.
+    keys: Keys
+}
+/// Decoding can only begin at a key frame.
+priv enum Keys { Unknown, Every, At { times: Vec<f64> } }
+priv fn keys_in(t: str) -> Keys {
+    let v = value(t, "keys")
+    if v == "" { return .Unknown }
+    if v == "all" { return .Every }
+    let times: Vec<f64> = []
+    for x in v.split(" ") { times.push(real(x)) }
+    .At { times }
+}
+/// The last key frame at or before second `at` of the file. Where nothing is known of them, one comes along every few seconds.
+priv fn Clip.key_before(c: Clip, at: f64) -> f64 {
+    match c.keys {
+        .Unknown => std.f64.max(0.0, at - 4.0)
+        .Every => at
+        .At { times } => { let last = 0.0f64; for x in times { if x > at + 0.001 { break }; last = x }; last }
+    }
+}
+
+priv fn value(text: str, key: str) -> str { for l in text.split("\n") { if l.starts_with(key) && l.len() > key.len() && l[key.len()..key.len() + 1] == "=" { return l[key.len() + 1..l.len()].trim().clone() } }; "" }
+priv fn last_value(text: str, key: str) -> str { let v: str = ""; for l in text.split("\n") { if l.starts_with("$key=") { v = l[key.len() + 1..l.len()].trim().clone() } }; v }
+pub fn has(s: str, part: str) -> bool { s.replace(part, "") != s }
+priv fn real(s: str) -> f64 { std.num.parse_f64(s) ?? 0.0 }
+priv fn ratio(s: str) -> f64 { let p: Vec<f64> = []; for x in s.split("/") { p.push(real(x)) }; if p.len() == 2 && p[1] > 0.0 { p[0] / p[1] } else if p.len() == 1 { p[0] } else { 0.0 } }
+
+/// What is asked about a video file.
+pub const ASKED: str = "stream=codec_name,width,height,pix_fmt,color_space,color_range,avg_frame_rate,start_time,duration,sample_aspect_ratio:stream_side_data=rotation:stream_tags=alpha_mode:format=duration,start_time,format_name"
+/// Asks what a video file holds. `Clip.told` reads the answer, so that several can be asked at once.
+pub fn Clip.ask(path: str) -> Option<Stream> needs { Pipe } {
+    Stream.open("ffprobe -v error -select_streams v:0 -show_entries $ASKED -of default=noprint_wrappers=1 ${quoted(path)} 2>/dev/null", "r")
+}
+pub fn Clip.told(s: Stream) -> str needs { Pipe } { let (all, _) = s.rest(); std.text.from_utf8(all) ?? "" }
+pub fn Clip.open(path: str, t: str) -> Option<Clip> {
+    let (w, h) = (real(value(t, "width")).to_u32(), real(value(t, "height")).to_u32())
+    if w == 0 || h == 0 { return .None }
+    let r = value(t, "sample_aspect_ratio").replace(":", "/")
+    let sar = ratio(r)
+    if sar > 0.0 && sar != 1.0 { w = (w.to_f64() * sar / 2.0).to_u32() * 2 }
+    // Phones film upright by laying the picture on its side, and ffmpeg stands it up again.
+    let lies = std.f64.abs(std.f64.floor(real(value(t, "rotation")) / 90.0 + 0.5)) % 2.0 == 1.0
+    if lies { let o = w; w = h; h = o }
+    let pix = value(t, "pix_fmt")
+    let matrix = value(t, "color_space")
+    let codec = value(t, "codec_name")
+    if matrix == "" || matrix == "unknown" { matrix = if h >= 720 { "bt709" } else { "smpte170m" } }
+    let alpha = value(t, "TAG:alpha_mode") == "1" || pix.starts_with("yuva") || pix.starts_with("rgba") || pix.starts_with("argb") || pix.starts_with("bgra") || pix.starts_with("gbrap")
+    // The usual kind is taken as it is, without ffmpeg turning it into colors: that costs more than the decoding.
+    let usual = (pix == "yuv420p" || pix == "yuvj420p") && !alpha && w % 2 == 0 && h % 2 == 0
+    let planes = usual && match matrix { "bt709" => true, "bt470bg" => true, "smpte170m" => true, "fcc" => true, "smpte240m" => true, "bt2020nc" => true, "bt2020c" => true, _ => false }
+    let full = pix == "yuvj420p" || value(t, "color_range") == "pc"
+    let first = real(last_value(t, "start_time"))
+    let kind = value(t, "format_name")
+    let webm = has(kind, "webm")
+    let shift = if webm { first } else if has(kind, "mp4") { std.f64.max(0.0, first) } else { 0.0 }
+    .Some(Clip { path: path.clone(), w, h, seconds: real(value(t, "duration")), alpha, codec, matrix, rate: ratio(value(t, "avg_frame_rate")), lead: std.f64.max(0.0, real(value(t, "start_time")) - first) + shift, shift, fps: 30.0, start: 0.0, stream: .None, next: 0, held: -1, px: [], spare: [], ended: false, planes, full, keys: keys_in(t) })
+}
+pub fn Clip.close(mut c: Clip) needs { Pipe } { if c.stream is .Some(s) { let _ = s.close() }; c.stream = .None }
+
+/// Bytes of one picture as it comes.
+priv fn Clip.size(c: Clip) -> u64 { let n = c.w.to_u64() * c.h.to_u64(); if c.planes { n * 3 / 2 } else { n * 4 } }
+priv fn Clip.begin(mut c: Clip, first: i64) needs { Pipe } {
+    c.close()
+    let at = c.start + first.to_f64() / c.fps
+    let decoder = if c.alpha && c.codec == "vp9" { "-c:v libvpx-vp9 " } else if c.alpha && c.codec == "vp8" { "-c:v libvpx " } else { "" }
+    let grid = if c.rate > 0.0 { "tpad=stop_mode=clone:stop=1,settb=AVTB,setpts='if(isnan(FR),PTS,(${c.lead}+round((PTS*TB+$at-${c.lead})*FR)/FR-$at)/TB)'," } else { "" }
+    // The conversion ffmpeg picks by itself is the one HyperFrames gets when it keeps pictures as PNG.
+    let size = if c.planes { "scale=${c.w}:${c.h},format=${if c.full { "yuvj420p" } else { "yuv420p" }}" }
+        else if c.alpha { "setparams=colorspace=${c.matrix},scale=${c.w}:${c.h}:flags=bicubic+accurate_rnd+full_chroma_int,format=rgba" }
+        else { "setparams=colorspace=${c.matrix},scale=${c.w}:${c.h},format=rgb24,format=rgba" }
+    let filters = "${grid}settb=intb/2,setpts='PTS-lte(TB,0.001)',fps=${c.fps}:start_time=0:round=up,$size"
+    let few = if c.crowded { "-threads 1 -filter_threads 1 " } else { "" }
+    c.stream = Stream.open("ffmpeg -v error -nostdin $few-noaccurate_seek -ss ${plain(at - c.shift)} ${decoder}-i ${quoted(c.path)} -an -sn -vf \"$filters\" -f rawvideo - 2>/dev/null", "r")
+    c.next = first
+    c.ended = false
+}
+/// Microseconds a decoder may need before it gives the picture at second `at` of the file: a program has to start and go through everything since the last key frame. A guess that is right within a factor.
+pub fn Clip.lead(c: Clip, at: f64) -> f64 { START_US + (at - c.key_before(at)) * std.num.max(1.0, c.rate) * c.picture_us() }
+priv const START_US: f64 = 60000.0
+priv fn Clip.picture_us(c: Clip) -> f64 { c.w.to_f64() * c.h.to_f64() * 0.015 }
+/// Whether picture `k` needs another decoder: there is none, it has gone past, or beginning at a later key frame is shorter than reading on.
+priv fn Clip.away(c: Clip, k: i64) -> bool {
+    if c.stream is .None || k < c.next { return true }
+    if c.keys is .Unknown { return k > c.next + 60 }
+    let key = (c.key_before(c.start + k.to_f64() / c.fps) - c.start) * c.fps
+    (key - c.next.to_f64()) * c.picture_us() * std.num.max(1.0, c.rate) / c.fps > START_US
+}
+/// Sees to it that picture `k`, counted at `fps` from `start`, is on its way, without waiting for it.
+pub fn Clip.ready(mut c: Clip, start: f64, fps: f64, k: i64) needs { Pipe } {
+    if start != c.start || fps != c.fps { c.close(); c.start = start; c.fps = fps; c.held = -1; c.ended = false }
+    // Past the end the last picture stays.
+    if k == c.held || (c.ended && k > c.held && c.held >= 0) { return }
+    if c.away(k) { c.begin(k) }
+}
+/// Holds picture `k`. Past the end the last picture stays. Says whether the picture changed.
+pub fn Clip.show(mut c: Clip, start: f64, fps: f64, k: i64) -> bool needs { Pipe } {
+    let was = if start != c.start || fps != c.fps { -1i64 } else { c.held }
+    if k == was { return false }
+    let size = c.size()
+    if c.px.len() != size { c.px = Vec.filled<u8>(size, 0) }
+    c.ready(start, fps, k)
+    c.read_to(k)
+    // A jump past the last picture gives nothing: read it from a little before the end.
+    if c.held < 0 && c.ended && c.seconds > 0.0 && k > 0 {
+        let last = std.f64.floor((c.seconds - c.start) * c.fps).to_i64() - 2
+        if last >= 0 && last < k { c.begin(last); c.read_to(k) }
+    }
+    c.held != was
+}
+/// Reads on until picture `k` is held, or the last one.
+priv fn Clip.read_to(mut c: Clip, k: i64) needs { Pipe } {
+    while c.next <= k && !c.ended {
+        let .Some(s) = c.stream else { return }
+        let part: Vec<u8> = if c.spare.len() == c.size() { std.mem.replace(mut c.spare, []) } else { Vec.zeroed_u8(c.size()) }
+        let whole = s.fill(mut part)
+        // The picture before gives its room to the next one.
+        if whole { c.spare = std.mem.replace(mut c.px, move part); c.held = c.next; c.next += 1 } else { c.spare = move part; c.ended = true }
+    }
+}
+
+test "times go to ffmpeg without an exponent" {
+    assert plain(-0.000033333) == "-0.000033333" && plain(0.0000005) == "0.000000500" && plain(1.5) == "1.500000000"
+    assert plain(-0.0) == "0.000000000" && plain(3723.0999999999) == "3723.100000000"
+}

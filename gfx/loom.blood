@@ -1,0 +1,587 @@
+/// Runs a filter graph. Steps that look at one pixel at a time run together, a row after the other, so that nothing as large as the picture is
+/// written between them. A blur needs a whole picture: what goes into it is finished first.
+namespace kilat.gfx
+
+/// Where the pixels of a strand come from. `a`, `b` and the like are places of other strands.
+enum Yarn {
+    /// A finished picture, of which `own` is the part that counts, already moved. Of a shift by parts of a pixel only the edges are left.
+    Held { from: Shelf, own: Area, x: Behind, y: Behind }
+    /// The finished alpha `Loom.films[i]`, moved the same way.
+    Film { i: u64, own: Area, x: Behind, y: Behind }
+    /// The alpha `Loom.films[i]` in one color, moved by whole pixels and the shares of `slide_of`.
+    Shade { i: u64, dx: i32, dy: i32, share: [u32; 4], color: u32 }
+    Flood { color: u32 }
+    /// `Loom.noises[i]`
+    Noise { i: u64 }
+    /// Another strand, cut or with other color steps to come.
+    Same { a: u64 }
+    /// Color steps. `all` when they color empty pixels as well.
+    Toned { a: u64, tail: Vec<Tone>, all: bool }
+    Table { a: u64, lut: Vec<u8> }
+    /// `a` onto `b` in one of the modes Skia mixes in floats, or in bytes.
+    Mixed { a: u64, b: u64, how: Blend }
+    Put { a: u64, b: u64, how: Blend }
+    /// k0 a b + k1 a + k2 b + k3
+    Sum { a: u64, b: u64, k: [f32; 4] }
+    /// One over the other, the first at the bottom.
+    Stack { parts: Vec<u64> }
+    /// `Loom.held[i]` with each pixel moved by two channels of a map.
+    Moved { i: u64, map: u64, sx: f32, sy: f32, cx: u32, cy: u32 }
+}
+/// A picture of this run, or one kept from an earlier one.
+@derive(Copy)
+enum Shelf { Mine { i: u64 }, Kept { slot: u64 } }
+
+/// The result of a step, not drawn yet. `at` is whole eights wide and its last `pad` columns are empty. `thin` when there is only alpha, which
+/// then takes one byte a pixel. `slow` when noise is in it. `tail` are color steps still to be done.
+struct Strand { yarn: Yarn, at: Area, pad: i32, linear: bool, thin: bool = false, slow: bool = false, tail: Vec<Tone> = [] }
+fn Strand.inner(s: Strand) -> Area { Area { x1: s.at.x1 - s.pad, ..s.at } }
+
+/// Noise and its space. `skein` holds what it needs for the columns from `x0` to `x1`.
+struct Cloud { n: Noise, m: kilat.geom.Mat, skein: Skein, x0: i32, x1: i32 }
+/// The columns of a row that hold anything, from the left edge of the picture.
+@derive(Copy, Eq)
+struct Pair { lo: i32, hi: i32 }
+
+struct Loom {
+    nodes: Vec<FilterNode>, own: kilat.geom.Mat, sx: f32, sy: f32, far: Area, wide: Area
+    /// For each node: the key of a result that does not depend on the content, whether that is worth keeping, and its strand.
+    keys: Vec<u64>, edge: Vec<bool>, of: Vec<u32>
+    /// The strands without color steps to come, for each node in sRGB and in linearRGB. The content and its alpha follow the nodes.
+    taken: Vec<u32>
+    strands: Vec<Strand>
+    /// For each strand the place of its alpha in `films`.
+    alphas: Vec<u32>
+    held: Vec<Surf>, spans: Vec<Vec<Pair>>, films: Vec<Film>, noises: Vec<Cloud>
+    /// Finishes every step at once. Tests compare both ways.
+    plain: bool
+}
+priv const UNLAID: u32 = 0xffffffff
+priv const STAYS: Behind = Behind { before: 0, after: 0, first: 1.0, last: 1.0 }
+
+/// Runs a filter and returns its last result in sRGB, cut to `want`. Color steps at the end may still wait.
+fn run_nodes(nodes: [FilterNode], move source: Surf, room: Room, want: Area, mut s: Store) -> Surf needs { std.tasks.Tasks } { run_loom(nodes, move source, room, want, false, mut s) }
+fn run_loom(nodes: [FilterNode], move source: Surf, room: Room, want: Area, plain: bool, mut s: Store) -> Surf needs { std.tasks.Tasks } {
+    if s.curves.len() == 0 { s.curves = curve_steps() }
+    let n = nodes.len()
+    let (rx, ry) = reach_of(nodes, room.sx, room.sy)
+    let far = want.grow(rx, ry)
+    // What does not look at the content (noise, and light on noise) is worked out over an area that changes seldom, to be kept.
+    let wide = far.coarse()
+    let keys = still_keys(nodes, room, wide, s.pics)
+    let edge: Vec<bool> = Vec.filled<bool>(n, false)
+    edge[n - 1] = true
+    let j = n
+    while j > 0 {
+        j -= 1
+        for i in nodes[j].inputs() { if i >= 0 && (keys[j] == 0 || (edge[j] && !nodes[j].op.heavy())) { edge[i.to_u64()] = true } }
+    }
+    let l = Loom {
+        nodes: nodes.to_vec(), own: room.own, sx: room.sx, sy: room.sy, far, wide
+        keys: move keys, edge: move edge, of: Vec.filled<u32>(n, UNLAID), taken: Vec.filled<u32>(n * 2 + 4, UNLAID)
+        strands: [], alphas: [], held: [], spans: [], films: [], noises: [], plain
+    }
+    let _ = l.hold(move source)
+    // The alpha of the content comes second.
+    let alpha = l.strands[0].clone()
+    alpha.thin = true
+    let _ = l.lay(move alpha)
+    let k = l.read((n - 1).to_i32(), false, mut s)
+    let at = l.strands[k].at
+    let to = if want.covers(at) { l.strands[k].inner() } else { want.meet(at) }
+    let tail = l.strands[k].tail.clone()
+    let r = l.root(k)
+    let out = if to.empty() { Surf.blank(NOWHERE, false) } else { l.given(r, to, looks_at(tail, EVERY), s) }
+    out.linear = false
+    out.tail = move tail
+    out
+}
+
+fn Loom.lay(mut l: Loom, move t: Strand) -> u64 {
+    l.strands.push(move t)
+    l.alphas.push(UNLAID)
+    l.strands.len() - 1
+}
+/// Lays a strand of which `inner` counts.
+fn Loom.over(mut l: Loom, move yarn: Yarn, inner: Area, linear: bool, thin: bool, slow: bool) -> u64 {
+    if inner.empty() { return l.void(linear) }
+    let at = eights(inner)
+    l.lay(Strand { yarn: move yarn, at, pad: at.x1 - inner.x1, linear, thin, slow })
+}
+/// Lays a strand with nothing in it.
+fn Loom.void(mut l: Loom, linear: bool) -> u64 { l.lay(Strand { yarn: .Flood { color: 0 }, at: NOWHERE, pad: 0, linear }) }
+/// Keeps a finished picture and lays the strand that reads it.
+fn Loom.hold(mut l: Loom, move p: Surf) -> u64 {
+    let p = move p
+    let (at, pad, linear) = (p.at, p.pad, p.linear)
+    let tail = std.mem.replace(mut p.tail, [])
+    l.spans.push(p.rows())
+    l.held.push(move p)
+    let i = l.held.len() - 1
+    l.lay(Strand { yarn: .Held { from: .Mine { i }, own: Area { x1: at.x1 - pad, ..at }, x: STAYS, y: STAYS }, at, pad, linear, tail: move tail })
+}
+fn Loom.hold_film(mut l: Loom, move f: Film, linear: bool) -> u64 {
+    let own = f.at
+    let at = eights(own)
+    l.films.push(move f)
+    let i = l.films.len() - 1
+    l.lay(Strand { yarn: .Film { i, own, x: STAYS, y: STAYS }, at, pad: at.x1 - own.x1, linear, thin: true })
+}
+/// The strand whose pixels another one shows as they are.
+fn Loom.root(l: Loom, k: u64) -> u64 {
+    let r = k
+    while true {
+        let next = r
+        if l.strands[r].yarn is .Same { a } { if l.strands[a].at == l.strands[r].at && l.strands[a].pad == l.strands[r].pad { next = a } }
+        if next == r { return r }
+        r = next
+    }
+    r
+}
+/// The columns of each row that hold anything, in whole eights.
+fn Surf.rows(s: Surf) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    let wide = s.at.w() * 4
+    if s.at.empty() { return out }
+    for y in 0..s.at.h() {
+        let (lo, hi) = (y * wide, (y + 1) * wide)
+        while lo < hi && std.simd.u32x8.reduce_max(std.simd.u32x8.load(s.px, lo)) == 0 { lo += 32 }
+        while hi > lo && std.simd.u32x8.reduce_max(std.simd.u32x8.load(s.px, hi - 32)) == 0 { hi -= 32 }
+        out.push(Pair { lo: ((lo - y * wide) / 4).to_i32(), hi: ((hi - y * wide) / 4).to_i32() })
+    }
+    out
+}
+
+/// The strand of an input in a color space, with color steps that may still wait.
+fn Loom.read(mut l: Loom, i: i32, linear: bool, mut s: Store) -> u64 needs { std.tasks.Tasks } {
+    let k = if i == SOURCE { 0u64 } else if i == SOURCE_ALPHA { 1u64 } else { l.node(i.to_u64(), mut s) }
+    if l.strands[k].linear == linear { return k }
+    l.pour(k, if linear { .Linear } else { .Gamma }, linear)
+}
+/// Channels as a bit each: red, green, blue, alpha.
+priv const ALPHA: u32 = 8
+priv const EVERY: u32 = 15
+/// The channels that color steps read when `want` of them count afterwards. A color never goes without alpha, since pixels are kept multiplied by it.
+fn looks_at(tail: [Tone], want: u32) -> u32 {
+    let w = want
+    let i = tail.len()
+    while i > 0 {
+        i -= 1
+        if tail[i] is .Matrix { m } {
+            let read: u32 = ALPHA
+            for r in 0..4u64 { if (w >> r.to_u32()) & 1 == 1 { for k in 0..4u64 { if m[r * 5 + k] != 0.0 { read |= 1u32 << k.to_u32() } } } }
+            w = read
+        }
+    }
+    w | ALPHA
+}
+/// The strand with one more color step to come.
+fn Loom.pour(mut l: Loom, k: u64, move step: Tone, linear: bool) -> u64 {
+    let r = l.root(k)
+    let tail = l.strands[k].tail.clone()
+    tail.push(move step)
+    let (at, pad, thin, slow) = (l.strands[r].at, l.strands[r].pad, l.strands[r].thin, l.strands[r].slow)
+    l.lay(Strand { yarn: .Same { a: r }, at, pad, linear, thin, slow, tail: move tail })
+}
+/// The strand of an input with all its color steps done.
+fn Loom.take(mut l: Loom, i: i32, linear: bool, mut s: Store) -> u64 needs { std.tasks.Tasks } {
+    let n = l.nodes.len()
+    let place = (if i == SOURCE { n } else if i == SOURCE_ALPHA { n + 1 } else { i.to_u64() }) * 2 + (if linear { 1u64 } else { 0u64 })
+    if l.taken[place] != UNLAID { return l.taken[place].to_u64() }
+    let k = l.read(i, linear, mut s)
+    k = l.settled(k)
+    if i >= 0 && l.on_kept(k) {
+        // The color steps on a kept picture are kept as well.
+        let key = mix(l.keys[i.to_u64()], if linear { 31 } else { 32 })
+        k = l.keep(k, key, mut s)
+    }
+    l.taken[place] = k.to_u32()
+    k
+}
+fn Loom.settled(mut l: Loom, k: u64) -> u64 {
+    if l.strands[k].tail.len() == 0 { return k }
+    let r = l.root(k)
+    let tail = l.strands[k].tail.clone()
+    let linear = l.strands[k].linear
+    let (at, pad, thin, slow) = (l.strands[r].at, l.strands[r].pad, l.strands[r].thin, l.strands[r].slow)
+    // Black is black in every space.
+    if thin && spaces(tail) { return l.lay(Strand { yarn: .Same { a: r }, at, pad, linear, thin, slow }) }
+    l.lay(Strand { yarn: .Toned { a: r, tail: move tail, all: false }, at, pad, linear, slow })
+}
+fn spaces(tail: [Tone]) -> bool {
+    for t in tail { match t { .Linear => (), .Gamma => (), _ => { return false } } }
+    true
+}
+/// Does a strand change the colors of a picture from an earlier run?
+fn Loom.on_kept(l: Loom, k: u64) -> bool {
+    if l.strands[k].yarn is .Toned { a, .. } { if l.strands[a].yarn is .Held { from, .. } { return match from { .Kept { .. } => true, _ => false } } }
+    false
+}
+
+/// The strand of a node, cut to where the node may draw.
+fn Loom.node(mut l: Loom, i: u64, mut s: Store) -> u64 needs { std.tasks.Tasks } {
+    if l.of[i] != UNLAID { return l.of[i].to_u64() }
+    let still = l.keys[i] != 0 && l.edge[i] && l.nodes[i].op.heavy()
+    if still { if s.keep.find(l.keys[i]) is .Some(slot) { let k = l.kept(slot.to_u64(), s); l.of[i] = k.to_u32(); return k } }
+    let n = l.nodes[i].clone()
+    let all = if l.keys[i] != 0 { l.wide } else { l.far }
+    let bound = if n.crop.len() == 4 { all.meet(map_out(n.crop, l.own)) } else { all }
+    let k = l.step(n, i.to_i32(), bound, mut s)
+    let at = l.strands[k].at
+    if !bound.covers(at) {
+        let part = at.meet(bound)
+        if part.empty() { let linear = l.strands[k].linear; k = l.void(linear) } else {
+            l.strands[k].at = eights(part)
+            l.strands[k].pad = l.strands[k].at.x1 - part.x1
+        }
+    }
+    if still { let key = l.keys[i]; k = l.keep(k, key, mut s) }
+    if l.plain && !l.strands[k].at.empty() {
+        let r = l.root(k)
+        let own = l.strands[r].inner()
+        let want = looks_at(l.strands[k].tail, EVERY)
+        let p = l.finish(r, own, want, s)
+        p.linear = l.strands[k].linear
+        p.tail = l.strands[k].tail.clone()
+        k = l.hold(move p)
+    }
+    l.of[i] = k.to_u32()
+    k
+}
+/// Finishes a strand and keeps it for later frames, from the second time on that its key is asked for.
+fn Loom.keep(mut l: Loom, k: u64, key: u64, mut s: Store) -> u64 needs { std.tasks.Tasks } {
+    if s.keep.find(key) is .Some(slot) { return l.kept(slot.to_u64(), s) }
+    if l.strands[k].at.empty() || !s.keep.again(key) { return k }
+    let r = l.root(k)
+    let own = l.strands[r].inner()
+    let want = looks_at(l.strands[k].tail, EVERY)
+    let p = l.finish(r, own, want, s)
+    let pad = p.pad
+    let slot = s.keep.hold(key, move p).to_u64()
+    s.keep.slots[slot].linear = l.strands[k].linear
+    s.keep.slots[slot].pad = pad
+    s.keep.slots[slot].tail = l.strands[k].tail.clone()
+    l.kept(slot, s)
+}
+fn Loom.kept(mut l: Loom, slot: u64, s: Store) -> u64 {
+    let m = s.keep.slots[slot]
+    let at = Area { x0: m.x, y0: m.y, x1: m.x + m.w.to_i32(), y1: m.y + m.h.to_i32() }
+    l.lay(Strand { yarn: .Held { from: .Kept { slot }, own: Area { x1: at.x1 - m.pad, ..at }, x: STAYS, y: STAYS }, at, pad: m.pad, linear: m.linear, tail: m.tail.clone() })
+}
+
+fn Loom.step(mut l: Loom, n: FilterNode, at: i32, bound: Area, mut s: Store) -> u64 needs { std.tasks.Tasks } {
+    let (own, sx, sy) = (l.own, l.sx, l.sy)
+    match n.op {
+        .Matrix { m } => {
+            if m[19] <= 0.0 { let k = l.read(n.a, n.linear, mut s); return l.pour(k, .Matrix { m: m.clone() }, n.linear) }
+            let a = l.take(n.a, n.linear, mut s)
+            let (a, slow) = (l.root(a), l.strands[a].slow)
+            l.over(.Toned { a, tail: [.Matrix { m: m.clone() }], all: true }, bound, n.linear, false, slow)
+        }
+        .Table { lut } => {
+            if lut[768] == 0 { let k = l.read(n.a, n.linear, mut s); return l.pour(k, .Table { lut: lut.clone() }, n.linear) }
+            let a = l.take(n.a, n.linear, mut s)
+            let (a, slow) = (l.root(a), l.strands[a].slow)
+            l.over(.Table { a, lut: lut.clone() }, bound, n.linear, false, slow)
+        }
+        .Offset { dx, dy } => {
+            // Seen in Chrome where the shifted picture is combined with another one, as in an edge cut out of a shape.
+            let mixed = false
+            for later in l.nodes { match later.op { .Mix { .. } => { if later.a == at || later.b == at { mixed = true } }, _ => () } }
+            let a = l.read(n.a, n.linear, mut s)
+            if mixed { l.shift(a, short_step(dx * own.a), short_step(dy * own.d), s) } else { l.shift(a, dx * own.a, dy * own.d, s) }
+        }
+        .Flood { color } => l.over(.Flood { color: premul(color) }, bound, false, false, false)
+        .Turbulence { fx, fy, octaves, seed, fractal, stitch } => {
+            let size: (f32, f32) = if stitch && n.crop.len() == 4 { (n.crop[2], n.crop[3]) } else { (0.0f32, 0.0f32) }
+            l.noises.push(Cloud { n: Noise.new(fx, fy, octaves, seed, fractal, size.0, size.1), m: own, skein: Skein.none(), x0: 0, x1: 0 })
+            let i = l.noises.len() - 1
+            l.over(.Noise { i }, bound, n.linear, false, true)
+        }
+        .Mix { blend } => {
+            let a = l.take(n.a, n.linear, mut s)
+            let b = l.take(n.b, n.linear, mut s)
+            let (p, q) = (l.strands[a].at, l.strands[b].at)
+            // Of a stencil only what both cover is left, and of a hole only what is above.
+            let all = if blend == .SrcIn { p.meet(q) } else if blend == .SrcOut { p } else { p.join(q) }
+            let floats = blend == .Over || blend == .SrcIn || blend == .SrcOut || blend == .Screen
+            let thin = floats && l.strands[a].thin && l.strands[b].thin
+            let slow = l.strands[a].slow || l.strands[b].slow
+            let (a, b) = (l.root(a), l.root(b))
+            l.over(if floats { .Mixed { a, b, how: blend } } else { .Put { a, b, how: blend } }, all, n.linear, thin, slow)
+        }
+        .Arithmetic { k1, k2, k3, k4 } => {
+            let a = l.take(n.a, n.linear, mut s)
+            let b = l.take(n.b, n.linear, mut s)
+            let all = if k4 > 0.0 { bound } else { l.strands[a].at.join(l.strands[b].at) }
+            let slow = l.strands[a].slow || l.strands[b].slow
+            let (a, b) = (l.root(a), l.root(b))
+            l.over(.Sum { a, b, k: [k1, k2, k3, k4] }, all, n.linear, false, slow)
+        }
+        .Merge { more } => {
+            let parts: Vec<u64> = [l.take(n.a, n.linear, mut s), l.take(n.b, n.linear, mut s)]
+            for i in more { parts.push(l.take(i, n.linear, mut s)) }
+            let all = NOWHERE
+            for p in parts { all = all.join(l.strands[p].at) }
+            l.stack(parts, all, n.linear)
+        }
+        .DropShadow { dx, dy, sx: a, sy: b, color } => {
+            let k = l.take(n.a, n.linear, mut s)
+            let (x, y) = (dx * own.a, dy * own.d)
+            let ink = if n.linear { Color { r: to_linear(color.r), g: to_linear(color.g), b: to_linear(color.b), a: color.a } } else { color }
+            let alpha = l.film(k, s)
+            let f = l.films[alpha].blur(a * sx, b * sy, bound.shift(-floor_px(x), -floor_px(y)).grow(1, 1))
+            let on = l.strands[k].at
+            if f.at.empty() { return l.stack([k], on.meet(bound), n.linear) }
+            let (dx, dy, share) = slide_of(x, y)
+            let more = if share[0] == 65536 { 0 } else { 1 }
+            let from = f.at.shift(dx, dy)
+            l.films.push(move f)
+            let i = l.films.len() - 1
+            let below = l.over(.Shade { i, dx, dy, share, color: premul(ink) }, Area { x1: from.x1 + more, y1: from.y1 + more, ..from }, n.linear, false, false)
+            let to = l.strands[below].at.join(on).meet(bound)
+            l.stack([below, k], to, n.linear)
+        }
+        .Blur { sx: a, sy: b } => {
+            let k = l.take(n.a, n.linear, mut s)
+            if l.strands[k].thin {
+                let i = l.film(k, s)
+                let f = l.films[i].blur(a * sx, b * sy, bound)
+                return l.hold_film(move f, n.linear)
+            }
+            let i = l.whole(k, s)
+            let p = l.held[i].blur(a * sx, b * sy, bound)
+            l.hold(move p)
+        }
+        .Displace { scale, x, y } => {
+            let a = l.take(n.a, n.linear, mut s)
+            let b = l.take(n.b, n.linear, mut s)
+            let part = l.strands[a].at.grow(ceil_px(std.f32.abs(scale) * sx * 0.5), ceil_px(std.f32.abs(scale) * sy * 0.5)).meet(bound)
+            if part.empty() { return l.void(n.linear) }
+            let i = l.whole(a, s)
+            let map = l.root(b)
+            l.over(.Moved { i, map, sx: scale * own.a, sy: scale * own.d, cx: x, cy: y }, part, n.linear, false, true)
+        }
+        .Morph { rx, ry, dilate } => {
+            let k = l.take(n.a, n.linear, mut s)
+            let i = l.whole(k, s)
+            let p = l.held[i].morphed(floor_px(std.f32.min(rx * sx, 256.0) + 0.5), floor_px(std.f32.min(ry * sy, 256.0) + 0.5), dilate)
+            l.hold(move p)
+        }
+        .Convolve { w, h, k, bias, tx, ty, edge, keep } => {
+            let a = l.take(n.a, n.linear, mut s)
+            let i = l.whole(a, s)
+            let at = l.held[i].at
+            let part = if bias > 0.0 { bound } else { at.grow(w.to_i32(), h.to_i32()).meet(bound) }
+            let rim = if n.crop.len() == 4 { map_out(n.crop, own) } else { at }
+            let p = l.held[i].convolved(w.to_i32(), h.to_i32(), k, bias, tx, ty, edge, keep, rim, part)
+            l.hold(move p)
+        }
+        .Tile { x, y, w, h } => {
+            let a = l.take(n.a, n.linear, mut s)
+            let i = l.whole(a, s)
+            let p = l.held[i].tiled(map_out([x, y, w, h], own), bound)
+            l.hold(move p)
+        }
+        .Light { from, shine, depth, k, color } => {
+            let a = l.take(n.a, n.linear, mut s)
+            let i = l.whole(a, s)
+            let c = if n.linear { Color { r: near_byte(to_linear(color.r)), g: near_byte(to_linear(color.g)), b: near_byte(to_linear(color.b)), a: 1.0 } } else { color }
+            let z = (own.a + own.b + own.c + own.d) / 2.0
+            let p = l.held[i].lit(from.on(own, z), shine, depth * z, [c.r * k, c.g * k, c.b * k], bound)
+            l.hold(move p)
+        }
+        .Image { image, x, y, w, h } => {
+            if image.to_u64() >= s.pics.len() { return l.void(false) }
+            let from = s.pics[image.to_u64()].area()
+            let op: Op = .Picture { image, sx: 0.0, sy: 0.0, sw: from.x1.to_f32(), sh: from.y1.to_f32(), to: RRect { x, y, w, h }, smooth: true, alpha: 1.0, mat: own, blend: .Over }
+            let plan = plan_ops([move op], bound, Lens.none(), 0, mut s)
+            let at = eights(plan.used(0))
+            let p = Surf { at, px: paint_all(plan, s, at, FRONT, 0), linear: false }
+            l.hold(move p)
+        }
+    }
+}
+/// Strands one over the other, inside `to`.
+fn Loom.stack(mut l: Loom, parts: [u64], to: Area, linear: bool) -> u64 {
+    let slow = false
+    let all: Vec<u64> = []
+    for p in parts { if l.strands[p].slow { slow = true }; all.push(l.root(p)) }
+    l.over(.Stack { parts: move all }, to, linear, false, slow)
+}
+/// A strand moved by the nearest whole pixels. Of the edges it leaves behind, Skia still draws the part of a pixel the true distance covers.
+fn Loom.shift(mut l: Loom, k: u64, dx: f32, dy: f32, s: Store) -> u64 needs { std.tasks.Tasks } {
+    let (ix, iy) = (floor_px(dx + 0.5), floor_px(dy + 0.5))
+    let (fx, fy) = (dx - ix.to_f32(), dy - iy.to_f32())
+    let whole = std.f32.abs(fx) < 0.002 && std.f32.abs(fy) < 0.002
+    let linear = l.strands[k].linear
+    if l.strands[k].at.empty() { return l.void(linear) }
+    // Parts of a pixel fade the edges of the picture as it is, with its color steps done.
+    let from = if whole { k } else { l.settled(k) }
+    let r = l.root(from)
+    let flood = match l.strands[r].yarn { .Flood { .. } => whole, _ => false }
+    if !flood && !l.still(r) {
+        if l.strands[r].thin {
+            let i = l.film(r, s)
+            let (at, pad) = (l.strands[r].at, l.strands[r].pad)
+            r = l.lay(Strand { yarn: .Film { i, own: Area { x1: at.x1 - pad, ..at }, x: STAYS, y: STAYS }, at, pad, linear, thin: true })
+        } else {
+            let own = l.strands[r].inner()
+            let p = l.finish(r, own, EVERY, s)
+            r = l.hold(move p)
+        }
+    }
+    let t = l.strands[r].clone()
+    t.linear = linear
+    t.tail = l.strands[from].tail.clone()
+    t.at = t.at.shift(ix, iy)
+    if flood { return l.lay(move t) }
+    let (x, y) = if whole { (STAYS, STAYS) } else { (Behind.of(dx, fx), Behind.of(dy, fy)) }
+    let own = t.inner()
+    match t.yarn {
+        .Held { from, .. } => { t.yarn = .Held { from, own, x, y } }
+        .Film { i, .. } => { t.yarn = .Film { i, own, x, y } }
+        _ => ()
+    }
+    if !whole {
+        let all = Area { x0: own.x0 - x.before, y0: own.y0 - y.before, x1: own.x1 + x.after, y1: own.y1 + y.after }
+        t.at = eights(all)
+        t.pad = t.at.x1 - all.x1
+    }
+    l.lay(move t)
+}
+/// Is a strand a finished picture as a whole, not cut and without edges of its own?
+fn Loom.still(l: Loom, k: u64) -> bool {
+    let t = l.strands[k]
+    match t.yarn {
+        .Held { own, x, y, .. } => t.inner() == own && x == STAYS && y == STAYS
+        .Film { own, x, y, .. } => t.inner() == own && x == STAYS && y == STAYS
+        _ => false
+    }
+}
+/// The place in `held` of a strand's own picture, when it is finished as a whole and was not moved.
+fn Loom.mine(l: Loom, k: u64) -> Option<u64> {
+    if l.strands[k].thin || !l.still(k) { return .None }
+    if l.strands[k].yarn is .Held { from, .. } { if from is .Mine { i } { if l.held[i].at == l.strands[k].at { return .Some(i) } } }
+    .None
+}
+/// The place in `held` of the finished picture of a strand without color steps to come.
+fn Loom.whole(mut l: Loom, k: u64, s: Store) -> u64 needs { std.tasks.Tasks } {
+    let r = l.root(k)
+    if l.mine(r) is .Some(i) { return i }
+    let own = l.strands[r].inner()
+    let p = l.finish(r, own, EVERY, s)
+    p.linear = l.strands[k].linear
+    l.spans.push(p.rows())
+    l.held.push(move p)
+    let i = l.held.len() - 1
+    // From now on everyone reads the finished one.
+    if !l.strands[r].thin {
+        l.strands[r].yarn = .Held { from: .Mine { i }, own, x: STAYS, y: STAYS }
+        l.strands[r].slow = false
+    }
+    i
+}
+/// The place in `films` of the alpha of a strand without color steps to come. It covers `at`, empty columns and all.
+fn Loom.film(mut l: Loom, k: u64, s: Store) -> u64 needs { std.tasks.Tasks } {
+    let r = l.root(k)
+    if l.alphas[r] != UNLAID { return l.alphas[r].to_u64() }
+    let at = l.strands[r].at
+    if l.still(r) { if l.strands[r].yarn is .Film { i, .. } { if l.films[i].at == at { return i } } }
+    let from = r
+    if !l.strands[r].thin { if l.strands[r].yarn is .Held { .. } { let t = l.strands[r].clone(); t.thin = true; from = l.lay(move t) } }
+    if l.strands[from].slow { l.ready(from, at, ALPHA) }
+    let f = l.alpha(from, s)
+    l.films.push(move f)
+    let i = l.films.len() - 1
+    l.alphas[r] = i.to_u32()
+    i
+}
+
+/// The pixels of a strand over `to`, without the color steps to come. Those look at the channels `want`.
+fn Loom.finish(mut l: Loom, k: u64, to: Area, want: u32, s: Store) -> Surf needs { std.tasks.Tasks } {
+    if l.strands[k].slow { l.ready(k, eights(to), want) }
+    l.pixels(k, to, s)
+}
+/// The same for the last time, when a finished picture can go as it is.
+fn Loom.given(mut l: Loom, k: u64, to: Area, want: u32, s: Store) -> Surf needs { std.tasks.Tasks } {
+    if l.strands[k].inner() == to { if l.mine(k) is .Some(i) { return std.mem.replace(mut l.held[i], Surf.blank(NOWHERE, false)) } }
+    l.finish(k, to, want, s)
+}
+fn Loom.pixels(l: Loom, k: u64, to: Area, s: Store) -> Surf needs { std.tasks.Tasks } {
+    let out = Surf.blank(to, l.strands[k].linear)
+    if to.empty() { return out }
+    let (at, thin) = (out.at, l.strands[k].thin)
+    let wide = at.w()
+    let d = out.px.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut d, wide * 4 * STRIP, |i: u64, mut o: [u8]| -> () {
+        let b = Rack.new(l.strands.len(), at)
+        for j in 0..o.len() / (wide * 4) {
+            let (lo, hi) = l.row(s, k, at.y0 + (i * STRIP + j).to_i32(), 0, wide, mut b)
+            if lo >= hi { continue }
+            if thin { widen(b.rows[k], lo, mut o, (j * wide + lo) * 4, hi - lo) } else { copy_row(mut o, (j * wide + lo) * 4, b.rows[k], lo * 4, hi - lo) }
+        }
+    })
+    let keep = to.w()
+    if keep < wide { for y in 0..at.h() { std.slice.fill(mut out.px[(y * wide + keep) * 4..(y + 1) * wide * 4], 0) } }
+    out
+}
+fn Loom.alpha(l: Loom, k: u64, s: Store) -> Film needs { std.tasks.Tasks } {
+    let (at, thin) = (l.strands[k].at, l.strands[k].thin)
+    if at.empty() { return Film { at: NOWHERE, a: [] } }
+    let wide = at.w()
+    let out: Vec<u8> = Vec.zeroed_u8(wide * at.h())
+    let d = out.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut d, wide * STRIP, |i: u64, mut o: [u8]| -> () {
+        let b = Rack.new(l.strands.len(), at)
+        for j in 0..o.len() / wide {
+            let (lo, hi) = l.row(s, k, at.y0 + (i * STRIP + j).to_i32(), 0, wide, mut b)
+            if lo >= hi { continue }
+            if thin { let _ = std.slice.copy_bytes(mut o[j * wide + lo..j * wide + hi], b.rows[k][lo..hi]) } else {
+                let x = lo
+                while x < hi { bytes8(b.alpha8(k, false, x), mut o, j * wide + x); x += 8 }
+            }
+        }
+    })
+    Film { at, a: move out }
+}
+/// Works out what the noises behind a strand need for the columns of a picture, when the channels `want` of the strand count.
+fn Loom.ready(mut l: Loom, k: u64, at: Area, want: u32) {
+    // For each strand and noise the channels somebody asks for.
+    let asked: Vec<u32> = Vec.filled<u32>(l.strands.len(), 0)
+    let read: Vec<u32> = Vec.filled<u32>(l.noises.len(), 0)
+    l.ask(k, want, mut asked, mut read)
+    for i in 0..l.noises.len() {
+        let g = l.noises[i]
+        if read[i] == 0 || (g.x0 == at.x0 && g.x1 == at.x1 && g.skein.lanes == lanes_for(read[i])) { continue }
+        let xs: Vec<f32> = []
+        for j in 0..at.w() { xs.push((((at.x0 + j.to_i32()).to_f32() + 0.5 - g.m.e) / g.m.a + 0.5) * g.n.fx) }
+        l.noises[i] = Cloud { skein: g.n.skein(xs, lanes_for(read[i])), x0: at.x0, x1: at.x1, ..g }
+    }
+}
+/// The channels of both sides that a mix needs for `want` of its result. The last four modes look at all colors for each of them.
+fn needed(how: Blend, want: u32) -> u32 { if want != ALPHA && (how == .Hue || how == .Saturation || how == .Color || how == .Luminosity) { EVERY } else { want } }
+/// Finds the noises that are read for `want` channels of strand `k`.
+fn Loom.ask(l: Loom, k: u64, want: u32, mut asked: Vec<u32>, mut read: Vec<u32>) {
+    if asked[k] & want == want { return }
+    asked[k] |= want
+    match l.strands[k].yarn {
+        .Noise { i } => { read[i] |= want }
+        .Same { a } => l.ask(a, want, mut asked, mut read)
+        .Toned { a, tail, .. } => l.ask(a, looks_at(tail, want), mut asked, mut read)
+        .Table { a, .. } => l.ask(a, want, mut asked, mut read)
+        .Mixed { a, b, how } => {
+            let of = needed(how, want)
+            l.ask(a, of, mut asked, mut read)
+            l.ask(b, if how == .SrcIn || how == .SrcOut { ALPHA } else { of }, mut asked, mut read)
+        }
+        .Put { a, b, how } => { let of = needed(how, want); l.ask(a, of, mut asked, mut read); l.ask(b, of, mut asked, mut read) }
+        .Sum { a, b, .. } => { l.ask(a, want, mut asked, mut read); l.ask(b, want, mut asked, mut read) }
+        .Stack { parts } => { for p in parts { l.ask(p, want, mut asked, mut read) } }
+        .Moved { map, cx, cy, .. } => l.ask(map, (1u32 << cx) | (1u32 << cy) | ALPHA, mut asked, mut read)
+        .Held { .. } => ()
+        .Film { .. } => ()
+        .Shade { .. } => ()
+        .Flood { .. } => ()
+    }
+}

@@ -1,0 +1,13 @@
+<html><body style="margin:0"><div id="root" data-composition-id="main" data-start="0" data-duration="4" data-width="1080" data-height="600" style="position:relative;width:1080px;height:600px;overflow:hidden"><canvas id=c width=1080 height=600 style="display:block"></canvas></div><script>
+const g=document.getElementById('c').getContext('2d');g.fillStyle='rgb(19,6,37)';g.fillRect(0,0,1080,600);g.globalCompositeOperation='lighter';
+// 1: lines with tiny alpha; 2: radial gradient to 0; 3: far lines
+g.strokeStyle='rgba(255,255,255,0.3)';g.lineWidth=4;g.beginPath();g.moveTo(20,20);g.lineTo(100,90);g.stroke();
+const h=g.createRadialGradient(300,60,0,300,60,40);h.addColorStop(0,'rgba(255,200,100,.5)');h.addColorStop(1,'rgba(255,200,100,0)');g.fillStyle=h;g.fillRect(240,0,120,120);
+g.fillStyle='rgba(255,255,255,0.002)';g.fillRect(360,0,120,120);g.fillStyle='rgba(255,255,255,0.004)';g.fillRect(480,0,120,120);g.fillStyle='rgba(255,60,20,0.01)';g.fillRect(600,0,120,120);
+g.fillStyle='rgba(255,255,255,0.0019)';g.fillRect(720,0,120,120);
+const h2=g.createRadialGradient(60,180,0,60,180,40);h2.addColorStop(0,'rgba(255,200,100,.5)');h2.addColorStop(1,'rgba(255,200,100,0)');g.fillStyle=h2;g.beginPath();g.arc(60,180,50,0,7);g.fill();
+g.strokeStyle='rgba(120,200,255,0.05)';g.lineWidth=11;g.beginPath();g.moveTo(140,140);g.lineTo(220,220);g.stroke();
+g.strokeStyle='rgba(120,200,255,0.002)';g.lineWidth=60;g.beginPath();g.moveTo(260,180);g.lineTo(340,180);g.stroke();
+g.lineCap='round';g.strokeStyle='rgba(120,200,255,0.4)';g.lineWidth=0;g.beginPath();g.moveTo(400,140);g.lineTo(400,NaN);g.lineTo(460,220);g.stroke();
+g.beginPath();g.moveTo(500,180);g.lineTo(500,180);g.lineWidth=20;g.stroke();
+</script></body></html>

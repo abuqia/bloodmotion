@@ -1,0 +1,234 @@
+namespace kilat.font
+
+/// Adds a ValueRecord of the given `format` to a glyph. Offsets inside it start at `sub`.
+fn Font.add_value(f: Font, sub: u64, at: u64, format: u64, scalars: [f32], mut p: Pos) {
+    let d: [u8] = f.data
+    let row = at
+    for bit in 0u64..8 {
+        if format & (1u64 << bit) == 0 { continue }
+        let v = if bit < 4 { si16(d, row).to_f32() } else { f.device_delta(sub, be16(d, row), scalars) }
+        match bit & 3 {
+            0 => p.dx += v
+            1 => p.dy += v
+            2 => p.adv += v
+            _ => {}
+        }
+        row += 2
+    }
+}
+priv fn value_size(format: u64) -> u64 { std.u64.popcount(format & 0xFF) * 2 }
+
+/// The variation part of a value. Device tables proper only help hinted text, so they count for nothing.
+fn Font.device_delta(f: Font, sub: u64, offset: u64, scalars: [f32]) -> f32 {
+    let d: [u8] = f.data
+    if offset == 0 || be16(d, sub + offset + 4) != 0x8000 { return 0.0 }
+    store_delta(d, f.gdef_store(), scalars, be16(d, sub + offset), be16(d, sub + offset + 2))
+}
+
+fn Font.single_pos(f: Font, sub: u64, scalars: [f32], mut r: Run, at: u64) -> u64 {
+    let d: [u8] = f.data
+    let index = coverage(d, link16(d, sub, sub + 2), r.items[at].glyph.to_u64())
+    if index == NOT_COVERED { return MISS }
+    let format = be16(d, sub + 4)
+    let row = sub + 6
+    if be16(d, sub) == 2 {
+        if index >= be16(d, sub + 6) { return MISS }
+        row = sub + 8 + index * value_size(format)
+    }
+    f.add_value(sub, row, format, scalars, mut r.pos[at])
+    at + 1
+}
+
+fn Font.pair_pos(f: Font, turn: Turn, l: Lookup, sub: u64, scalars: [f32], mut r: Run, at: u64) -> u64 {
+    let d: [u8] = f.data
+    let first = r.items[at].glyph.to_u64()
+    let index = coverage(d, link16(d, sub, sub + 2), first)
+    if index == NOT_COVERED { return MISS }
+    let next = f.step(turn, l, mut r, at, false, false, Names16 { by: .Any, base: 0 }, 0)
+    if next == MISS { return MISS }
+    let second = r.items[next].glyph.to_u64()
+    let format1 = be16(d, sub + 4)
+    let format2 = be16(d, sub + 6)
+    let size1 = value_size(format1)
+    let size = size1 + value_size(format2)
+    let base = sub
+    let row: u64 = 0
+    if be16(d, sub) == 1 {
+        if index >= be16(d, sub + 8) { return MISS }
+        base = link16(d, sub, sub + 10 + index * 2)
+        row = find_pair(d, base, second, size + 2)
+        if row == 0 { return MISS }
+    } else {
+        let class1 = class_of(d, link16(d, sub, sub + 8), first)
+        let class2 = class_of(d, link16(d, sub, sub + 10), second)
+        let wide = be16(d, sub + 14)
+        if class1 >= be16(d, sub + 12) || class2 >= wide { return MISS }
+        row = sub + 16 + (class1 * wide + class2) * size
+    }
+    f.add_value(base, row, format1, scalars, mut r.pos[at])
+    f.add_value(base, row + size1, format2, scalars, mut r.pos[next])
+    if format2 != 0 { next + 1 } else { next }
+}
+
+/// The values of a pair in a PairSet, 0 when it has none.
+priv fn find_pair(d: [u8], set: u64, second: u64, size: u64) -> u64 {
+    if set == 0 { return 0 }
+    let lo: u64 = 0
+    let hi = fit(d, set + 2, be16(d, set), size)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let glyph = be16(d, set + 2 + mid * size)
+        if glyph == second { return set + 4 + mid * size }
+        if glyph < second { lo = mid + 1 } else { hi = mid }
+    }
+    0
+}
+
+/// Sets mark `at` so that its anchor lies on the one at `anchor` of glyph `base`.
+fn Font.attach(f: Font, marks: u64, index: u64, anchor: u64, base: u64, scalars: [f32], mut r: Run, at: u64) -> u64 {
+    let d: [u8] = f.data
+    let own = link16(d, marks, marks + 4 + index * 4)
+    if anchor == 0 || own == 0 { return MISS }
+    let (bx, by) = f.anchor(anchor, scalars)
+    let (mx, my) = f.anchor(own, scalars)
+    r.pos[at].dx = bx - mx
+    r.pos[at].dy = by - my
+    r.pos[at].anchor = at - base
+    at + 1
+}
+
+fn Font.anchor(f: Font, at: u64, scalars: [f32]) -> (f32, f32) {
+    let d: [u8] = f.data
+    let x = si16(d, at + 2).to_f32()
+    let y = si16(d, at + 4).to_f32()
+    if be16(d, at) != 3 || scalars.len() == 0 { return (x, y) }
+    (x + f.device_delta(at, be16(d, at + 6), scalars), y + f.device_delta(at, be16(d, at + 8), scalars))
+}
+
+/// The last glyph before a mark that is not a mark itself.
+fn Run.base_before(r: Run, at: u64) -> u64 {
+    for back in 1..at + 1 {
+        let k = at - back
+        let it = r.items[k]
+        if it.class & MARK != 0 || it.flags & IGNORABLE != 0 || r.is_later_part(k) { continue }
+        return k
+    }
+    MISS
+}
+/// Marks sit on the first glyph of those a lookup split one into.
+fn Run.is_later_part(r: Run, k: u64) -> bool {
+    let it = r.items[k]
+    if it.flags & MULTIPLIED == 0 || it.comp == 0 || k == 0 { return false }
+    let prev = r.items[k - 1]
+    prev.class & MARK == 0 && prev.flags & MULTIPLIED != 0 && prev.lig == it.lig && prev.comp + 1 == it.comp
+}
+
+/// A mark attachment subtable's shared head: which mark this is, its class, and the glyph it goes on.
+@derive(Copy)
+struct Join {
+    marks: u64
+    index: u64
+    class: u64
+    classes: u64
+    target: u64
+    targets: u64
+}
+fn Font.join(f: Font, sub: u64, mark: Item, base: Item) -> Option<Join> {
+    let d: [u8] = f.data
+    let index = coverage(d, link16(d, sub, sub + 2), mark.glyph.to_u64())
+    let target = coverage(d, link16(d, sub, sub + 4), base.glyph.to_u64())
+    let marks = link16(d, sub, sub + 8)
+    let targets = link16(d, sub, sub + 10)
+    if index >= be16(d, marks) || target >= be16(d, targets) || marks == 0 || targets == 0 { return .None }
+    let j = Join { marks, index, class: be16(d, marks + 2 + index * 4), classes: be16(d, sub + 6), target, targets }
+    if j.class >= j.classes { .None } else { .Some(j) }
+}
+
+fn Font.mark_to_base(f: Font, sub: u64, scalars: [f32], mut r: Run, at: u64) -> u64 {
+    let base = r.base_before(at)
+    if base == MISS { return MISS }
+    let .Some(j) = f.join(sub, r.items[at], r.items[base]) else { return MISS }
+    let row = j.targets + 2 + (j.target * j.classes + j.class) * 2
+    f.attach(j.marks, j.index, link16(f.data, j.targets, row), base, scalars, mut r, at)
+}
+
+fn Font.mark_to_ligature(f: Font, sub: u64, scalars: [f32], mut r: Run, at: u64) -> u64 {
+    let d: [u8] = f.data
+    let base = r.base_before(at)
+    if base == MISS { return MISS }
+    let mark = r.items[at]
+    let .Some(j) = f.join(sub, mark, r.items[base]) else { return MISS }
+    let lig = link16(d, j.targets, j.targets + 2 + j.target * 2)
+    let parts = be16(d, lig)
+    if lig == 0 || parts == 0 { return MISS }
+    let part = parts - 1
+    if mark.lig != 0 && mark.lig == r.items[base].lig && mark.comp > 0 { part = std.num.min(parts, mark.comp.to_u64()) - 1 }
+    let row = lig + 2 + (part * j.classes + j.class) * 2
+    f.attach(j.marks, j.index, link16(d, lig, row), base, scalars, mut r, at)
+}
+
+fn Font.mark_to_mark(f: Font, turn: Turn, l: Lookup, sub: u64, scalars: [f32], mut r: Run, at: u64) -> u64 {
+    // The other mark is found by the lookup's mark filter alone, not by its skip flags.
+    let all_marks = Lookup { kind: l.kind, flag: l.flag & ~14, mark_set: l.mark_set, subs: [], starts: l.starts }
+    let base = f.step(turn, all_marks, mut r, at, true, false, Names16 { by: .Any, base: 0 }, 0)
+    if base == MISS || r.items[base].class & MARK == 0 { return MISS }
+    if !stackable(r.items[at], r.items[base]) { return MISS }
+    let .Some(j) = f.join(sub, r.items[at], r.items[base]) else { return MISS }
+    let row = j.targets + 2 + (j.target * j.classes + j.class) * 2
+    f.attach(j.marks, j.index, link16(f.data, j.targets, row), base, scalars, mut r, at)
+}
+
+/// Whether two marks sit on the same part of the same glyph.
+priv fn stackable(a: Item, b: Item) -> bool {
+    if a.lig == b.lig { return a.lig == 0 || a.comp == b.comp }
+    (a.lig > 0 && a.comp == 0) || (b.lig > 0 && b.comp == 0)
+}
+
+/// Kerning from the old `kern` table, split over both glyphs the way HarfBuzz does.
+fn Font.kern(f: Font, mut r: Run) {
+    let left = r.next_unmarked(0)
+    while left < r.items.len() {
+        let right = r.next_unmarked(left + 1)
+        if right >= r.items.len() { return }
+        let k = f.kern_pair(r.items[left].glyph.to_u64(), r.items[right].glyph.to_u64())
+        if k != 0 {
+            let half = k >> 1
+            r.pos[left].adv += half.to_f32()
+            r.pos[right].adv += (k - half).to_f32()
+            r.pos[right].dx += (k - half).to_f32()
+        }
+        left = right
+    }
+}
+fn Run.next_unmarked(r: Run, from: u64) -> u64 {
+    let at = from
+    while at < r.items.len() && r.items[at].class & MARK != 0 { at += 1 }
+    at
+}
+
+fn Font.kern_pair(f: Font, left: u64, right: u64) -> i32 {
+    let d: [u8] = f.data
+    let t = f.t.kern
+    if be16(d, t.at) != 0 { return 0 }
+    let key = (left << 16) | right
+    let at = t.at + 4
+    let sum: i32 = 0
+    for _ in 0..std.num.min(be16(d, t.at + 2), 64) {
+        // Only horizontal kerning values in the ordered list format.
+        if be16(d, at + 4) & 0xFF07 == 1 { sum += kern_value(d, at + 6, key) }
+        at += std.num.max(be16(d, at + 2), 6)
+    }
+    sum
+}
+priv fn kern_value(d: [u8], at: u64, key: u64) -> i32 {
+    let lo: u64 = 0
+    let hi = fit(d, at + 8, be16(d, at), 6)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let row = at + 8 + mid * 6
+        let k = be32(d, row)
+        if k == key { return si16(d, row + 4) }
+        if k < key { lo = mid + 1 } else { hi = mid }
+    }
+    0
+}

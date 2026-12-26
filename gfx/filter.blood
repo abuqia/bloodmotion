@@ -1,0 +1,192 @@
+/// Layers with filters: their content is drawn apart, filtered, kept, and put down as a texture.
+namespace kilat.gfx
+
+/// Where a filter works: whole pixels of the frame when its space is only scaled and moved, else its own scaled space.
+struct Room {
+    /// Frame pixels to filter pixels, and back.
+    into: kilat.geom.Mat, back: kilat.geom.Mat
+    /// The filter's space to filter pixels.
+    own: kilat.geom.Mat
+    sx: f32, sy: f32
+    /// Moves by whole pixels only.
+    flat: bool
+}
+fn Room.of(m: kilat.geom.Mat) -> Option<Room> {
+    if kilat.geom.Mat.affine(m) && m.b == 0.0 && m.c == 0.0 {
+        let x = std.f32.floor(m.e)
+        let y = std.f32.floor(m.f)
+        return .Some(Room {
+            into: kilat.geom.Mat.shift(-x, -y), back: kilat.geom.Mat.shift(x, y)
+            own: kilat.geom.Mat { e: m.e - x, f: m.f - y, ..m }, sx: std.f32.abs(m.a), sy: std.f32.abs(m.d), flat: true
+        })
+    }
+    let w = std.f32.max(std.f32.abs(m.i), 0.0001)
+    let sx = fine(std.f32.max(hypot(m.a, m.b) / w, 0.0001))
+    let sy = fine(std.f32.max(hypot(m.c, m.d) / w, 0.0001))
+    let back = kilat.geom.Mat.mul(m, kilat.geom.Mat.scale(1.0 / sx, 1.0 / sy))
+    .Some(Room { into: kilat.geom.Mat.invert(back)?, back, own: kilat.geom.Mat.scale(sx, sy), sx, sy, flat: false })
+}
+/// A scale without its last bits, which a turn alone changes from frame to frame. The way back takes the same number, so nothing moves by it.
+@overflow(wrap) fn fine(v: f32) -> f32 { std.f32.from_bits((std.f32.to_bits(v) + 4) & 0xfffffff8) }
+/// Filter pixels per side when the frame is no guide.
+priv const WIDE: i32 = 4096
+/// The filter pixels that can show in an area of the frame.
+fn Room.seen(r: Room, a: Area) -> Area {
+    if !kilat.geom.Mat.affine(r.into) { return Area { x0: -WIDE, y0: -WIDE, x1: WIDE, y1: WIDE } }
+    let b = map_box(Seg { x0: a.x0.to_f32(), y0: a.y0.to_f32(), x1: a.x1.to_f32(), y1: a.y1.to_f32() }, r.into)
+    if r.flat { b } else { b.grow(1, 1) }
+}
+
+/// Draws a layer with a filter or a backdrop. `inside` are the steps in it.
+fn Planner.filtered(mut p: Planner, layer: Layer, inside: [Op], key: u64, mut s: Store) needs { std.tasks.Tasks } {
+    if p.room().empty() { return }
+    let .Some(room) = Room.of(p.lens.of(layer.mat)) else { return }
+    let fade = byte_of(clamp01(layer.opacity))
+    let own = mix(key, p.plan.clips[p.clip].key)
+    // Chrome fades the backdrop and the content one after the other, not as one picture.
+    if layer.backdrop.len() > 0 { p.backdrop(layer, room, fade, own, mut s) }
+    let grouped = layer.filter.len() == 0 || layer.luma || unbounded(layer.blend)
+    if grouped { p.push(fade, layer.blend, layer.luma, own) }
+    if layer.filter.len() == 0 { p.run(inside, mut s) } else if p.content(layer.filter, room, inside, (room.flat || kilat.geom.Mat.affine(room.back)) && (grouped || layer.blend == .Over), mut s) is .Some(slot) {
+        if grouped { p.put_kept(slot, room, 255, .Over, own, s) } else { p.put_kept(slot, room, fade, layer.blend, own, s) }
+    }
+    if grouped { p.pop() }
+}
+
+/// The kept slot of filtered content. A `fine` one keeps color steps at the end in 16 bits.
+fn Planner.content(mut p: Planner, nodes: [FilterNode], room: Room, inside: [Op], fine: bool, mut s: Store) -> Option<u32> needs { std.tasks.Tasks } {
+    p.make_masks(mut s)
+    let (rx, ry) = reach_of(nodes, room.sx, room.sy)
+    let seen = room.seen(p.room())
+    let plan = plan_ops(inside, seen.grow(rx, ry), Lens { mat: kilat.geom.Mat.mul(room.into, p.lens.mat), same: false }, 0, mut s)
+    let used = plan.used(0)
+    let want = if fills(nodes) { seen } else { used.grow(rx, ry).meet(seen) }
+    if want.empty() { return .None }
+    let key = mix_area(mix_mat(mix_nodes(mix(plan.key(), if fine { 1 } else { 0 }), nodes, s.pics), room.own), want)
+    // Color steps after a turn belong to one place on the frame.
+    let turned = fine && !room.flat && late(nodes)
+    if turned { key = mix_area(mix_mat(mix(key, 2), room.back), p.room()) }
+    if s.keep.find(key) is .Some(slot) { return .Some(slot) }
+    let at = eights(used)
+    s.costs.begin()
+    let source = Surf { at, px: paint_all(plan, s, at, FRONT, 0), linear: false, pad: at.x1 - used.x1 }
+    s.costs.note(s.costs.name("into", nodes, room, at), at)
+    let done = run_nodes(nodes, move source, room, want, mut s)
+    s.costs.note(s.costs.name("filter", nodes, room, want), want)
+    if turned {
+        let q = done.at
+        let on = map_box(Seg { x0: q.x0.to_f32(), y0: q.y0.to_f32(), x1: q.x1.to_f32(), y1: q.y1.to_f32() }, room.back).grow(1, 1).meet(p.room())
+        if on.empty() || q.empty() { return .None }
+        let to = eights(on)
+        let px = done.turn(room.into, to, s)
+        s.costs.note("turn", to)
+        let slot = s.keep.put(key, to.x0, to.y0, to.w().to_u32(), to.h().to_u32(), move px)
+        s.keep.slots[slot.to_u64()].deep = true
+        s.keep.slots[slot.to_u64()].form = .Some(RRect { x: q.x0.to_f32(), y: q.y0.to_f32(), w: (q.x1 - q.x0).to_f32(), h: (q.y1 - q.y0).to_f32() })
+        return .Some(slot)
+    }
+    if fine && room.flat && done.tail.len() > 0 {
+        let px = done.deep(s)
+        s.costs.note("deep", done.at)
+        let slot = s.keep.put(key, done.at.x0, done.at.y0, done.at.w().to_u32(), done.at.h().to_u32(), move px)
+        s.keep.slots[slot.to_u64()].deep = true
+        return .Some(slot)
+    }
+    done.settle(s)
+    .Some(s.keep.hold(key, move done))
+}
+/// Does a filter end in color steps?
+fn late(nodes: [FilterNode]) -> bool {
+    let n = nodes[nodes.len() - 1]
+    match n.op {
+        .Matrix { m } => m[19] <= 0.0
+        .Table { lut } => lut[768] == 0
+        _ => n.linear
+    }
+}
+fn Keep.hold(mut k: Keep, key: u64, move s: Surf) -> u32 {
+    let Surf { at, px, .. } = move s
+    k.put(key, at.x0, at.y0, at.w().to_u32(), at.h().to_u32(), move px)
+}
+/// The content of a whole plan.
+fn Plan.key(p: Plan) -> u64 {
+    let k: u64 = 21
+    for c in p.cmds { k = mix_area(mix(k, c.key), c.area) }
+    k
+}
+
+/// Puts kept pixels of a filter on the frame.
+fn Planner.put_kept(mut p: Planner, slot: u32, room: Room, alpha: u32, blend: Blend, key: u64, s: Store) {
+    let m = s.keep.slots[slot.to_u64()]
+    if m.w == 0 || m.h == 0 { return }
+    let place = kilat.geom.Mat.shift(m.x.to_f32(), m.y.to_f32())
+    let turned = m.form is .Some(_)
+    p.plan.texs.push(Tex {
+        home: .Kept { slot }, inv: kilat.geom.Mat.mul(kilat.geom.Mat.shift(-m.x.to_f32(), -m.y.to_f32()), if turned { kilat.geom.Mat.id() } else { room.into }), walk: if room.flat || turned { .Exact } else { .Fine }
+        part: Area { x0: 0, y0: 0, x1: m.w.to_i32(), y1: m.h.to_i32() }, rim_x: .Empty, rim_y: .Empty, alpha, deep: m.deep, opaque: false, rounding: if room.flat { .Old } else { .New }
+    })
+    let ink: Ink = .Tex { i: p.plan.texs.len() - 1 }
+    let form = if m.form is .Some(r) { p.boxed(r, room.back) } else { p.boxed(RRect { x: 0.0, y: 0.0, w: m.w.to_f32(), h: m.h.to_f32() }, kilat.geom.Mat.mul(room.back, place)) }
+    p.draw(form, ink, blend, mix(key, m.key))
+}
+
+/// Draws the filtered pixels below over themselves.
+fn Planner.backdrop(mut p: Planner, layer: Layer, room: Room, fade: u32, key: u64, mut s: Store) needs { std.tasks.Tasks } {
+    let sized_box = layer.within.w > 0.0 && layer.within.h > 0.0
+    if sized_box {
+        let form = p.boxed(layer.within, p.lens.of(layer.mat))
+        p.clip_to(form, false, key)
+    }
+    let at = p.room()
+    if !at.empty() {
+        p.make_masks(mut s)
+        let (start, ground) = p.below()
+        let (rx, ry) = reach_of(layer.backdrop, room.sx, room.sy)
+        let k = mix_area(mix(mix_nodes(mix(22, ground.to_u64()), layer.backdrop, s.pics), std.f32.to_bits(room.sx).to_u64()), at)
+        for i in start.cmd..p.plan.cmds.len() { if !p.plan.cmds[i].area.meet(at).empty() { k = mix_area(mix(k, p.plan.cmds[i].key), p.plan.cmds[i].area) } }
+        let slot = if s.keep.find(k) is .Some(slot) { slot } else {
+            s.costs.begin()
+            let px = paint_all(p.plan, s, eights(at), start, ground)
+            let source = mirror(px, at, rx, ry)
+            s.costs.note(s.costs.name("under", layer.backdrop, room, at), at)
+            let own = Room { into: kilat.geom.Mat.id(), back: kilat.geom.Mat.id(), own: room.own, sx: room.sx, sy: room.sy, flat: true }
+            let done = run_nodes(layer.backdrop, move source, own, at, mut s)
+            done.settle(s)
+            s.costs.note(s.costs.name("backdrop", layer.backdrop, room, at), at)
+            s.keep.hold(k, move done)
+        }
+        p.put_kept(slot, Room.of(kilat.geom.Mat.id()) ?? room, fade, .Over, key, s)
+    }
+    if sized_box { p.pop() }
+}
+/// Where the steps of the innermost open layer start, and what they are drawn on.
+fn Planner.below(p: Planner) -> (Start, u32) {
+    let i = p.open.len()
+    while i > 0 {
+        i -= 1
+        if p.open[i] is .Layer { cmd, .. } { return (Start { cmd: cmd + 1, depth: p.depth }, 0) }
+    }
+    (FRONT, p.ground)
+}
+/// Pixels with their own reflection around them. `px` holds `eights(at)`.
+fn mirror(px: [u8], at: Area, rx: i32, ry: i32) -> Surf {
+    let out = Surf.blank(at.grow(rx, ry), false)
+    let from = Sheet { at, stride: eights(at).w() * 4 }
+    let to = out.sheet()
+    for y in out.at.y0..out.at.y1 {
+        let v = bounce(y, at.y0, at.y1)
+        for x in out.at.x0..out.at.x1 { std.bytes.store_u32_le(mut out.px.items, to.byte(x, y), std.bytes.load_u32_le(px, from.byte(bounce(x, at.x0, at.x1), v))) }
+    }
+    out.pad = 0
+    out
+}
+fn bounce(v: i32, lo: i32, hi: i32) -> i32 {
+    let n = hi - lo
+    let m = (v - lo) % (n * 2)
+    if m < 0 { m += n * 2 }
+    lo + if m < n { m } else { n * 2 - 1 - m }
+}
+
+test "reflections repeat the edge pixel first" {
+    assert bounce(-1, 0, 4) == 0 && bounce(-2, 0, 4) == 1 && bounce(4, 0, 4) == 3 && bounce(9, 0, 4) == 1 && bounce(2, 0, 4) == 2
+}

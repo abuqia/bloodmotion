@@ -1,0 +1,12 @@
+<!-- at 0.7 -->
+<html><head><style>.b{position:absolute;left:0;width:40px;height:30px;background:#e4572e}</style></head><body style="margin:0"><div id="root" data-composition-id="main" data-start="0" data-duration="3" data-width="400" data-height="200" style="position:relative;width:400px;height:200px;overflow:hidden;background:#fff">
+<div class="b" id="a" style="top:5px"></div><div class="b s" style="top:45px;background:#2e86ab"></div><div class="b s" style="top:80px;background:#2e86ab"></div><div class="b s" style="top:115px;background:#2e86ab"></div><div class="b" id="d" style="top:160px;background:#7fb069"></div>
+</div><script src="lib/anime.js"></script><script>
+const { animate, createTimeline, stagger } = anime;
+window.__hfAnime = [
+  animate('#a', { translateX: 200, rotate: 90, duration: 2000, ease: 'linear', autoplay: false }),
+  animate('.s', { x: 250, scale: [1, .6], delay: stagger(200), duration: 900, ease: 'outBack', autoplay: false }),
+  createTimeline({ autoplay: false }).add('#d', { x: 100, duration: 400 }).add('#d', { backgroundColor: '#9b5de5', width: 120, duration: 800, ease: 'inOutQuad' }),
+];
+window.__timelines = {};
+</script></body></html>

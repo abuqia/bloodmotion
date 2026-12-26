@@ -1,0 +1,144 @@
+namespace kilat.font
+
+/// What to paint for a glyph instead of its outline.
+pub enum ColorGlyph {
+    None
+    /// A PNG for `ppem` pixels per em. Its left edge lies `left` pixels right of the pen and its top edge
+    /// `top` pixels above the baseline. Everything scales by the wanted size over `ppem`.
+    /// Chrome steps the pen by whole pixels here, `round(advance * size / ppem)`, not by the shaped advance.
+    Bitmap { png: Vec<u8>, ppem: f32, left: f32, top: f32, advance: f32 }
+    /// Outlines to fill one over the other, first at the bottom.
+    Layers { items: Vec<ColorLayer> }
+}
+
+/// `rgba` is 0xRRGGBBAA. A `foreground` layer takes the text's own colour.
+@derive(Copy, Eq)
+pub struct ColorLayer {
+    pub glyph: u32
+    pub rgba: u32
+    pub foreground: bool
+}
+
+pub fn Font.color(f: Font, glyph: u32, ppem: f32) -> ColorGlyph {
+    if f.t.colr.has() {
+        let items = f.color_layers(glyph.to_u64())
+        if !items.is_empty() { return .Layers(items) }
+    }
+    if f.t.cblc.has() && f.t.cbdt.has() { f.color_bitmap(glyph.to_u64(), ppem) } else { .None }
+}
+
+fn Font.color_layers(f: Font, glyph: u64) -> Vec<ColorLayer> {
+    let d: [u8] = f.data
+    let t = f.t.colr.at
+    let out: Vec<ColorLayer> = []
+    let lo: u64 = 0
+    let bases = t + be32(d, t + 4)
+    let hi = fit(d, bases, be16(d, t + 2), 6)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if be16(d, bases + mid * 6) < glyph { lo = mid + 1 } else { hi = mid }
+    }
+    let row = bases + lo * 6
+    if lo >= be16(d, t + 2) || be16(d, row) != glyph { return out }
+    let layers = t + be32(d, t + 8) + be16(d, row + 2) * 4
+    for k in 0..fit(d, layers, be16(d, row + 4), 4) {
+        let entry = be16(d, layers + k * 4 + 2)
+        out.push(ColorLayer { glyph: be16(d, layers + k * 4).to_u32(), rgba: f.palette(entry), foreground: entry == 0xFFFF })
+    }
+    out
+}
+
+/// A colour of the font's first palette.
+fn Font.palette(f: Font, entry: u64) -> u32 {
+    let d: [u8] = f.data
+    let t = f.t.cpal.at
+    if !f.t.cpal.has() || entry >= be16(d, t + 2) { return 255 }
+    let at = t + be32(d, t + 8) + (be16(d, t + 12) + entry) * 4
+    let bgr = be24(d, at)
+    let rgb = ((bgr & 255) << 16) | (bgr & 0xFF00) | (bgr >> 16)
+    ((rgb << 8) | be8(d, at + 3)).to_u32()
+}
+
+/// The smallest strike at least `ppem` high, or else the largest.
+fn Font.strike(f: Font, ppem: f32) -> u64 {
+    let d: [u8] = f.data
+    let t = f.t.cblc.at
+    let best: u64 = 0
+    let best_size: f32 = 0.0
+    for k in 0..fit(d, t + 8, be32(d, t + 4), 48) {
+        let row = t + 8 + k * 48
+        let size = be8(d, row + 45).to_f32()
+        let better = if best_size >= ppem { size >= ppem && size < best_size } else { size > best_size }
+        if better {
+            best = row
+            best_size = size
+        }
+    }
+    best
+}
+
+fn Font.color_bitmap(f: Font, glyph: u64, ppem: f32) -> ColorGlyph {
+    let d: [u8] = f.data
+    let strike = f.strike(ppem)
+    if strike == 0 { return .None }
+    let list = f.t.cblc.at + be32(d, strike)
+    for k in 0..fit(d, list, be32(d, strike + 8), 8) {
+        let row = list + k * 8
+        if glyph < be16(d, row) || glyph > be16(d, row + 2) { continue }
+        let sub = list + be32(d, row + 4)
+        let place = bitmap_place(d, sub, glyph, glyph - be16(d, row))
+        if !place.has() { return .None }
+        return f.read_bitmap(sub, Span { at: f.t.cbdt.at + be32(d, sub + 4) + place.at, len: place.len }, be8(d, strike + 45).to_f32())
+    }
+    .None
+}
+
+/// Where a glyph's image lies in its index subtable's part of CBDT.
+priv fn bitmap_place(d: [u8], sub: u64, glyph: u64, k: u64) -> Span {
+    let rows = sub + 8
+    match be16(d, sub) {
+        1 => between(be32(d, rows + k * 4), be32(d, rows + k * 4 + 4))
+        2 => Span { at: k * be32(d, rows), len: be32(d, rows) }
+        3 => between(be16(d, rows + k * 2), be16(d, rows + k * 2 + 2))
+        4 => {
+            for q in 0..fit(d, rows + 4, be32(d, rows), 4) {
+                let row = rows + 4 + q * 4
+                if be16(d, row) == glyph { return between(be16(d, row + 2), be16(d, row + 6)) }
+            }
+            Span {}
+        }
+        5 => {
+            for q in 0..fit(d, rows + 16, be32(d, rows + 12), 2) {
+                if be16(d, rows + 16 + q * 2) == glyph { return Span { at: q * be32(d, rows), len: be32(d, rows) } }
+            }
+            Span {}
+        }
+        _ => Span {}
+    }
+}
+priv fn between(from: u64, to: u64) -> Span { if to <= from { Span {} } else { Span { at: from, len: to - from } } }
+
+fn Font.read_bitmap(f: Font, sub: u64, s: Span, ppem: f32) -> ColorGlyph {
+    let d: [u8] = f.data
+    let kind = be16(d, sub + 2)
+    // Kind 19 keeps its metrics in the index instead of next to the image.
+    let sizes = if kind == 19 { sub + 12 } else { s.at }
+    let head: u64 = match kind {
+        17 => 5
+        18 => 8
+        19 => 0
+        _ => return .None
+    }
+    let from = s.at + head + 4
+    let len = fit(d, from, be32(d, s.at + head), 1)
+    if len == 0 { return .None }
+    let png: Vec<u8> = Vec.with_capacity(len)
+    png.push_bytes(d[from..from + len])
+    .Bitmap {
+        png
+        ppem
+        left: si8(d, sizes + 2).to_f32()
+        top: si8(d, sizes + 3).to_f32()
+        advance: be8(d, sizes + 4).to_f32()
+    }
+}

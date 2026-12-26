@@ -1,0 +1,12 @@
+#!/bin/bash
+# compare <ours.mp4> <hyperframes.mp4>: pictures and sound of two whole films. Pictures are compared at half size, so grain and encoder noise weigh less.
+. "$(dirname "$0")/env.sh"; d=$(mktemp -d /tmp/bm-compare-XXXXXX); trap 'rm -rf "$d"' EXIT
+ffmpeg -v error -i "$1" -map 0:a -f f32le -ac 2 -ar 48000 "$d/a" & ffmpeg -v error -i "$2" -map 0:a -f f32le -ac 2 -ar 48000 "$d/b" &
+ffmpeg -v error -i "$1" -i "$2" -lavfi "[0:v]scale=iw/2:-2[a];[1:v]scale=iw/2:-2[b];[a][b]ssim=f=$d/s" -f null - & wait
+awk '{split($0,q,"All:"); v=q[2]+0; s+=v; n++; print v, n-1}' "$d/s" | sort -n > "$d/w"; awk '{s+=$1} END{printf "%d frames, half size SSIM mean %.4f\n", NR, s/NR}' "$d/w"; echo "lowest: $(head -8 "$d/w" | awk '{printf "%s at frame %s, ", $1, $2}')"
+[ -s "$d/a" ] && [ -s "$d/b" ] && uv run -q --with numpy python - "$d/a" "$d/b" <<'P'
+import sys, numpy as np
+a, b = [np.fromfile(f, '<f4').reshape(-1, 2) for f in sys.argv[1:]]; print('sound: samples', len(a), len(b)); n = min(len(a), len(b)); a, b = a[:n], b[:n]
+r = lambda x: 20 * np.log10(max(1e-9, np.sqrt((x ** 2).mean())))
+print('sound: level %.2f and %.2f dB, difference %.1f dB below, peaks %.4f %.4f. Two AAC encodings of one mix differ by about 25 to 29 dB' % (r(a), r(b), r(a) - r(a - b), abs(a).max(), abs(b).max()))
+P

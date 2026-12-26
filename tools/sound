@@ -1,0 +1,30 @@
+#!/bin/bash
+# sound [effects|mixes|exact|clock] [name...]: the sound against HyperFrames. Without a word it runs effects and mixes.
+#   effects  every effect with many settings through the code HyperFrames runs in Chrome and through ours: how far below the signal the difference lies (30 s)
+#   mixes    the small films of tests/sound/mixes.mjs against the sound HyperFrames gave them, stored in tests/sound/refs: length, level, peak, difference (30 s)
+#   clock    how long the sound of a 45 s film with six tracks takes. APP= tries another program, ROOMS=1 adds a reverb, a delay and a chorus
+#   exact    the mixes before they are encoded, against the ones HyperFrames left in the folder PCM names: samples, not AAC
+#   --hf     asks HyperFrames for the stored sound of the mixes again (1 to 3 min each). PCM=<folder> also keeps its mixes from before the encoding
+. "$(dirname "$0")/env.sh"; export APP=${APP:-$TOP/out/bloodmotion}; d=$(mktemp -d /tmp/bm-sound-XXXXXX); trap 'rm -rf "$d"' EXIT; refs=$TOP/tests/sound/refs; what=$1; shift; bad=0
+effects() { mkdir "$d/fx"; slot chrome 2 node "$TOP/tests/sound/effects.mjs" "$d/fx" "$@"; }
+mixes() {
+  node "$TOP/tests/sound/mixes.mjs" "$d/mix" "$@" > "$d/names" || return 1
+  one() { "$APP" render "$d/mix/$1/index.html" -o "$d/$1.mp4" --quality draft --workers 1 > "$d/$1.log" 2>&1 || cat "$d/$1.log"; grep -v ' frames, page ' "$d/$1.log" | sed "s/^/$1: /"; }
+  export -f one; export d; xargs -P 3 -I{} bash -c 'one {}' < "$d/names"
+  python3 -I "$TOP/tests/sound/compare.py" "$d" "$refs" $(cat "$d/names")
+}
+case $what in
+  '') effects || bad=1; mixes || bad=1;;
+  effects) effects "$@" || bad=1;;
+  mixes) mixes "$@" || bad=1;;
+  clock) node "$TOP/tests/sound/mixes.mjs" "$d" clock > /dev/null; for k in 1 2 3; do "$APP" render "$d/clock/index.html" -o "$d/clock.mp4" --quality draft --workers 1 2>&1 | grep -o 'sound .*encodings'; done;;
+  exact) node "$TOP/tests/sound/mixes.mjs" "$d" "$@" > "$d/names"
+    while read -r n; do "$APP" sound "$d/$n/index.html" "$d/$n" > /dev/null; done < "$d/names"; python3 -I "$TOP/tests/sound/exact.py" "$d" "$PCM" $(cat "$d/names") || bad=1;;
+  --hf) node "$TOP/tests/sound/mixes.mjs" "$d" "$@" > "$d/names"; mkdir -p "$refs"; export HYPERFRAMES_NO_TELEMETRY=1 DO_NOT_TRACK=1
+    while read -r n; do
+      KEEP_TEMP=${PCM:+1} slot hyperframes 1 timeout 500 node "$HF/hyperframes/dist/cli.js" render "$d/$n" --quality draft --workers 2 --output "$d/$n.mp4" > "$d/$n.log" 2>&1 < /dev/null
+      if [ -f "$d/$n.mp4" ]; then rm -f "$refs/$n.m4a"; ffmpeg -v error -nostdin -y -i "$d/$n.mp4" -map 0:a -c copy "$refs/$n.m4a" && echo "$n ok" || { echo "$n has no sound"; tail -5 "$d/$n.log"; }; else echo "$n failed"; tail -12 "$d/$n.log"; bad=1; fi
+      [ -z "$PCM" ] || find "$d" -name audio-source.wav -exec mv {} "$PCM/$n.wav" \;
+    done < "$d/names";;
+  *) echo "unknown: $what"; bad=1;;
+esac; exit $bad

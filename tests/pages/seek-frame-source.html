@@ -1,0 +1,9 @@
+<!-- at 1.3 -->
+<html><body style="margin:0"><div id="root" data-composition-id="main" data-start="0" data-duration="3" data-width="400" data-height="200" style="position:relative;width:400px;height:200px;overflow:hidden;background:#fff">
+<canvas id="a" class="clip" data-start="0.5" data-duration="2" width="400" height="90" style="position:absolute;left:0;top:0"></canvas><canvas id="b" class="clip" data-start="0" data-duration="3" data-media-start="0.25" width="400" height="90" style="position:absolute;left:0;top:100px"></canvas>
+</div><script>
+const draw = (id, color) => t => { const c = document.getElementById(id), x = c.getContext('2d'); x.clearRect(0, 0, 400, 90); x.fillStyle = color; x.fillRect(t * 120, 10, 60, 40); x.fillStyle = '#222'; x.fillRect(0, 70, t * 100, 8); };
+const add = () => { const r = window.__hyperframes?.registerFrameSource; if (!r) return false; r({ element: document.getElementById('a'), ready: Promise.resolve(), render: draw('a', '#e4572e') }); r({ element: document.getElementById('b'), ready: Promise.resolve(), render: async t => { await null; draw('b', '#2e86ab')(t); }, sourceRange: { start: .5, duration: 1, fps: 30 } }); return true; };
+if (!add()) addEventListener('DOMContentLoaded', add);
+window.__timelines = {};
+</script></body></html>

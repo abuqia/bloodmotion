@@ -1,0 +1,53 @@
+namespace kilat.js
+
+pub extern service Vm {
+    fn open() = "kjs_open"
+    fn eval_raw(src: [u8], name: [u8]) -> i32 = "kjs_eval"
+    fn resume_raw() -> i32 = "kjs_resume"
+    fn argc() -> i32 = "kjs_argc"
+    fn arg_kind(i: i32) -> i32 = "kjs_arg_kind"
+    fn arg_num(i: i32) -> f64 = "kjs_arg_num"
+    fn arg_len(i: i32) -> u64 = "kjs_arg_len"
+    fn arg_copy(i: i32, mut out: [u8]) = "kjs_arg_copy"
+    fn reply_num(v: f64) = "kjs_reply_num"
+    fn reply_null() = "kjs_reply_null"
+    fn reply_str(s: [u8]) = "kjs_reply_str"
+    fn reply_bytes(s: [u8]) = "kjs_reply_bytes"
+    fn reply_nums(s: [f64]) = "kjs_reply_nums"
+    fn err_len() -> u64 = "kjs_err_len"
+    fn err_copy(mut out: [u8]) = "kjs_err_copy"
+    fn split(n: i32, anew: i32) -> i32 = "kjs_split"
+    fn gather() -> i32 = "kjs_gather"
+    fn table_raw(path: [u8], n: u64) -> i32 = "kjs_table"
+    fn table_gone(path: [u8]) = "kjs_table_gone"
+    fn claim(table: i32, k: u64, word: u64) -> i32 = "kjs_claim"
+    fn note(table: i32, k: u64, word: u64) = "kjs_note"
+    fn noted(table: i32, k: u64) -> u64 = "kjs_noted"
+}
+
+/// Where a script stopped: finished, waiting for the answer to `host(op, ...)`, or thrown.
+@derive(Eq)
+pub enum Step { Done, Asked, Threw { message: str } }
+
+priv fn step(code: i32) -> Step needs { Vm } {
+    if code == 0 { return .Done }
+    if code == 1 { return .Asked }
+    let buf: Vec<u8> = Vec.filled<u8>(Vm.err_len(), 0)
+    Vm.err_copy(mut buf)
+    .Threw { message: std.text.from_utf8(buf) ?? "error text is not UTF-8" }
+}
+
+pub fn eval(src: [u8], name: str) -> Step needs { Vm } { step(Vm.eval_raw(src, name)) }
+pub fn resume() -> Step needs { Vm } { step(Vm.resume_raw()) }
+pub fn num(i: i32) -> f64 needs { Vm } { Vm.arg_num(i) }
+pub fn text(i: i32) -> str needs { Vm } {
+    let buf: Vec<u8> = Vec.filled<u8>(Vm.arg_len(i), 0)
+    Vm.arg_copy(i, mut buf)
+    std.text.from_utf8(buf) ?? ""
+}
+/// A typed array argument, or nothing.
+pub fn bytes(i: i32) -> Vec<u8> needs { Vm } {
+    let buf: Vec<u8> = Vec.filled<u8>(Vm.arg_len(i), 0)
+    Vm.arg_copy(i, mut buf)
+    buf
+}

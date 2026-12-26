@@ -1,0 +1,156 @@
+/// Random filter graphs for the tests: whatever waits or runs together, the bytes stay the same.
+namespace kilat.gfx
+
+struct Dice { s: u64 }
+@overflow(wrap) fn Dice.next(mut d: Dice, n: u64) -> u64 { d.s = d.s * 6364136223846793005 + 1442695040888963407; (d.s >> 33) % n }
+fn Dice.f(mut d: Dice, lo: f32, hi: f32) -> f32 { let k = d.next(10001).to_f32(); lo + (hi - lo) * k / 10000.0 }
+fn Dice.pick(mut d: Dice, i: u64) -> i32 {
+    let k = d.next(i * 2 + 3)
+    if k < i { return k.to_i32() }
+    if k < i * 2 { return (i - 1).to_i32() }
+    if k == i * 2 { SOURCE_ALPHA } else { SOURCE }
+}
+fn Dice.size(mut d: Dice) -> f32 { let k = d.next(6); if k == 0 { 0.0 } else if k == 1 { d.f(0.0, 0.6) } else if k == 5 { d.f(3.0, 40.0) } else { d.f(0.5, 4.0) } }
+fn Dice.step(mut d: Dice) -> f32 { let k = d.next(4); if k == 0 { 0.0 } else if k == 1 { std.f32.floor(d.f(-9.0, 9.0)) } else { d.f(-7.0, 7.0) } }
+fn Dice.color(mut d: Dice) -> Color { let a: f32 = if d.next(3) == 0 { 1.0 } else { d.f(0.0, 1.0) }; Color { r: d.f(0.0, 1.0), g: d.f(0.0, 1.0), b: d.f(0.0, 1.0), a } }
+fn Dice.op(mut d: Dice, i: u64) -> FilterOp {
+    let k = d.next(22)
+    if k <= 2 { let sx = d.size(); let sy = if d.next(3) == 0 { d.size() } else { sx }; return .Blur { sx, sy } }
+    if k <= 5 {
+        let m: Vec<f32> = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        for _ in 0..d.next(6) { let at = d.next(20); m[at] = d.f(-1.5, 1.8) }
+        if d.next(3) == 0 { for j in 0..15 { m[j] = 0.0 }; m[4] = d.f(0.0, 1.0); m[15] = d.f(0.0, 2.0); m[18] = 0.0 }
+        if d.next(4) != 0 && m[19] > 0.0 { m[19] = -m[19] }
+        return .Matrix { m }
+    }
+    if k <= 7 { return .Offset { dx: d.step(), dy: d.step() } }
+    if k == 8 { return .Flood { color: d.color() } }
+    if k <= 10 { let s = d.size(); return .DropShadow { dx: d.step(), dy: d.step(), sx: s, sy: s, color: d.color() } }
+    if k <= 14 {
+        let all: [Blend; 13] = [Blend.Over, Blend.SrcIn, Blend.SrcOut, Blend.SrcAtop, Blend.Xor, Blend.Plus, Blend.Multiply, Blend.Screen, Blend.Overlay, Blend.SoftLight, Blend.ColorBurn, Blend.Hue, Blend.Difference]
+        let j = d.next(20)
+        return .Mix { blend: all[if j < 13 { j } else { j % 3 }] }
+    }
+    if k == 15 { let k4: f32 = if d.next(2) == 0 { 0.0 } else { d.f(-0.3, 0.4) }; return .Arithmetic { k1: d.f(-1.0, 1.5), k2: d.f(-1.0, 1.5), k3: d.f(-1.0, 1.5), k4 } }
+    if k == 16 { let more: Vec<i32> = []; for _ in 0..d.next(4) { more.push(d.pick(i)) }; return .Merge { more } }
+    if k == 17 {
+        let lut: Vec<u8> = []
+        let bias = d.next(3) == 0
+        for c in 0..4u64 { let g = d.f(0.2, 2.5); for v in 0..256u64 { let x = std.f32.pow(v.to_f32() / 255.0, g); lut.push(((if bias && c == 3 { 0.2 + 0.8 * x } else { x }) * 255.0).to_u8()) } }
+        return .Table { lut }
+    }
+    if k <= 19 { return .Turbulence { fx: d.f(0.005, 0.4), fy: d.f(0.005, 0.4), octaves: (1 + d.next(4)).to_u32(), seed: d.next(20).to_f32(), fractal: d.next(2) == 0, stitch: d.next(4) == 0 } }
+    if k == 20 { return .Displace { scale: d.f(-14.0, 14.0), x: d.next(4).to_u32(), y: d.next(4).to_u32() } }
+    let j = d.next(4)
+    if j == 0 { return .Morph { rx: d.f(0.0, 3.0), ry: d.f(0.0, 3.0), dilate: d.next(2) == 0 } }
+    if j == 1 { return .Convolve { w: 3, h: 3, k: [0.0, d.f(-1.0, 1.0), 0.0, 0.2, d.f(0.0, 2.0), 0.1, 0.0, d.f(-1.0, 0.5), 0.0], bias: if d.next(3) == 0 { 0.1 } else { 0.0 }, tx: 1, ty: 1, edge: d.next(3).to_u32(), keep: d.next(2) == 0 } }
+    if j == 2 { return .Tile { x: d.f(0.0, 20.0), y: d.f(0.0, 20.0), w: d.f(3.0, 30.0), h: d.f(3.0, 30.0) } }
+    .Light { from: .Far { x: 0.4, y: -0.5, z: 0.7 }, shine: if d.next(2) == 0 { .Diffuse } else { .Specular { power: 9.0 } }, depth: d.f(0.5, 4.0), k: d.f(0.4, 1.2), color: d.color() }
+}
+@overflow(wrap) fn Dice.content(mut d: Dice) -> Surf {
+    let (x, y) = (d.next(60).to_i32() - 20, d.next(40).to_i32() - 12)
+    let own = Area { x0: x, y0: y, x1: x + 1 + d.next(70).to_i32(), y1: y + 1 + d.next(50).to_i32() }
+    let out = Surf.blank(own, false)
+    let (w, h, wide) = (own.w(), own.h(), out.at.w())
+    let kind = d.next(3)
+    for _ in 0..1 + d.next(3) {
+        let (p, q) = (d.next(w), d.next(h))
+        let (u, v) = (p + d.next(w - p) + 1, q + d.next(h - q) + 1)
+        let c = premul(d.color())
+        for j in q..v { for i in p..u {
+            let px = if kind == 0 { c } else if kind == 1 { premul(Color { r: (i % 7).to_f32() / 7.0, g: (j % 5).to_f32() / 5.0, b: 0.4, a: ((i + j) % 9).to_f32() / 8.0 }) } else if (i / 3 + j / 4) % 2 == 0 { c } else { 0u32 }
+            std.bytes.store_u32_le(mut out.px.items, (j * wide + i) * 4, px)
+        } }
+    }
+    out
+}
+/// One number for the pixels of a result that hold something, wherever its edges are.
+fn Surf.sum(s: Surf) -> u64 {
+    let h: u64 = 7
+    let wide = s.at.w()
+    for i in 0..s.px.len() / 4 {
+        let v = std.bytes.load_u32_le(s.px, i * 4)
+        if v != 0 { h = mix(h, (((i / wide).to_i32() + s.at.y0) * 65536 + (i % wide).to_i32() + s.at.x0).to_u32().to_u64() << 32 | v.to_u64()) }
+    }
+    h
+}
+
+/// The number of a result after the color steps that wait. Before them the colors may be missing where those only look at alpha.
+fn finished(s: Surf, of: Store) -> u64 needs { std.tasks.Tasks } { let d = s.clone(); d.settle(of); d.sum() }
+
+/// A graph with what it runs on.
+struct Case { nodes: Vec<FilterNode>, source: Surf, room: Room, want: Area }
+fn Case.of(seed: u64) -> Case {
+    let d = Dice { s: seed * 7919 + 3 }
+    let nodes: Vec<FilterNode> = []
+    let n = 1 + d.next(9)
+    let spaces = d.next(3)
+    for i in 0..n {
+        let op = d.op(i)
+        let (a, b) = (d.pick(i), d.pick(i))
+        let crop: Vec<f32> = if d.next(6) == 0 { [d.f(-10.0, 30.0), d.f(-10.0, 30.0), d.f(4.0, 60.0), d.f(4.0, 60.0)] } else { [] }
+        nodes.push(FilterNode { op, a, b, linear: if spaces == 0 { false } else if spaces == 1 { true } else { d.next(2) == 0 }, crop })
+    }
+    let scales: [f32; 6] = [1.0, 1.0, 2.0, 0.5, 1.37, 0.81]
+    let k = scales[d.next(6)]
+    let j = if d.next(4) == 0 { scales[d.next(6)] } else { k }
+    let own = kilat.geom.Mat { a: k, b: 0.0, c: 0.0, d: j, e: if d.next(2) == 0 { 0.0 } else { d.f(0.0, 1.0) }, f: if d.next(2) == 0 { 0.0 } else { d.f(0.0, 1.0) } }
+    let source = d.content()
+    let want = if d.next(3) == 0 { let (x, y) = (d.next(30).to_i32() - 5, d.next(30).to_i32() - 5); Area { x0: x, y0: y, x1: x + 1 + d.next(60).to_i32(), y1: y + 1 + d.next(60).to_i32() } } else { source.at.grow(d.next(20).to_i32(), d.next(20).to_i32()) }
+    Case { nodes, source, room: Room { into: kilat.geom.Mat.id(), back: kilat.geom.Mat.id(), own, sx: std.f32.abs(k), sy: std.f32.abs(j), flat: true }, want }
+}
+fn Case.told(c: Case) -> str {
+    let s = ""
+    for i in 0..c.nodes.len() { s.push(describe(c.nodes[i], i)) }
+    s.push("\n  own ${c.room.own.a} ${c.room.own.d} ${c.room.own.e} ${c.room.own.f}, content ${c.source.at.x0},${c.source.at.y0} to ${c.source.at.x1},${c.source.at.y1}, wanted ${c.want.x0},${c.want.y0} to ${c.want.x1},${c.want.y1}")
+    s
+}
+fn describe(n: FilterNode, i: u64) -> str {
+    let s: str = match n.op {
+        .Blur { sx, sy } => "blur $sx $sy"
+        .Matrix { m } => "matrix bias ${m[19]}"
+        .Offset { dx, dy } => "offset $dx $dy"
+        .Flood { .. } => "flood"
+        .DropShadow { dx, dy, sx, .. } => "shadow $dx $dy $sx"
+        .Mix { blend } => match blend { .Over => "over", .SrcIn => "in", .SrcOut => "out", .Screen => "screen", .Multiply => "multiply", _ => "other mix" }
+        .Arithmetic { k1, k2, k3, k4 } => "arithmetic $k1 $k2 $k3 $k4"
+        .Merge { more } => "merge ${more.len()}"
+        .Table { lut } => "table ${lut[768]}"
+        .Turbulence { octaves, .. } => "noise $octaves"
+        .Displace { scale, x, y } => "displace $scale $x $y"
+        .Morph { rx, ry, dilate } => "morph $rx $ry $dilate"
+        .Convolve { bias, edge, keep, .. } => "convolve $bias $edge $keep"
+        .Tile { .. } => "tile"
+        .Light { .. } => "light"
+        .Image { .. } => "image"
+    }
+    "\n  $i: $s a=${n.a} b=${n.b} ${if n.linear { "linear" } else { "srgb" }}${if n.crop.len() == 4 { " crop ${n.crop[0]} ${n.crop[1]} ${n.crop[2]} ${n.crop[3]}" } else { "" }}"
+}
+test "steps that wait give what steps finished one by one give" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let all: u64 = 0
+        let told: str = ""
+        // GRAPHS=1000-9000 tries others, and GRAPHS=<file> writes the number of every result there.
+        let asked = std.sys.Env.var("GRAPHS") ?? ""
+        let ends: Vec<u64> = []
+        for x in asked.split("-") { ends.push(std.text.parse_u64(x) ?? 0) }
+        if ends.len() != 2 { ends = [0, 160] }
+        for seed in ends[0]..ends[1] {
+            let c = Case.of(seed)
+            let (lazy, strict) = (Store.new(), Store.new())
+            // Three times: what does not depend on the content is kept from the second time on.
+            for round in 0..3u32 {
+                let a = finished(run_loom(c.nodes, c.source.clone(), c.room, c.want, false, mut lazy), lazy)
+                let b = finished(run_loom(c.nodes, c.source.clone(), c.room, c.want, true, mut strict), strict)
+                if a != b { std.sys.Stdio.eprintln("graph $seed, time $round:${c.told()}") }
+                assert a == b
+                all = mix(all, a)
+                told.push("$seed $round $a\n")
+                lazy.keep.step(); strict.keep.step()
+            }
+        }
+        if asked.starts_with("/") { let b: Vec<u8> = []; for i in 0..told.len() { b.push(told.byte(i)) }; std.sys.Fs.write_atomic(asked, b)? }
+        // What the same graphs gave when every step was a picture of its own.
+        assert asked != "" || all == 14075491217154230346
+    }
+}

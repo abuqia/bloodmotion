@@ -1,0 +1,27 @@
+<!doctype html><html><head><meta charset="utf-8"><!-- at 0.7 -->
+<style>@property --ang{syntax:"<angle>";inherits:false;initial-value:40deg}
+@property --len{syntax:"<length>";inherits:false;initial-value:30px}
+@property --col{syntax:"<color>";inherits:true;initial-value:#0a0}
+@property --p{syntax:"<percentage>";inherits:false;initial-value:10%}
+@property --n{syntax:"<number>";inherits:false;initial-value:0}
+.cell>div{height:50px;margin:5px}
+.a{background:linear-gradient(var(--ang),red,blue)}.b{background:var(--col);width:var(--len)}
+.c{--len:80px;background:#eee}.in{width:var(--len);height:20px;background:#00f}
+@keyframes spin{to{--ang:400deg}}.d{background:conic-gradient(from var(--ang),red,yellow,blue);animation:spin 2s linear both}
+@keyframes grow{to{--p:90%}}.e{background:linear-gradient(90deg,#000 var(--p),#ccc 0);animation:grow 2s ease-in-out both}
+@keyframes hue{from{--col:red}to{--col:blue}}.f{background:var(--col);animation:hue 2s linear both}
+@keyframes un{from{--u:10px}to{--u:90px}}.g{background:#f0f;width:var(--u);animation:un 2s linear both}
+@keyframes cnt{to{--n:10}}.h{background:#088;width:calc(var(--n)*10px);animation:cnt 2s steps(4) both}
+.i{--col:var(--nope);background:var(--col)}.j{--len:initial;font-size:var(--len)}</style></head><body style="margin:0;background:#fff">
+<div data-composition-id="main" data-start="0" data-duration="4" data-width="600" data-height="120" style="position:relative;width:600px;height:120px;overflow:hidden">
+<div class="cell" style="position:absolute;left:0px;top:0px;width:120px;height:60px;overflow:hidden"><div class=a></div></div>
+<div class="cell" style="position:absolute;left:120px;top:0px;width:120px;height:60px;overflow:hidden"><div class=b></div></div>
+<div class="cell" style="position:absolute;left:240px;top:0px;width:120px;height:60px;overflow:hidden"><div class=c><div class=in></div></div></div>
+<div class="cell" style="position:absolute;left:360px;top:0px;width:120px;height:60px;overflow:hidden"><div class=d></div></div>
+<div class="cell" style="position:absolute;left:480px;top:0px;width:120px;height:60px;overflow:hidden"><div class=e></div></div>
+<div class="cell" style="position:absolute;left:0px;top:60px;width:120px;height:60px;overflow:hidden"><div class=f></div></div>
+<div class="cell" style="position:absolute;left:120px;top:60px;width:120px;height:60px;overflow:hidden"><div class=g></div></div>
+<div class="cell" style="position:absolute;left:240px;top:60px;width:120px;height:60px;overflow:hidden"><div class=h></div></div>
+<div class="cell" style="position:absolute;left:360px;top:60px;width:120px;height:60px;overflow:hidden"><div class=i></div></div>
+<div class="cell" style="position:absolute;left:480px;top:60px;width:120px;height:60px;overflow:hidden"><div class=j>x</div></div>
+</div></body></html>

@@ -1,0 +1,11 @@
+/// WebGL for page scripts on the system's EGL and GLES, opened only when a page asks for a context.
+Package {
+    name: "kilat.gl"
+    ffi: Ffi {
+        symbols: ["kgl_*"]
+        common: Link {
+            lib_dirs: ["lib"]
+            libs: ["kgl", "dl"]
+        }
+    }
+}

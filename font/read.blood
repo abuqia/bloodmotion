@@ -1,0 +1,72 @@
+namespace kilat.font
+
+// Font files are untrusted. Every reader answers 0 past the end of the data, so the code above them
+// needs no failure paths: it only has to bound its loops with `fit`.
+
+@inline
+priv fn be8(d: [u8], at: u64) -> u64 {
+    if at < d.len() { d[at].to_u64() } else { 0 }
+}
+@inline
+priv fn be16(d: [u8], at: u64) -> u64 {
+    let n = d.len()
+    if n < 2 || at > n - 2 { return 0 }
+    (d[at].to_u64() << 8) | d[at + 1].to_u64()
+}
+@inline
+priv fn be24(d: [u8], at: u64) -> u64 { (be8(d, at) << 16) | be16(d, at + 1) }
+@inline
+priv fn be32(d: [u8], at: u64) -> u64 { (be16(d, at) << 16) | be16(d, at + 2) }
+@inline
+priv fn si8(d: [u8], at: u64) -> i32 { be8(d, at).to_u8().to_i8().to_i32() }
+@inline
+priv fn si16(d: [u8], at: u64) -> i32 { be16(d, at).to_u16().to_i16().to_i32() }
+@inline
+priv fn si32(d: [u8], at: u64) -> i32 { be32(d, at).to_u32().to_i32() }
+
+/// How many of `count` records of `size` bytes really lie inside the data from `at` on.
+priv fn fit(d: [u8], at: u64, count: u64, size: u64) -> u64 {
+    if at >= d.len() { return 0 }
+    std.num.min(count, (d.len() - at) / size)
+}
+
+/// An offset stored at `from`, relative to `base`. 0 when the offset is null.
+priv fn link16(d: [u8], base: u64, from: u64) -> u64 {
+    let off = be16(d, from)
+    if off == 0 { 0 } else { base + off }
+}
+priv fn link32(d: [u8], base: u64, from: u64) -> u64 {
+    let off = be32(d, from)
+    if off == 0 { 0 } else { base + off }
+}
+
+/// A four letter tag as the number a font stores.
+priv fn tag(name: str) -> u64 {
+    let d: [u8] = name
+    let v: u64 = 0
+    for i in 0u64..4 {
+        let c: u64 = if i < d.len() { d[i].to_u64() } else { 32 }
+        v = (v << 8) | c
+    }
+    v
+}
+priv fn tag_name(t: u64) -> str {
+    let raw: Vec<u8> = []
+    for i in 0u64..4 { raw.push((t >> (24 - i * 8)).to_u8()) }
+    std.text.from_utf8_lossy(raw)
+}
+
+/// Where a table lies in the font's bytes. `len` is 0 when the font has no such table.
+@derive(Copy)
+pub struct Span {
+    pub at: u64 = 0
+    pub len: u64 = 0
+}
+fn Span.has(s: Span) -> bool { s.len > 0 }
+
+test "readers answer zero past the end" {
+    let d: Vec<u8> = b"\x01\x02\x03"
+    assert be16(d, 0) == 258 && be16(d, 2) == 0 && be16(d, 99) == 0 && be32(d, 3) == 0
+    assert fit(d, 1, 9, 2) == 1 && fit(d, 7, 9, 2) == 0
+    assert tag_name(tag("cv1")) == "cv1 "
+}

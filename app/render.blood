@@ -1,0 +1,190 @@
+/// A page to a finished film. Several copies of this program draw and encode short pieces of it side by side (`draw.blood`), one of them also says what the film sounds like. Pieces that an earlier film left are used again (`shelf.blood`).
+namespace kilat.app
+
+/// Frames per piece. A piece starts with a whole picture, so pieces can be joined without encoding again.
+priv const PIECE: u64 = 60
+priv const SAID: str = "\n--said--\n"
+priv const HZ: f64 = 48000.0
+
+/// What a page says about its sound. Tracks are named the way the page writes them, so this says where they are.
+fn heard(mut p: kilat.dom.Page) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, kilat.js.Vm, kilat.media.Pipe, kilat.gl.Gl } {
+    p.call("__kilat.sounds()", "sounds")
+    let lines: Vec<str> = []
+    for l in p.sound.0.split("\n") {
+        let f: Vec<str> = []
+        for x in l.split("\t") { f.push(x.clone()) }
+        if f.len() > 2 && f[0] == "track" { f[2] = p.files.path(f[2]) }
+        lines.push(std.text.join(f, "\t"))
+    }
+    std.text.join(lines, "\n")
+}
+/// Where the film goes when the order does not say: `renders/<project>_<time>` in the folder of the project.
+fn Order.place(o: Order) -> str needs { std.sys.Fs, kilat.media.Pipe } {
+    if o.out != "" { let t = if o.out.len() > 1 && o.out.ends_with("/") { o.out[0..o.out.len() - 1].clone() } else { o.out.clone() }; return if t.starts_with("/") { t } else { "${(try std.sys.Fs.resolve(".")).ok() ?? "."}/$t" } }
+    let ext = if o.format == "png-sequence" { "" } else { ".${o.format}" }
+    "${o.dir}/renders/${file_name(o.dir)}_${stamp_now()}$ext"
+}
+
+/// Runs the whole job. `args` are the words it came from, which the drawing processes read again.
+pub fn render(o: Order, args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, kilat.media.Pipe, kilat.js.Vm } fails { std.sys.IoError, Wrong } {
+    let t0 = std.perf.now_ns()
+    for i in o.idle { std.sys.Stdio.eprintln("$i has no meaning here and is ignored") }
+    let film = o.place()
+    let _ = (try std.sys.Fs.make_dir_all(folder_of(film))).ok()
+    let work = kilat.media.output("mktemp -d ${kilat.media.quoted("$film.XXXXXX")}").trim().clone()
+    if work == "" { fail Wrong { title: "Cannot write the film", hint: "There is no way to write next to $film." } }
+    let wrong: Option<Wrong> = .None
+    render_in(o, args, film, work, t0) catch { Wrong { title, hint } => { wrong = .Some(Wrong { title, hint }) }, _ => { wrong = .Some(Wrong { title: "Render failed", hint: "A file could not be written or read in $work." }) } }
+    std.sys.Fs.remove_tree(work)?
+    for t in ["looks", "shots"] { kilat.js.Vm.table_gone("$work/$t") }
+    if wrong is .Some(w) { fail w.clone() }
+}
+fn render_in(o0: Order, args: Vec<str>, film: str, work: str, t0: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, kilat.media.Pipe } fails { std.sys.IoError, Wrong } {
+    let o = o0.clone()
+    if o.codec == "png-sequence" { std.sys.Fs.make_dir_all("$work/frames")? }
+    let words: str = ""
+    let skip = false
+    for i in 1..args.len() {
+        // Variables go through a file: standard input can be read once, and the text may be long.
+        let a = args[i].clone()
+        if skip { skip = false; continue }
+        if a == "--variables" || a == "--variables-file" { skip = true; continue }
+        if a.starts_with("--variables=") || a.starts_with("--variables-file=") { continue }
+        words = "$words ${kilat.media.quoted(a)}"
+    }
+    if o.vars != "" { let b: Vec<u8> = []; for i in 0..o.vars.len() { b.push(o.vars.byte(i)) }; std.sys.Fs.write("$work/vars.json", b)?; words = "$words --variables-file ${kilat.media.quoted("$work/vars.json")}" }
+    let home = shelf_home(o)
+    let makers = if home == "" { "" } else { makers() }
+    if home != "" && o.keeps() { std.sys.Fs.write_atomic("$work/shelf", bytes_of("$home\n$makers"))? }
+    let crew: Vec<kilat.media.Stream> = []
+    let jobs = if o.jobs == 0 { cores() } else { o.jobs }
+    let share = std.num.max(1u64, cores() / jobs)
+    // One process for each core opens the page once and splits. With threads of their own they cannot, and each opens it for itself.
+    let together = share == 1 && jobs > 1
+    for i in 0..if together { 1u64 } else { jobs } {
+        let first = if together { " --first --crew $jobs" } else if i == 0 { " --first" } else { "" }
+        if kilat.media.Stream.open("${if together { "LP_NUM_THREADS=$${LP_NUM_THREADS:-0} MESA_SHADER_CACHE_DISABLE=$${MESA_SHADER_CACHE_DISABLE:-true} " } else { "" }}BLOOD_THREADS=$share nice -n 4 \"$$(readlink /proc/$$PPID/exe)\" piece$words --workers $jobs --work ${kilat.media.quoted(work)} --seat $i$first || { : > ${kilat.media.quoted("$work/broken")}; exit 1; }", "r") is .Some(s) { crew.push(s) }
+    }
+    let wrong: Option<Wrong> = .None
+    let sound = false
+    let tries: u64 = 0
+    let t1 = t0
+    // What the join needs to know about the page.
+    let s = Shape { w: 0, h: 0, num: 30, den: 1, frames: 0, len: PIECE }
+    if crew.len() > 0 && crew[0].until(SAID) is .Some(said) {
+        let lines: Vec<str> = []
+        for l in said.split("\n") { lines.push(l.clone()) }
+        t1 = std.perf.now_ns()
+        if lines[0] == "wrong" { wrong = .Some(Wrong { title: lines[1].clone(), hint: if lines.len() > 2 { lines[2].clone() } else { "" } }) } else {
+            let v: Vec<f64> = []
+            for x in lines[0].split(" ") { v.push(std.num.parse_f64(x) ?? 0.0) }
+            let (from, to) = (v[6].to_u64(), v[7].to_u64())
+            s = Shape { w: v[0].to_u32(), h: v[1].to_u32(), num: v[3].to_u64(), den: v[4].to_u64(), frames: to - from, len: PIECE }
+            s.len = o.piece_len(s)
+            if lines[1] != "" { wrong = .Some(Wrong { title: "Unknown sound effects", hint: "This program does not know: ${lines[1]}" }) }
+            let mix = kilat.sound.Mix.read(said)
+            let known = if home == "" || o.keep { "" } else { "$home/sound/${sound_name(makers, said)}.m4a" }
+            if !mix.silent() && wrong is .None && o.format != "gif" && known != "" { sound = take_sound(known, "$work/a.m4a") }
+            if !mix.silent() && wrong is .None && o.format != "gif" && !sound {
+                let bad: Vec<str> = []
+                let all = mix.play(v[2], mut bad)
+                for b in bad { std.sys.Stdio.eprintln("no sound from $b") }
+                if to - from < v[5].to_u64() { let per = s.den.to_f64() / s.num.to_f64() * HZ; all = cut_out(all, std.f64.round(from.to_f64() * per).to_u64(), std.f64.round(s.frames.to_f64() * per).to_u64()) }
+                if o.keep { std.sys.Fs.write("$film.f32", all.bytes())? }
+                if all.deliver("$work/a.m4a") is .Some(k) { sound = true; tries = k }
+                if !sound { wrong = .Some(Wrong { title: "Render failed", hint: "The sound could not be encoded." }) }
+                if sound && known != "" && bad.len() == 0 { leave_sound("$work/a.m4a", known) }
+            }
+        }
+    } else { wrong = .Some(Wrong { title: "Render failed", hint: "The page did not open." }) }
+    let t2 = std.perf.now_ns()
+    for c in crew { let (_, code) = c.rest(); if code != 0 && wrong is .None { wrong = .Some(Wrong { title: "Render failed", hint: "A drawing process ended with $code." }) } }
+    if wrong is .Some(w) { fail w.clone() }
+    let t3 = std.perf.now_ns()
+    let parts = parts_of(work, s)?
+    let list: Vec<str> = []
+    let asked: Vec<Found> = []
+    let fresh: u64 = 0
+    for i in 0..parts.len() {
+        if !there("$work/p$i/ok") { fail Wrong { title: "Render failed", hint: "Piece $i of the film is missing." } }
+        if parts[i].kept is .None { fresh += parts[i].n }
+        list.push("p$i/${o.piece_name()}")
+    }
+    let i: u64 = 0
+    while i < jobs || there("$work/found.$i") { if (try std.sys.Fs.read("$work/found.$i")).ok() is .Some(b) { add_found(mut asked, std.text.from_utf8(b) ?? "") }; i += 1 }
+    asked.sort_by_key(|f: Found| -> str { f.line() })
+    let lost: u64 = 0
+    for f in asked { if f.bad() { lost += 1; std.sys.Stdio.eprintln(f.told()) } }
+    if lost > 0 && o.strict { fail Wrong { title: "Render failed", hint: "The page uses $lost things this program cannot draw or play (--strict mode). Render it with HyperFrames." } }
+    if o.codec == "png-sequence" {
+        std.sys.Fs.make_dir_all(film)?
+        let said = kilat.media.output("cd ${kilat.media.quoted(work)} && { [ ! -f a.m4a ] || mv -f a.m4a ${kilat.media.quoted("$film/audio.m4a")}; } 2>&1; find frames -name 'frame_*.png' -exec mv -f -t ${kilat.media.quoted(film)} {} + 2>&1")
+        if said != "" { fail Wrong { title: "Render failed", hint: "The pictures could not be put in place: $said" } }
+    } else {
+        let name = "film.${o.format}"
+        let said = if o.native && o.codec == "h264" && !o.in_one_go() && join(o, s, work, list, sound, name)? { "" } else { kilat.media.output("cd ${kilat.media.quoted(work)} && ${o.join_command(s, list, sound, name)}") }
+        if !(std.sys.Fs.exists("$work/$name")?) { fail Wrong { title: "Render failed", hint: "Joining the pieces failed: $said" } }
+        std.sys.Fs.rename("$work/$name", film)?
+    }
+    if !o.quiet && !o.json { std.sys.Stdio.eprintln("${s.frames} frames, ${if fresh < s.frames { "$fresh of them new, " } else { "" }}page ${since(t0, t1)} ms, sound ${since(t1, t2)} ms in $tries encodings, drawn after ${since(t0, t3)} ms, done after ${since(t0, std.perf.now_ns())} ms\nfilm: $film") }
+    if home != "" && o.keeps() && fresh > 0 { leave_pieces(home, shelf_dir(home, makers, o, s), o, work, parts)? }
+}
+/// Makes the MP4 file of its pieces without ffmpeg. False when they are not of one kind, or too large for one file of this kind.
+fn join(o: Order, s: Shape, work: str, list: Vec<str>, sound: bool, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let heard: Vec<u8> = if sound { std.sys.Fs.read("$work/a.m4a")? } else { [] }
+    let odd = if o.chroma == "444" { 0u32 } else { 1u32 }
+    let film = kilat.h264.Film.new(s.w + (s.w & odd), s.h + (s.h & odd), s.num, s.den)
+    for p in list { film.add(std.sys.Fs.read("$work/$p")?) }
+    let .Some(head) = film.head(heard) else { return false }
+    let .Some(to) = (try std.sys.Fs.open("$work/$name", .Truncate)).ok() else { return false }
+    let good = (try std.sys.Fs.write_all(to, head)).is_ok()
+    for i in 0..list.len() {
+        let part: Vec<u8> = []
+        film.body((try std.sys.Fs.read("$work/${list[i]}")).ok() ?? [], heard, mut part)
+        if i + 1 == list.len() { film.tail(heard, mut part) }
+        good = good && (try std.sys.Fs.write_all(to, part)).is_ok()
+    }
+    let _ = (try std.sys.Fs.close(move to)).ok()
+    good
+}
+/// The pieces the processes agreed on.
+fn parts_of(work: str, s: Shape) -> Vec<Part> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Part> = []
+    if !there("$work/plan/list") { cut(mut out, 0, s.frames, s.len, 1); return out }
+    parts_in(words_of(std.sys.Fs.read("$work/plan/list")?))
+}
+/// Puts the new pieces on the shelf, which holds a gigabyte at most, and no more than a fifth of what the disk has left.
+fn leave_pieces(home: str, dir: str, o: Order, work: str, parts: Vec<Part>) needs { std.sys.Fs, std.sys.Process, kilat.media.Pipe } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let shelf = Shelf { dir: dir.clone(), ext: o.piece_ext(), ..Shelf.none() }
+    for i in 0..parts.len() { if parts[i].kept is .None { shelf.leave("$work/p$i/${o.piece_name()}", words_of(std.sys.Fs.read("$work/p$i/looks")?))? } }
+    let room = (std.text.parse_u64(kilat.media.output("df -Pk ${kilat.media.quoted(home)} | awk 'NR==2 {print $$4}'").trim()) ?? 0) * 1024
+    trim_shelf(home, std.num.min(1u64 << 30, room / 5))
+}
+/// A name for the finished sound: what the page says about it, and which files it is made of.
+fn sound_name(makers: str, said: str) -> str needs { std.sys.Fs } {
+    let t: str = "$makers\n$said"
+    for l in said.split("\n") {
+        let f: Vec<str> = []
+        for x in l.split("\t") { f.push(x.clone()) }
+        if f.len() > 2 && f[0] == "track" { t.push("\n${file_facts(f[2])}") }
+    }
+    hex(text_key(t))
+}
+fn take_sound(from: str, to: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.set_times(from, .Omit, .Now)).ok() is .None { return false }
+    (try std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions {})).ok() is .Some(_)
+}
+fn leave_sound(from: str, to: str) needs { std.sys.Fs, std.sys.Process } {
+    let part = "$to.${std.sys.Process.pid()}"
+    let _ = (try std.sys.Fs.make_dir_all(folder_of(to))).ok()
+    if (try std.sys.Fs.copy_file_with(from, part, std.sys.CopyOptions {})).ok() is .Some(_) { let _ = (try std.sys.Fs.rename(part, to)).ok() }
+}
+fn cut_out(w: kilat.sound.Wave, at: u64, n: u64) -> kilat.sound.Wave {
+    let o = kilat.sound.Wave.still(n)
+    for i in 0..n { if at + i < w.l.len() { o.l[i] = w.l[at + i]; o.r[i] = w.r[at + i] } }
+    o
+}
+/// How many processors this machine lets us use.
+fn cores() -> u64 needs { kilat.media.Pipe } { std.num.max(1u64, std.text.parse_u64(kilat.media.output("nproc").trim()) ?? 1) }
+fn since(a: u64, b: u64) -> u64 { (b - a) / 1000000 }

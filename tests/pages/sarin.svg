@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 1260">
+  <defs>
+    <filter id="sariPaper" x="-18%" y="-12%" width="136%" height="130%" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="0.61" numOctaves="3" seed="7" result="n"/>
+      <feColorMatrix in="n" type="matrix" values="0 0 0 0 .32  0 0 0 0 .26  0 0 0 0 .18  .55 0 0 0 -.16" result="g"/>
+      <feComposite in="g" in2="SourceGraphic" operator="in" result="gi"/>
+      <feOffset in="SourceAlpha" dx="-2.5" dy="-3" result="ro"/>
+      <feComposite in="SourceAlpha" in2="ro" operator="out" result="rim"/>
+      <feFlood flood-color="#fff8e8" flood-opacity=".72"/>
+      <feComposite in2="rim" operator="in" result="rc"/>
+      <feGaussianBlur in="SourceAlpha" stdDeviation="6" result="sb"/>
+      <feOffset in="sb" dx="7" dy="12" result="so"/>
+      <feFlood flood-color="#3a2417" flood-opacity=".34"/>
+      <feComposite in2="so" operator="in" result="sh"/>
+      <feMerge><feMergeNode in="sh"/><feMergeNode in="SourceGraphic"/><feMergeNode in="gi"/><feMergeNode in="rc"/></feMerge>
+    </filter>
+    <filter id="sariFlat" x="-18%" y="-12%" width="136%" height="130%" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="0.61" numOctaves="3" seed="7" result="n"/>
+      <feColorMatrix in="n" type="matrix" values="0 0 0 0 .32  0 0 0 0 .26  0 0 0 0 .18  .55 0 0 0 -.16" result="g"/>
+      <feComposite in="g" in2="SourceGraphic" operator="in" result="gi"/>
+      <feOffset in="SourceAlpha" dx="-2.5" dy="-3" result="ro"/>
+      <feComposite in="SourceAlpha" in2="ro" operator="out" result="rim"/>
+      <feFlood flood-color="#fff8e8" flood-opacity=".62"/>
+      <feComposite in2="rim" operator="in" result="rc"/>
+      <feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="gi"/><feMergeNode in="rc"/></feMerge>
+    </filter>
+  </defs>
+
+  <ellipse cx="280" cy="1236" rx="188" ry="26" fill="#7a5638" opacity=".2"/>
+
+  <g>
+    <!-- skirt back layer -->
+    <path d="M198 560h164c26 190 42 380 46 560 2 58-4 96-10 114H162c-6-18-12-56-10-114 4-180 20-370 46-560z" fill="#3d405b" opacity=".9"/>
+    <path d="M198 560h164c22 170 36 340 40 500-58-20-186-20-244 0 4-160 18-330 40-500z" fill="#46506f"/>
+
+    <!-- shoes -->
+    <path d="M196 1168c-4 28-2 54 10 66h58c6-18 2-40-8-58z" fill="#3d405b"/>
+    <path d="M364 1168c4 28 2 54-10 66h-58c-6-18-2-40 8-58z" fill="#3d405b"/>
+
+    <!-- torso / blouse with stacked cut edge -->
+    <path d="M174 344c34-40 82-58 106-58 24 0 72 18 106 58 24 46 34 112 36 200H138c2-88 12-154 36-200z" fill="#e7e1c9"/>
+    <path d="M180 348c32-38 78-54 100-54 22 0 68 16 100 54 22 44 32 106 34 190H158c2-84 0-146 22-190z" fill="#f4f1de"/>
+    <path d="M174 344c-10 40-16 90-20 132 32-16 58-22 86-24-12-40-30-82-66-108z" fill="#e6e0c8"/>
+    <path d="M386 344c10 40 16 90 20 132-32-16-58-22-86-24 12-40 30-82 66-108z" fill="#e6e0c8"/>
+
+    <!-- neck -->
+    <path d="M248 236h64v92h-64z" fill="#d49a70"/>
+    <path d="M248 292c20 12 44 12 64 0v36h-64z" fill="#c58c63" opacity=".7"/>
+
+    <!-- head -->
+    <ellipse cx="280" cy="166" rx="84" ry="98" fill="#dba57b"/>
+    <ellipse cx="200" cy="184" rx="18" ry="25" fill="#d49a70"/>
+    <ellipse cx="360" cy="184" rx="18" ry="25" fill="#d49a70"/>
+    <circle cx="200" cy="198" r="6" fill="#f2cc8f"/><circle cx="360" cy="198" r="6" fill="#f2cc8f"/>
+
+    <!-- hair -->
+    <path d="M204 160c-6-82 38-132 92-132 58 0 96 50 90 134-8-38-20-64-40-80-24 20-78 26-116 20-12 16-22 36-26 58z" fill="#3d405b"/>
+    <circle cx="366" cy="82" r="46" fill="#3d405b"/>
+    <circle cx="366" cy="82" r="46" fill="none" stroke="#2f3249" stroke-width="7"/>
+    <path d="M208 150c-12 38-12 82 2 116 6-40 2-82 6-116z" fill="#3d405b"/>
+    <path d="M352 146c14 40 12 86-4 122-4-42 2-84-4-122z" fill="#3d405b"/>
+
+    <!-- face -->
+    <path d="M232 142c12-7 26-7 38 0M302 142c12-7 26-7 38 0" stroke="#4b3340" stroke-width="6" stroke-linecap="round" fill="none"/>
+    <ellipse cx="250" cy="170" rx="9" ry="11" fill="#2f2b36"/>
+    <ellipse cx="312" cy="170" rx="9" ry="11" fill="#2f2b36"/>
+    <circle cx="253" cy="166" r="3" fill="#fff8e8"/><circle cx="315" cy="166" r="3" fill="#fff8e8"/>
+    <path d="M280 176c4 13 2 20-6 22" stroke="#bd835c" stroke-width="4.5" fill="none" stroke-linecap="round"/>
+    <path d="M258 226c14-5 30-5 44 0" stroke="#9c4f45" stroke-width="6" fill="none" stroke-linecap="round"/>
+    <ellipse cx="230" cy="208" rx="17" ry="10" fill="#e07a5f" opacity=".26"/>
+    <ellipse cx="330" cy="208" rx="17" ry="10" fill="#e07a5f" opacity=".26"/>
+
+    <!-- arms behind apron -->
+    <path d="M180 360c-28 42-42 118-34 186 6 52 22 82 52 98l38-50c-22-20-32-46-36-86-4-50 2-94 16-126z" fill="#f4f1de"/>
+    <path d="M382 360c28 42 42 118 34 186-6 52-22 82-52 98l-38-50c22-20 32-46 36-86 4-50-2-94-16-126z" fill="#f4f1de"/>
+    <path d="M190 644c-6 36 4 68 30 86l32-44c-16-16-24-30-26-52z" fill="#dba57b"/>
+    <path d="M372 644c6 36-4 68-30 86l-32-44c16-16 24-30 26-52z" fill="#dba57b"/>
+
+    <!-- apron layers -->
+    <path d="M218 402c14 18 34 30 62 30s48-12 62-30c-36-16-88-16-124 0z" fill="#e0b57a"/>
+    <path d="M210 430h140c14 62 24 150 28 234 4 128 0 302-4 430-52-14-132-14-184 0-4-128-8-302-4-430 4-84 14-172 24-234z" fill="#f2cc8f"/>
+    <path d="M218 438c-10 62-18 148-20 232-2 126 2 300 6 426 20 6 40 10 60 12-8-140-12-306-8-444 2-80 8-158 16-226z" fill="#e2b878" opacity=".85"/>
+    <path d="M236 470h88M230 560h132" stroke="#d3a968" stroke-width="4" opacity=".65"/>
+    <path d="M214 434c40 16 92 16 132 0" stroke="#c99a5e" stroke-width="5" fill="none"/>
+    <path d="M254 1084h52v96h-52z" fill="#e7e1c9" opacity=".7"/>
+
+    <!-- hands in front of the apron -->
+    <path d="M142 690c-8 20-6 40 6 52 12 12 30 10 40-2l-6-46z" fill="#dba57b"/>
+    <path d="M418 690c8 20 6 40-6 52-12 12-30 10-40-2l6-46z" fill="#dba57b"/>
+    <path d="M150 702c4 12 6 24 6 34M410 702c-4 12-6 24-6 34" stroke="#bd835c" stroke-width="3.5" fill="none" stroke-linecap="round"/>
+
+    <!-- loose apron tie -->
+    <path d="M340 556c22 18 44 40 56 70-16 2-32-4-46-18z" fill="#e07a5f"/>
+    <path d="M332 564c-14 22-20 48-18 76 14-8 26-24 34-48z" fill="#e07a5f" opacity=".9"/>
+  </g>
+</svg>

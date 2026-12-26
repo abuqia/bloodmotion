@@ -1,0 +1,5 @@
+<!doctype html><!-- drawImage with a source that reaches beyond the picture: the target shrinks by the same share --><html><body style="margin:0"><div id="r" data-composition-id="main" data-start="0" data-duration="1" data-width="300" data-height="200" style="position:relative;width:300px;height:200px;background:#fff"><canvas id="c" width="300" height="200"></canvas></div><script>
+const a = document.createElement('canvas'); a.width = 40; a.height = 30; const q = a.getContext('2d'); q.fillStyle = '#d43'; q.fillRect(0, 0, 40, 30); q.fillStyle = '#27c'; q.fillRect(6, 6, 28, 18);
+const g = document.getElementById('c').getContext('2d'), put = (x, y, ...s) => { g.strokeStyle = '#999'; g.strokeRect(x + .5, y + .5, 60, 60); g.drawImage(a, ...s, x, y, 60, 60); };
+put(10, 10, 0, 0, 40, 30); put(80, 10, 30, 0, 20, 30); put(150, 10, -10, -10, 40, 30); put(220, 10, 20, 15, 40, 30); put(10, 110, -10, 0, 60, 60); put(80, 110, 50, 0, 10, 10); g.drawImage(a, 30, 20, -20, 40, 210, 170, -60, -60); g.drawImage(a, 0, 0, 48, 30, 220.4, 110.3, 60, 60);
+</script></body></html>

@@ -1,0 +1,12 @@
+<!DOCTYPE html><!-- at 0.5 -->
+<!-- `perspective` counts for the children of an element. An element between them, of whatever kind, takes the depth away. -->
+<style>body{margin:0}#h{position:relative;width:640px;height:360px;overflow:hidden;background:#fff}.p{position:absolute;width:140px;height:150px;perspective:200px;background:#eee}.t{width:90px;height:80px;margin:20px;background:linear-gradient(90deg,#d33,#33d);transform:rotateY(50deg)}.a{position:absolute;inset:0}</style>
+<div id="h" data-composition-id="main" data-start="0" data-duration="1" data-width="640" data-height="360">
+<div class="p" style="left:10px;top:10px"><div class="t"></div></div>
+<div class="p" style="left:165px;top:10px"><div><div class="t"></div></div></div>
+<div class="p" style="left:320px;top:10px"><div class="a"><div class="t"></div></div></div>
+<div class="p" style="left:475px;top:10px"><span><div class="t" style="display:inline-block"></div></span></div>
+<div class="p" style="left:10px;top:185px"><div style="display:contents"><div class="t"></div></div></div>
+<div class="p" style="left:165px;top:185px"><div style="overflow:hidden"><div class="t"></div></div></div>
+<div class="p" style="left:320px;top:185px"><div style="opacity:.8"><div class="t"></div></div></div>
+<div class="p" style="left:475px;top:185px"><div style="transform-style:preserve-3d"><div class="t"></div></div></div></div>

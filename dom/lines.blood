@@ -1,0 +1,722 @@
+namespace kilat.dom
+
+/// A spot between two glyphs or items, and how wide the line is up to it.
+@derive(Copy)
+priv struct Spot { item: u64, glyph: u64, w: f32 }
+
+/// What an inline box adds above and below the baseline.
+@derive(Copy)
+priv struct Reach { up: f32, down: f32, shift: f32, asc: f32, desc: f32, edge: u8, more: f32 = 0.0 }
+
+priv fn reach(st: Style, f: Fonts, list: u32) -> Reach {
+    let (a, d, normal) = f.height(list, st.inh.size)
+    let (a, d) = central(st.inh, a, d)
+    let (over, under) = if st.inh.line_kind == 0 { let half = half_lead(normal - a - d); (half, normal - a - d - half) } else {
+        let lh = line_64ths(st.inh)
+        let half = half_lead(lh - a - d)
+        (half, lh - a - d - half)
+    }
+    // The signs of `text-emphasis` use the room between lines first. Chrome counts half an em for them, on top of the em of the text as the typographic values lay it out.
+    let was = over
+    if st.inh.sign != "" && f.lists[list.to_u64()].len() > 0 {
+        let em = f.faces[f.lists[list.to_u64()][0].to_u64()].metrics.em_up
+        if st.inh.sign_low { under = most(under, std.f32.ceil((1.5 - em) * st.inh.size - 0.001) - d) } else { over = most(over, std.f32.ceil((em + 0.5) * st.inh.size - 0.001) - a) }
+    }
+    Reach { up: a + over, down: d + under, shift: 0.0, asc: a, desc: d, edge: 0, more: over - was }
+}
+
+/// A line height that is not `normal`. Blink rounds one in pixels to the nearest 64th. For a bare number it rounds the size of the font that way, and cuts what comes out.
+priv fn line_64ths(t: Inh) -> f32 { if t.line_kind == 1 { lu(t.line * nearest_64th(t.size) / 100.0) } else { nearest_64th(t.line) } }
+/// Half of what a line is higher than its letters, in whole pixels rounded down. Blink halves whole 64ths first, towards zero, so a hair under -20 is still -10.
+priv fn half_lead(v: f32) -> f32 { std.f32.floor(std.f32.trunc(v * 32.0) / 64.0) }
+priv fn nearest_64th(v: f32) -> f32 { round(v * 64.0) / 64.0 }
+
+/// Breaks the inline content of `b` into lines `w` wide. Returns the widest line and the height. With `probe` nothing is stored.
+pub fn Layout.line_run(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32, w: f32, h: f32, probe: bool) -> (f32, f32) {
+    let i = b.to_u64()
+    let st = s[l.boxes[i].style.to_u64()]
+    let items = l.boxes[i].items.clone()
+    let free = !probe && l.floats.len() > 0
+    for it in items { if it.kind == 6 { if probe { let _ = l.intrinsic(s, f, it.box) } else { free = true } } }
+    for it in items { if it.kind == 3 { l.put_atomic(s, f, it.box, w, h, probe) } else if it.kind == 1 { l.edge(s, it.box, w) } }
+    let limit = w
+    if !probe && st.inh.balance == 1 && st.inh.wrap { limit = l.balanced(s, f, items, w) }
+    if probe {
+        let (_, widest, _) = l.count_lines(s, f, items, limit, st.inh.indent.of(0.0), w == 0.0, true)
+        return (lu_up(widest), 0.0)
+    }
+    l.boxes[i].lines.clear()
+    l.boxes[i].frags.clear()
+    if free { return l.line_beside(s, f, b, items, w) }
+    let (left, top) = (edges(l.boxes[i], 3), edges(l.boxes[i], 0))
+    // The signs over the first line reach into the padding and the margin above the block before they push the line down.
+    let y: f32 = if st.inh.sign != "" { 0.0 - least(reach(st, f, l.boxes[i].list).more, most(l.boxes[i].margin[0], 0.0) + l.boxes[i].padding[0]) } else { 0.0 }
+    let tower: f32 = 0.0
+    for it in items { if it.kind == 3 { tower = most(tower, l.boxes[it.box.to_u64()].above) } }
+    if tower > 0.0 { let r = reach(st, f, l.boxes[i].list); y -= least(most(0.0, tower - r.up + r.asc), most(l.boxes[i].margin[0], 0.0) + l.boxes[i].padding[0]) }
+    let at = Spot { item: 0, glyph: 0, w: 0.0 }
+    let widest: f32 = 0.0
+    let open: Vec<u32> = []
+    let indent = st.inh.indent.of(w)
+    let n: u32 = 0
+    let worn = l.dressed_items(items)
+    let plan: Vec<f32> = if st.inh.balance == 2 && st.inh.wrap && worn is .None && st.clamp == 0 { l.pretty(s, f, items, w, indent) } else { [] }
+    while at.item < items.len() {
+        if n == 0 { if worn is .Some(v) {
+            let end = l.scan_line(s, f, v, at, limit - indent, false, false)
+            let next = l.after_newline(s, f, v, end)
+            l.set_line(s, f, b, v, at, end, left + indent, top + y, w - indent, end.item >= v.len() || next.item != end.item || next.glyph != end.glyph, mut open, false)
+            n = 1
+            y += l.boxes[i].lines[0].h
+            widest = end.w
+            if next.item < items.len() { next.glyph = l.undress(f, items[next.item], v[next.item], next.glyph) }
+            at = next
+            continue
+        } }
+        let end = l.scan_line(s, f, items, at, if n.to_u64() < plan.len() { plan[n.to_u64()] } else { limit - (if n == 0 { indent } else { 0.0 }) }, false, false)
+        n += 1
+        let next = l.after_newline(s, f, items, end)
+        let forced = next.item != end.item || next.glyph != end.glyph
+        let last = end.item >= items.len()
+        if st.clamp > 0 && n == st.clamp && !last { l.set_line(s, f, b, items, at, end, left + (if n == 1 { indent } else { 0.0 }), top + y, w, false, mut open, true); let k = l.boxes[i].lines.len() - 1; y += l.boxes[i].lines[k].h; widest = most(widest, end.w); break }
+        l.set_line(s, f, b, items, at, end, left + (if n == 1 { indent } else { 0.0 }), top + y, w - (if n == 1 { indent } else { 0.0 }), last || forced, mut open, false)
+        let k = l.boxes[i].lines.len() - 1
+        y += l.boxes[i].lines[k].h
+        widest = most(widest, end.w)
+        at = next
+    }
+    let lines = l.boxes[i].lines
+    if lines.len() > 0 {
+        let (a, z) = (lines[0].base, lines[lines.len() - 1].base)
+        l.boxes[i].base = a
+        l.boxes[i].last_base = z
+    }
+    (widest, y)
+}
+/// Lines that share their block with floats. Each one is as wide as the room between them.
+priv fn Layout.line_beside(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32, items: Vec<Item>, w: f32) -> (f32, f32) {
+    let i = b.to_u64()
+    let st = s[l.boxes[i].style.to_u64()]
+    let (left, top) = (edges(l.boxes[i], 3), edges(l.boxes[i], 0))
+    let (cl, ct) = (l.fx + left, l.fy + top)
+    let strut = reach(st, f, l.boxes[i].list)
+    let tall = std.f32.max(strut.up + strut.down, 0.02)
+    let indent = st.inh.indent.of(w)
+    let y: f32 = 0.0
+    let at = Spot { item: 0, glyph: 0, w: 0.0 }
+    let open: Vec<u32> = []
+    let n: u32 = 0
+    let widest: f32 = 0.0
+    let placed: u64 = 0
+    let plain = items.clone()
+    let worn = l.dressed_items(plain)
+    while at.item < plain.len() {
+        let items: Vec<Item> = if n == 0 && worn is .Some(v) { v.clone() } else { plain.clone() }
+        // Floats that nothing follows make no line.
+        let some = false
+        for k in at.item..items.len() { if items[k].kind != 5 && items[k].kind != 6 && !(items[k].kind == 0 && l.boxes[items[k].box.to_u64()].shaped == NONE) { some = true } }
+        if !some {
+            for k in std.num.max(at.item, placed)..items.len() {
+                if items[k].kind == 6 { let q = l.set_float(s, f, items[k].box, w, cl, cl + w, ct + y); l.hang_float(b, q, items[k].box) }
+                if items[k].kind == 5 { l.boxes[items[k].box.to_u64()].sx = left; l.boxes[items[k].box.to_u64()].sy = top + y }
+            }
+            break
+        }
+        let gap = if n == 0 { indent } else { 0.0 }
+        let later: Vec<u32> = []
+        let end = at
+        let (a, z) = (cl, cl + w)
+        loop {
+            let band = l.band(ct + y, ct + y + tall, cl, cl + w, true)
+            a = band.0
+            z = band.1
+            end = l.scan_line(s, f, items, at, z - a - gap, false, false)
+            if end.w > z - a - gap + 0.02 && z - a < w {
+                let next = l.next_edge(ct + y)
+                if next > ct + y { y = next - ct; continue }
+            }
+            // The first float of this line that has no place yet.
+            let k = std.num.max(at.item, placed)
+            while k < items.len() && k < end.item && items[k].kind != 6 { k += 1 }
+            if k >= items.len() || k >= end.item { break }
+            placed = k + 1
+            let full = l.size_float(s, f, items[k].box, w)
+            let before = l.scan_line(s, f, items.slice(0, k), at, 1000000.0, false, false).w
+            if later.len() == 0 && before + full <= z - a - gap + 0.02 { let q = l.set_float(s, f, items[k].box, w, cl, cl + w, ct + y); l.hang_float(b, q, items[k].box) }
+            else { later.push(items[k].box) }
+        }
+        n += 1
+        let next = l.after_newline(s, f, items, end)
+        let forced = next.item != end.item || next.glyph != end.glyph
+        let last = end.item >= items.len()
+        let cut = st.clamp > 0 && n == st.clamp && !last
+        l.set_line(s, f, b, items, at, end, left + a - cl + gap, top + y, z - a - gap, last || forced, mut open, cut)
+        let k = l.boxes[i].lines.len() - 1
+        y += l.boxes[i].lines[k].h
+        widest = most(widest, end.w)
+        for x in later { let q = l.set_float(s, f, x, w, cl, cl + w, ct + y); l.hang_float(b, q, x) }
+        if cut { break }
+        if n == 1 && next.item < plain.len() { next.glyph = l.undress(f, plain[next.item], items[next.item], next.glyph) }
+        at = next
+    }
+    let lines = l.boxes[i].lines
+    if lines.len() > 0 {
+        let (p, q) = (lines[0].base, lines[lines.len() - 1].base)
+        l.boxes[i].base = p
+        l.boxes[i].last_base = q
+    }
+    (widest, y)
+}
+/// Notes where a float in a text ended up. (x, y) counts from the block all floats share.
+priv fn Layout.hang_float(mut l: Layout, b: u32, at: (f32, f32), k: u32) {
+    let n = k.to_u64()
+    l.boxes[n].x = at.0 - l.fx
+    l.boxes[n].y = at.1 - l.fy
+    let bx = l.boxes[n]
+    l.boxes[b.to_u64()].frags.push(Frag { kind: 1, box: k, x: bx.x, y: bx.y, w: bx.w, h: bx.h, from: 0, to: 0, base: 0.0, extra: 0.0, starts: true, ends: true })
+}
+priv fn lu_up(v: f32) -> f32 { std.f32.ceil(v * 64.0 - 0.001) / 64.0 }
+
+pub fn Layout.put_atomic(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32, w: f32, h: f32, probe: bool) {
+    let i = b.to_u64()
+    if probe { let _ = l.intrinsic(s, f, b); return }
+    let st = s[l.boxes[i].style.to_u64()]
+    l.edge(s, b, w)
+    if l.boxes[i].kind == .Picture { l.put(s, f, b, w, h, OPEN, OPEN); return }
+    let given = size_of(st.w, w, wide(l.boxes[i]), st.border_box)
+    let own_h = size_of(st.h, h, tall(l.boxes[i]), st.border_box)
+    if is_open(given) && st.aspect > 0.0 && !is_open(own_h) { given = from_height(st, l.boxes[i], own_h) }
+    if is_open(given) {
+        let (lo, hi) = l.intrinsic(s, f, b)
+        l.edge(s, b, w)
+        let room = w - l.boxes[i].margin[1] - l.boxes[i].margin[3]
+        given = if st.w.kind >= MIN_CONTENT { l.size_word(s, f, b, st.w, room) } else { least(most(lo, room), hi) }
+    }
+    let fw = l.clamp_w(s, f, b, given, w)
+    l.put(s, f, b, w, h, fw, OPEN)
+}
+pub fn Layout.atomic_width(l: Layout, b: u32, probe: bool, narrow: bool) -> f32 {
+    let x = l.boxes[b.to_u64()]
+    (if probe { if narrow { x.min_c } else { x.max_c } } else { x.w }) + x.margin[1] + x.margin[3]
+}
+
+/// Finds where the line that starts at `at` ends. `w` in the result leaves out hanging spaces.
+pub const SOFT: str = "\u{ad}"
+/// Whether the letter at `byte` comes right after a soft hyphen.
+priv fn after_soft(t: str, byte: u64) -> bool { byte >= 2 && t.byte(byte - 1) == 0xad && t.byte(byte - 2) == 0xc2 }
+pub fn Layout.scan_line(l: Layout, s: Vec<Style>, f: Fonts, items: Vec<Item>, at: Spot, w: f32, narrow: bool, probe: bool) -> Spot {
+    let x: f32 = 0.0
+    let solid: f32 = 0.0
+    let good: Option<Spot> = .None
+    let begun = false
+    let room = w + 0.02
+    // Whether what came last may be parted from what follows: a space in a `nowrap` piece may not, one before it may.
+    let soft = true
+    // A line breaks before the elements that open there, not between them and their text.
+    let front: Option<(u64, f32)> = .None
+    // Boxes with `box-decoration-break: clone` that go on from the line before start with their left edge, and every one keeps room for its right edge.
+    if at.item < items.len() && (at.item > 0 || at.glyph > 0) {
+        let up = l.boxes[items[at.item].box.to_u64()].parent
+        while up != NONE && l.boxes[up.to_u64()].kind == .Inline {
+            if s[l.boxes[up.to_u64()].style.to_u64()].break_clone { x += edges(l.boxes[up.to_u64()], 3); room -= edges(l.boxes[up.to_u64()], 1) }
+            up = l.boxes[up.to_u64()].parent
+        }
+        solid = x
+    }
+    let i = at.item
+    while i < items.len() {
+        let it = items[i]
+        let bx = l.boxes[it.box.to_u64()]
+        let st = s[bx.style.to_u64()]
+        match it.kind {
+            0 => {
+                if bx.shaped == NONE { i += 1; continue }
+                let list = f.shaped[bx.shaped.to_u64()].list
+                let g: u64 = if i == at.item { at.glyph } else { 0 }
+                while g < list.len() {
+                    let byte = list[g].at.to_u64()
+                    let c = bx.text.byte(byte)
+                    if c == '\n' && st.inh.breaks { return Spot { item: i, glyph: g, w: solid } }
+                    let starts = g == 0 || list[g - 1].at != list[g].at
+                    if begun && starts && (if g == 0 { soft } else { st.inh.wrap }) && bx.breaks[byte] && !(after_soft(bx.text, byte) && good is .Some(_) && x + l.hyphen_width(f, it.box) > room) { good = .Some(if g == 0 && front is .Some(q) { Spot { item: q.0, glyph: 0, w: q.1 } } else { Spot { item: i, glyph: g, w: solid } }) }
+                    let space = c == ' ' && st.inh.collapse
+                    if !begun && space { g += 1; continue }
+                    let nx = x + list[g].adv
+                    if !space && nx > room && begun {
+                        if good is .Some(p) { return p }
+                        if st.inh.anywhere && starts && st.inh.wrap { return Spot { item: i, glyph: g, w: solid } }
+                    }
+                    x = nx
+                    begun = true
+                    if !space { solid = x }
+                    g += 1
+                }
+                if list.len() > 0 { soft = st.inh.wrap; front = .None }
+            }
+            1 => { if st.break_clone { room -= edges(bx, 1) }; if front is .None { front = .Some((i, solid)) }; x += bx.margin[3] + edges(bx, 3); if edges(bx, 3) > 0.0 { solid = x } }
+            2 => {
+                front = .None
+                if st.break_clone { room += edges(bx, 1) }
+                x += bx.margin[1] + edges(bx, 1)
+                if edges(bx, 1) > 0.0 { solid = x; if x > room && begun && good is .Some(p) { return p } }
+            }
+            3 => {
+                if begun && soft && it.brk { good = .Some(if front is .Some(q) { Spot { item: q.0, glyph: 0, w: q.1 } } else { Spot { item: i, glyph: 0, w: solid } }) }
+                front = .None
+                let nx = x + l.atomic_width(it.box, probe, narrow)
+                if nx > room && begun && good is .Some(p) { return p }
+                x = nx
+                solid = x
+                begun = true
+                let up = l.boxes[it.box.to_u64()].parent
+                soft = up == NONE || s[l.boxes[up.to_u64()].style.to_u64()].inh.wrap
+            }
+            4 => return Spot { item: i, glyph: 0, w: solid }
+            6 => if probe {
+                if begun { good = .Some(Spot { item: i, glyph: 0, w: solid }) }
+                let nx = x + l.atomic_width(it.box, probe, narrow)
+                if nx > room && begun && good is .Some(p) { return p }
+                x = nx
+                solid = x
+                begun = true
+            }
+            _ => ()
+        }
+        i += 1
+    }
+    Spot { item: items.len(), glyph: 0, w: solid }
+}
+
+/// Lines needed at a width, the widest of them, and whether every one fits.
+pub fn Layout.count_lines(l: Layout, s: Vec<Style>, f: Fonts, items: Vec<Item>, w: f32, indent: f32, narrow: bool, probe: bool) -> (u32, f32, bool) {
+    let at = Spot { item: 0, glyph: 0, w: 0.0 }
+    let n: u32 = 0
+    let widest: f32 = 0.0
+    while at.item < items.len() {
+        let gap = if n == 0 { indent } else { 0.0 }
+        let end = l.scan_line(s, f, items, at, w - gap, narrow, probe)
+        n += 1
+        widest = most(widest, end.w + gap)
+        at = l.after_newline(s, f, items, end)
+    }
+    (n, widest, widest <= w + 0.02)
+}
+pub fn Layout.after_newline(l: Layout, s: Vec<Style>, f: Fonts, items: Vec<Item>, end: Spot) -> Spot {
+    if end.item >= items.len() { return end }
+    let it = items[end.item]
+    if it.kind == 4 { return Spot { item: end.item + 1, glyph: 0, w: 0.0 } }
+    let bx = l.boxes[it.box.to_u64()]
+    if it.kind == 0 && s[bx.style.to_u64()].inh.breaks && bx.shaped != NONE {
+        let list = f.shaped[bx.shaped.to_u64()].list
+        if end.glyph < list.len() && bx.text.byte(list[end.glyph].at.to_u64()) == '\n' {
+            if end.glyph + 1 >= list.len() { return Spot { item: end.item + 1, glyph: 0, w: 0.0 } }
+            return Spot { item: end.item, glyph: end.glyph + 1, w: 0.0 }
+        }
+    }
+    Spot { w: 0.0, ..end }
+}
+
+/// `text-wrap: balance`: the narrowest width that still needs the same number of lines.
+pub fn Layout.balanced(l: Layout, s: Vec<Style>, f: Fonts, items: Vec<Item>, w: f32) -> f32 {
+    let (lines, widest, fits) = l.count_lines(s, f, items, w, 0.0, false, false)
+    if lines < 2 || lines > 6 || !fits { return w }
+    let lo: f32 = widest / 2.0
+    let hi = widest
+    while hi - lo > 0.5 {
+        let mid = (lo + hi) / 2.0
+        let (n, _, ok) = l.count_lines(s, f, items, mid, 0.0, false, false)
+        if n <= lines && ok { hi = mid } else { lo = mid }
+    }
+    hi
+}
+
+/// A place where a line may start, what the lines before it cost, and the place before.
+@derive(Copy)
+priv struct Halt { at: Spot, cost: f32, from: u64, wide: f32, done: bool }
+/// `text-wrap: pretty`: how wide each line should be, or nothing when the greedy lines are fine. Found by asking Chrome for 2500 paragraphs: it acts when the last line is under
+/// a third of the width, looks at the last four lines only, and takes the breaks with the least sum of squared gaps, where a single word on the last line costs 50000 more.
+priv fn Layout.pretty(l: Layout, s: Vec<Style>, f: Fonts, items: Vec<Item>, w: f32, indent: f32) -> Vec<f32> {
+    let (starts, wides): (Vec<Spot>, Vec<f32>) = ([], [])
+    let at = Spot { item: 0, glyph: 0, w: 0.0 }
+    while at.item < items.len() {
+        let end = l.scan_line(s, f, items, at, w - (if starts.len() == 0 { indent } else { 0.0 }), false, false)
+        let next = l.after_newline(s, f, items, end)
+        if next.item != end.item || next.glyph != end.glyph { return [] }
+        starts.push(at)
+        wides.push(end.w)
+        at = next
+    }
+    let n = starts.len()
+    if n < 2 || wides[n - 1] * 3.0 >= w { return [] }
+    let k = if n > 4 { n - 4 } else { 0u64 }
+    let list: Vec<Halt> = [Halt { at: starts[k], cost: 0.0, from: 0, wide: 0.0, done: false }]
+    let goal: Option<u64> = .None
+    loop {
+        // The next place in reading order that has not been looked at.
+        let i = list.len()
+        for q in 0..list.len() { if !list[q].done && list[q].at.item < items.len() && (i == list.len() || list[q].at.item < list[i].at.item || (list[q].at.item == list[i].at.item && list[q].at.glyph < list[i].at.glyph)) { i = q } }
+        if i == list.len() || list.len() > 400 { break }
+        list[i].done = true
+        let (from, before) = (list[i].at, list[i].cost)
+        let full = w - (if k == 0 && i == 0 { indent } else { 0.0 })
+        let room = full
+        let whole = true
+        loop {
+            let end = l.scan_line(s, f, items, from, room, false, false)
+            if end.w > full + 0.02 && !whole { break }
+            let last = end.item >= items.len()
+            if last && !whole { break }
+            let gap = most(0.0, full - end.w)
+            // Without a narrower way to break it, the last line is one word.
+            let lone = last && l.scan_line(s, f, items, from, 0.01, false, false).item >= items.len()
+            let cost = before + (if last { if lone { 50000.0f32 } else { 0.0 } } else { gap * gap })
+            let hit = list.len()
+            for q in 0..list.len() { if list[q].at.item == end.item && list[q].at.glyph == end.glyph { hit = q } }
+            let one = Halt { at: Spot { item: end.item, glyph: end.glyph, w: 0.0 }, cost, from: i, wide: end.w, done: last }
+            if hit == list.len() { list.push(one) } else if cost <= list[hit].cost + 0.01 { list[hit] = one }
+            if last { goal = .Some(hit) }
+            whole = false
+            // The next shorter line, until the first word is all that is left.
+            let less = l.scan_line(s, f, items, from, end.w - 0.05, false, false)
+            if less.item == end.item && less.glyph == end.glyph || less.w >= end.w { break }
+            room = end.w - 0.05
+        }
+    }
+    let .Some(g) = goal else { return [] }
+    let out: Vec<f32> = []
+    let q = g
+    while q != 0 { out.push(list[q].wide); q = list[q].from }
+    out.reverse()
+    let all = wides.slice(0, k)
+    for v in out { all.push(v) }
+    all
+}
+
+@derive(Copy)
+priv struct Hang { edge: u8, deep: u64, from: u64, to: u64, up: f32, down: f32 }
+
+/// Places the pieces from `at` to `end` on one line.
+pub fn Layout.set_line(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32, items: Vec<Item>, at: Spot, end: Spot, left: f32, y: f32, w: f32, last: bool, mut open: Vec<u32>, cut: bool) {
+    let me = b.to_u64()
+    let st = s[l.boxes[me].style.to_u64()]
+    let first = l.boxes[me].frags.len()
+    let strut = reach(st, f, l.boxes[me].list)
+    let stack: Vec<(u32, Reach, u64)> = []
+    let frags: Vec<Frag> = []
+    // Without a doctype only boxes with text of their own make a line taller.
+    let up = if l.quirks { OPEN } else { strut.up }
+    let down = if l.quirks { OPEN } else { strut.down }
+    let x: f32 = 0.0
+    let begun = false
+    let spaces: u32 = 0
+    let late: Vec<(u64, u8)> = []
+    // Boxes out of the flow: how far the line was when they came, and whether anything stood in it.
+    let stray: Vec<(u64, f32, bool)> = []
+    // Inline boxes that hang on the line's top or bottom with all they hold: depth in the stack, first piece, and the reach of the rest of the line.
+    let hangs: Option<Hang> = .None
+    let hung: Vec<Hang> = []
+    for k in open {
+        let r = l.inner_reach(s, f, k, if stack.len() > 0 { stack[stack.len() - 1].1 } else { strut })
+        let edge = s[l.boxes[k.to_u64()].style.to_u64()].valign
+        if (edge == 2 || edge == 3) && hangs is .None { hangs = .Some(Hang { edge, deep: stack.len(), from: frags.len(), to: 0, up, down }); up = OPEN; down = OPEN }
+        if r.edge == 0 && !l.quirks { up = most(up, r.up - r.shift); down = most(down, r.down + r.shift) }
+        frags.push(Frag { kind: 2, box: k, x, y: 0.0, w: 0.0, h: 0.0, from: 0, to: 0, base: r.shift, extra: 0.0, starts: false, ends: false })
+        stack.push((k, r, frags.len() - 1))
+        if s[l.boxes[k.to_u64()].style.to_u64()].break_clone { x += edges(l.boxes[k.to_u64()], 3) }
+    }
+    let i = at.item
+    while i < items.len() && (i < end.item || (i == end.item && end.glyph > 0)) {
+        let it = items[i]
+        let n = it.box.to_u64()
+        let now = if stack.len() > 0 { stack[stack.len() - 1].1 } else { strut }
+        match it.kind {
+            0 => if l.boxes[n].shaped != NONE {
+                let list = f.shaped[l.boxes[n].shaped.to_u64()].list
+                let g: u64 = if i == at.item { at.glyph } else { 0 }
+                let to = if i == end.item { end.glyph } else { list.len() }
+                let tst = s[l.boxes[n].style.to_u64()]
+                if !begun && tst.inh.collapse { while g < to && l.boxes[n].text.byte(list[g].at.to_u64()) == ' ' { g += 1 } }
+                if g < to {
+                    begun = true
+                    if l.quirks && now.edge == 0 { up = most(up, now.up - now.shift); down = most(down, now.down + now.shift) }
+                    let width: f32 = 0.0
+                    let seen = f.lists[l.boxes[n].list.to_u64()]
+                    let face = if seen.len() > 0 { seen[0] } else { NONE }
+                    for k in g..to {
+                        width += list[k].adv
+                        // Other fonts the text needed count too where the line height is `normal`.
+                        if tst.inh.line_kind == 0 && list[k].face != face {
+                            face = list[k].face
+                            let (a, d, all) = face_height(f.faces[face.to_u64()].metrics, tst.inh.size)
+                            let over = std.f32.floor((all - a - d) / 2.0)
+                            up = most(up, a + over - now.shift)
+                            down = most(down, all - a - over + now.shift)
+                        }
+                    }
+                    frags.push(Frag { kind: 0, box: it.box, x, y: 0.0, w: width, h: 0.0, from: g.to_u32(), to: to.to_u32(), base: now.shift, extra: 0.0, starts: true, ends: true, hung: hung_on(l, s, stack) })
+                    x += width
+                }
+            }
+            1 => {
+                let r = l.inner_reach(s, f, it.box, now)
+                let edge = s[l.boxes[n].style.to_u64()].valign
+                if (edge == 2 || edge == 3) && hangs is .None { hangs = .Some(Hang { edge, deep: stack.len(), from: frags.len(), to: 0, up, down }); up = OPEN; down = OPEN }
+                x += l.boxes[n].margin[3]
+                if r.edge == 0 && !l.quirks { up = most(up, r.up - r.shift); down = most(down, r.down + r.shift) }
+                frags.push(Frag { kind: 2, box: it.box, x, y: 0.0, w: 0.0, h: 0.0, from: 0, to: 0, base: r.shift, extra: 0.0, starts: true, ends: false })
+                stack.push((it.box, r, frags.len() - 1))
+                open.push(it.box)
+                x += edges(l.boxes[n], 3)
+            }
+            2 => {
+                x += edges(l.boxes[n], 1)
+                let k = stack.len() - 1
+                let q = stack[k].2
+                frags[q].w = x - frags[q].x
+                frags[q].ends = true
+                stack.truncate(k)
+                if hangs is .Some(q) && q.deep == k { hung.push(Hang { to: frags.len(), up, down, ..q }); up = q.up; down = q.down; hangs = .None }
+                open.truncate(open.len() - 1)
+                x += l.boxes[n].margin[1]
+            }
+            3 => {
+                begun = true
+                let (shift, a, d, edge) = l.atomic_reach(s, f, it.box, now, if stack.len() > 0 { stack[stack.len() - 1].0 } else { b })
+                if edge == 0 { up = most(up, a - shift); down = most(down, d + shift) } else { late.push((frags.len(), edge)) }
+                frags.push(Frag { kind: 1, box: it.box, x: x + l.boxes[n].margin[3], y: 0.0, w: l.boxes[n].w, h: l.boxes[n].h, from: 0, to: 0, base: shift, extra: a, starts: true, ends: true })
+                x += l.boxes[n].w + l.boxes[n].margin[1] + l.boxes[n].margin[3]
+            }
+            5 => stray.push((n, x, frags.len() > 0))
+            _ => ()
+        }
+        i += 1
+    }
+    let last_x = x
+    for j in 0..stack.len() {
+        let k = stack[stack.len() - 1 - j]
+        if s[l.boxes[k.0.to_u64()].style.to_u64()].break_clone { x += edges(l.boxes[k.0.to_u64()], 1) }
+        frags[k.2].w = x - frags[k.2].x
+    }
+    let cloned = x - last_x
+    if hangs is .Some(q) { hung.push(Hang { to: frags.len(), up, down, ..q }); up = q.up; down = q.down }
+    if is_open(up) { let bare = true; for x in frags { if x.kind == 1 { bare = false } }; up = if bare { strut.up } else { 0.0 }; down = if bare { strut.down } else { 0.0 } }
+    // Boxes aligned to the line's edges only make it taller.
+    for q in late {
+        let n = frags[q.0].box.to_u64()
+        let full = l.boxes[n].h + l.boxes[n].margin[0] + l.boxes[n].margin[2]
+        if full > up + down { if q.1 == 2 { down = full - up } else { up = full - down } }
+    }
+    // A raised box may leave a part of a pixel above the baseline. Chrome lays the baseline on a whole one where no picture or block stands in the line.
+    if !is_open(up) && !frags.any({ x => x.kind == 1 }) { let part = up - round(up); up -= part; down += part }
+    // The ones on top come first, so the line grows down for them.
+    for edge in [2u8, 3] { for q in hung { if !is_open(q.up) && q.edge == edge && q.up + q.down > up + down { if edge == 2 { down = q.up + q.down - up } else { up = q.up + q.down - down } } } }
+    for q in hung { if !is_open(q.up) {
+        let by = if q.edge == 2 { q.up - up } else { down - q.down }
+        for k in q.from..q.to { frags[k].base += by; if frags[k].kind == 0 && !is_open(frags[k].hung) { frags[k].hung += by } }
+    } }
+    if l.boxes[me].hyphen != NONE && end.item < items.len() && items[end.item].kind == 0 && end.glyph > 0 {
+        let bx = l.boxes[items[end.item].box.to_u64()]
+        let list = f.shaped[bx.shaped.to_u64()].list
+        if end.glyph < list.len() && after_soft(bx.text, list[end.glyph].at.to_u64()) {
+            let wide = f.shaped[l.boxes[me].hyphen.to_u64()].width
+            frags.push(Frag { kind: 3, box: b, x, y: 0.0, w: wide, h: 0.0, from: 1, to: 0, base: if stack.len() > 0 { stack[stack.len() - 1].1.shift } else { 0.0 }, extra: 0.0, starts: true, ends: true, hung: OPEN })
+            x += wide
+        }
+    }
+    let hang = trailing(l, f, s, frags)
+    if cut && hang > 0.0 {
+        // The dots of a clamped line follow the last letter, not the space after it.
+        let k = frags.len()
+        while k > 0 { k -= 1; if frags[k].kind == 0 { frags[k].to -= 1; frags[k].w -= hang; break } }
+        x -= hang
+        hang = 0.0
+    }
+    let used = x - hang
+    let h = up + down
+    let base = y + up
+    if cut || (st.ellipsis && st.clip_x && used > w + 0.5) { cut_line(l, f, s, mut frags, l.boxes[me].dots, w, b); used = least(w, used) }
+    let mixed = l.boxes[me].mixed
+    if mixed {
+        // The space at the end of the line hangs over its end, wherever that is.
+        if hang > 0.0 {
+            let k = frags.len()
+            while k > 0 { k -= 1; if frags[k].kind == 0 { if frags[k].to > frags[k].from { frags[k].to -= 1; frags[k].w -= hang }; break } }
+        }
+        used = l.reorder(s, f, if st.inh.rtl { 1 } else { 0 }, mut frags)
+    } else if hang > 0.0 {
+        // The space at the end of a line is gone, for lines under the text and for the boxes that go on in the next line too.
+        let k = frags.len()
+        while k > 0 { k -= 1; if frags[k].kind == 0 { if frags[k].to > frags[k].from {
+            let end_x = frags[k].x + frags[k].w
+            frags[k].to -= 1
+            frags[k].w -= hang
+            for j in 0..k { if frags[j].kind == 2 && !frags[j].ends && frags[j].x + frags[j].w > end_x - 0.01 && frags[j].x + frags[j].w < end_x + cloned + 0.01 { frags[j].w -= hang } }
+        }; break } }
+    }
+    let free = w - used
+    let align = if last && st.inh.align_last != .Auto { st.inh.align_last } else { st.inh.align }
+    let last = last && st.inh.align_last != .Stretch
+    let shift = match align { .Center => most(0.0, free / 2.0), .End | .Right => if (align == .End) != st.inh.rtl { most(0.0, free) } else if align == .Right { most(0.0, free) } else { 0.0 }, .Start => if st.inh.rtl { most(0.0, free) } else { 0.0 }, .Stretch => if st.inh.rtl && (last || free <= 0.0) { most(0.0, free) } else { 0.0 }, _ => 0.0 }
+    for q in stray {
+        // Chrome gives a box that would stand in the line its place in the finished line, and any other the start of the next free row.
+        let go = least(q.1, used)
+        let in_line = s[l.boxes[q.0].style.to_u64()].in_line
+        l.boxes[q.0].from_right = st.inh.rtl
+        l.boxes[q.0].sx = left + (if in_line { lu(shift) + (if st.inh.rtl { used - go } else { go }) } else if st.inh.rtl { w } else { 0.0 })
+        l.boxes[q.0].sy = if !in_line && q.2 { y + h } else { y }
+    }
+    let extra: f32 = 0.0
+    if align == .Stretch && !last && free > 0.0 {
+        for fr in frags { if fr.kind == 0 { spaces += l.spaces_in(f, fr) } }
+        if spaces > 0 { extra = free / spaces.to_f32() }
+    }
+    let grown: f32 = 0.0
+    if mixed && extra > 0.0 {
+        // The pieces no longer stand in the order they are read, so each moves by what the ones left of it grow.
+        let was = frags.clone()
+        for k in 0..frags.len() { for q in was { if q.kind == 0 {
+            let add = extra * l.spaces_in(f, q).to_f32()
+            if q.x < was[k].x - 0.001 { frags[k].x += add } else if frags[k].kind == 2 && q.x < was[k].x + was[k].w - 0.001 { frags[k].w += add }
+        } } }
+    }
+    for k in 0..frags.len() {
+        let fr = frags[k]
+        let n = fr.box.to_u64()
+        fr.x += left + lu(shift) + grown
+        // The place of the box around it, relative to the letters' own baseline.
+        if fr.kind == 0 || fr.kind == 3 { fr.hung = if is_open(fr.hung) { -up - fr.base } else { fr.hung - fr.base } }
+        if fr.kind == 0 {
+            if extra > 0.0 { fr.extra = extra; let add = extra * l.spaces_in(f, fr).to_f32(); fr.w += add; if !mixed { grown += add } }
+            fr.base = base + fr.base
+            fr.y = fr.base
+        } else if fr.kind == 2 {
+            let r = reach(s[l.boxes[n].style.to_u64()], f, l.boxes[n].list)
+            fr.base = base + fr.base
+            fr.y = fr.base - r.asc - edges(l.boxes[n], 0)
+            fr.h = r.asc + r.desc + tall(l.boxes[n])
+            if fr.starts { l.boxes[n].x = fr.x; l.boxes[n].y = fr.y; l.boxes[n].w = fr.w; l.boxes[n].h = fr.h } else { l.boxes[n].w = most(l.boxes[n].w, fr.w); l.boxes[n].h = fr.y + fr.h - l.boxes[n].y; l.boxes[n].x = least(l.boxes[n].x, fr.x) }
+        } else if fr.kind == 3 {
+            fr.base = base + fr.base
+            fr.y = fr.base
+        } else if fr.kind == 1 {
+            let edge = s[l.boxes[n].style.to_u64()].valign
+            let m = l.boxes[n].margin[0]
+            fr.y = if edge == 2 { y + m } else if edge == 3 { y + h - l.boxes[n].h - l.boxes[n].margin[2] } else { base + fr.base - fr.extra + m }
+            fr.extra = 0.0
+            l.boxes[n].x = fr.x
+            l.boxes[n].y = fr.y
+        }
+        l.boxes[me].frags.push(fr)
+    }
+    let to = l.boxes[me].frags.len()
+    l.boxes[me].lines.push(Line { y, h, base, from: first.to_u32(), to: to.to_u32() })
+}
+
+pub fn Layout.spaces_in(l: Layout, f: Fonts, fr: Frag) -> u32 {
+    let n = fr.box.to_u64()
+    let c: u32 = 0
+    for g in fr.from.to_u64()..fr.to.to_u64() { if l.boxes[n].text.byte(f.shaped[l.boxes[n].shaped.to_u64()].list[g].at.to_u64()) == ' ' { c += 1 } }
+    c
+}
+
+/// The width of the collapsible space at the end of a line.
+priv fn Layout.hyphen_width(l: Layout, f: Fonts, b: u32) -> f32 {
+    let k = b
+    while k != NONE && !l.boxes[k.to_u64()].inline_ctx { k = l.boxes[k.to_u64()].parent }
+    if k == NONE || l.boxes[k.to_u64()].hyphen == NONE { 0.0 } else { f.shaped[l.boxes[k.to_u64()].hyphen.to_u64()].width }
+}
+priv fn trailing(l: Layout, f: Fonts, s: Vec<Style>, frags: Vec<Frag>) -> f32 {
+    let k = frags.len()
+    while k > 0 {
+        k -= 1
+        let fr = frags[k]
+        if fr.kind == 2 { continue }
+        if fr.kind != 0 { return 0.0 }
+        let bx = l.boxes[fr.box.to_u64()]
+        let list = f.shaped[bx.shaped.to_u64()].list
+        if fr.to == fr.from || !s[bx.style.to_u64()].inh.collapse || bx.text.byte(list[fr.to.to_u64() - 1].at.to_u64()) != ' ' { return 0.0 }
+        return list[fr.to.to_u64() - 1].adv
+    }
+    0.0
+}
+
+priv fn cut_line(l: Layout, f: Fonts, s: Vec<Style>, mut frags: Vec<Frag>, dots: u32, w: f32, b: u32) {
+    let need = if dots == NONE { 0.0 } else { f.shaped[dots.to_u64()].width }
+    let at: f32 = 0.0
+    let base: f32 = 0.0
+    let keep = frags.len()
+    for k in 0..frags.len() {
+        if frags[k].kind == 2 { continue }
+        if frags[k].kind == 0 {
+            base = frags[k].base
+            let bx = l.boxes[frags[k].box.to_u64()]
+            let list = f.shaped[bx.shaped.to_u64()].list
+            let x = frags[k].x
+            let g = frags[k].from.to_u64()
+            while g < frags[k].to.to_u64() && x + list[g].adv <= w - need { x += list[g].adv; g += 1 }
+            at = x
+            if g < frags[k].to.to_u64() { frags[k].to = g.to_u32(); frags[k].w = x - frags[k].x; keep = k + 1; break }
+        } else if frags[k].x + frags[k].w > w - need { keep = k; break } else { at = frags[k].x + frags[k].w }
+    }
+    frags.truncate(keep)
+    frags.push(Frag { kind: 3, box: b, x: at, y: 0.0, w: need, h: 0.0, from: 0, to: 0, base, extra: 0.0, starts: true, ends: true, hung: OPEN })
+}
+
+/// Top of the nearest inline box in `stack` that is there to be drawn, from the line's baseline, or OPEN for the line itself.
+priv fn hung_on(l: Layout, s: Vec<Style>, stack: Vec<(u32, Reach, u64)>) -> f32 {
+    let i = stack.len()
+    while i > 0 {
+        i -= 1
+        let n = stack[i].0.to_u64()
+        let x: view Bx = l.boxes[n]
+        let st: view Style = s[x.style.to_u64()]
+        if wide(x) + tall(x) > 0.0 || st.bg.a > 0.0 || st.backs.images.len() > 0 || st.shadows.len() > 0 || st.place != .Static { return stack[i].1.shift - stack[i].1.asc - edges(x, 0) }
+    }
+    OPEN
+}
+
+/// Reach of a nested inline box, with its baseline moved by `vertical-align`.
+pub fn Layout.inner_reach(l: Layout, s: Vec<Style>, f: Fonts, b: u32, up: Reach) -> Reach {
+    let bx = l.boxes[b.to_u64()]
+    let st = s[bx.style.to_u64()]
+    let pst = s[l.boxes[bx.parent.to_u64()].style.to_u64()]
+    let r = reach(st, f, bx.list)
+    // It hangs on the edge of the line, and its own baseline counts until the line is done.
+    if st.valign == 2 || st.valign == 3 { return r }
+    let lh = r.up + r.down
+    r.shift = up.shift + (match st.valign {
+        1 => -lu(st.raise.of(lh))
+        4 => r.up - lh / 2.0 - lu(x_half(f, l.boxes[bx.parent.to_u64()].list, pst.inh.size))
+        5 => r.up - up.asc
+        6 => up.desc - r.down
+        7 => lu(pst.inh.size / 5.0) + 1.0
+        8 => -lu(pst.inh.size / 3.0) - 1.0
+        _ => 0.0
+    })
+    r
+}
+
+/// Shift, height above and depth below the baseline of an inline block or picture, and whether it hangs on the line's top (2) or bottom (3).
+pub fn Layout.atomic_reach(l: Layout, s: Vec<Style>, f: Fonts, b: u32, up: Reach, parent: u32) -> (f32, f32, f32, u8) {
+    let bx = l.boxes[b.to_u64()]
+    let st = s[bx.style.to_u64()]
+    let full = bx.h + bx.margin[0] + bx.margin[2]
+    // A check box stands on the line itself, and its margin hangs below.
+    let base = if st.theme >= CHECK && st.theme <= RADIO_ON { bx.h } else if bx.kind == .Picture || (st.inner == .Root && (st.clip_x || st.clip_y)) { OPEN } else if st.inner == .Flex || st.inner == .Grid { bx.base } else { bx.last_base }
+    let above = if is_open(base) { full } else { bx.margin[0] + base }
+    let pst = s[l.boxes[parent.to_u64()].style.to_u64()]
+    let shift = up.shift + (match st.valign {
+        1 => -lu(st.raise.of(line_px(st.inh, 1.2)))
+        4 => above - full / 2.0 - lu(x_half(f, l.boxes[parent.to_u64()].list, pst.inh.size))
+        5 => above - up.asc
+        6 => up.desc - (full - above)
+        7 => lu(pst.inh.size / 5.0) + 1.0
+        8 => -lu(pst.inh.size / 3.0) - 1.0
+        _ => 0.0
+    })
+    (shift, above, full - above, if st.valign == 2 || st.valign == 3 { st.valign } else { 0 })
+}
+priv fn x_half(f: Fonts, list: u32, size: f32) -> f32 {
+    if list == NONE || f.lists[list.to_u64()].len() == 0 { return size * 0.25 }
+    f.faces[f.lists[list.to_u64()][0].to_u64()].metrics.x_height * kept_size(size) / 2.0
+}

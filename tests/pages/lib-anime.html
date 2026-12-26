@@ -1,0 +1,5 @@
+<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0"><div data-composition-id="main" data-start="0" data-duration="4" data-width="400" data-height="200" style="position:relative;width:400px;height:200px;overflow:hidden;background:#fff"><i class="b" style="position:absolute;left:20px;top:20px;width:30px;height:30px;background:#06f"></i><i class="b" style="position:absolute;left:20px;top:60px;width:30px;height:30px;background:#06f"></i><i class="b" style="position:absolute;left:20px;top:100px;width:30px;height:30px;background:#06f"></i><i class="b" style="position:absolute;left:20px;top:140px;width:30px;height:30px;background:#06f"></i></div><script type="importmap">{"imports":{"animejs":"./lib/anime/anime.esm.min.js"}}</script><script type="module">
+import { animate, createTimeline, stagger, utils } from "animejs";
+const a = animate(".b", { x: 300, rotate: "1turn", backgroundColor: "#f40", delay: stagger(150), duration: 1500, ease: "inOutQuad", autoplay: false });
+a.seek(700);
+</script></body></html>

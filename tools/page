@@ -1,0 +1,13 @@
+#!/bin/bash
+# page <file.html> [t] [cell w, cell h]: one page at t seconds in Chrome and here. Prints the difference per cell and writes out/page.png: ours, Chrome, difference x4.
+. "$(dirname "$0")/env.sh"; f=$(realpath "$1"); t=${2:-0}; d=$(mktemp -d /tmp/bm-page-XXXXXX); trap 'rm -rf "$d"' EXIT
+slot chrome 2 node "$TOP/tools/ref.mjs" c "$f" "$d" "$t" || exit 1
+"${APP:-$TOP/out/bloodmotion}" "$f" --at "$t" --out "$d/o" 2>&1 | grep -v "^load\|^t="
+uv run -q --with pillow --with numpy python - "$d" "${3:-120}" "${4:-60}" "$TOP/out/page.png" <<'P'
+import sys, numpy as np; from PIL import Image
+d, cw, ch = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]); A, B = [np.asarray(Image.open(f'{d}/{n}').convert('RGB')).astype(int) for n in ('o-0.ppm', 'c-r0.png')]
+if A.shape != B.shape: sys.exit(f'sizes differ: ours {A.shape}, Chrome {B.shape}')
+q = abs(A - B).max(2); h, w = q.shape; print('max', q.max(), 'mean', q.mean().round(3))
+for y in range(0, h - ch + 1, ch): print(' '.join(f'{q[y:y+ch, x:x+cw].max():3d}/{q[y:y+ch, x:x+cw].mean():5.2f}' for x in range(0, w - cw + 1, cw)))
+Image.fromarray(np.hstack([A, B, np.clip(abs(A - B) * 4, 0, 255)]).astype('uint8')).save(sys.argv[4])
+P

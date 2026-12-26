@@ -1,0 +1,20 @@
+<!doctype html><!-- at 0 -->
+<!-- where a box out of the flow stands when nothing says so: in centred, right and wrapped lines, after text, as a block, in flex and grid, and on the other side -->
+<html><head><style>@font-face{font-family:Mono;src:url(jetbrains-mono.woff2)}.c{position:absolute;width:150px;height:80px;font:16px/22px Mono;background:#fff;outline:1px solid #ccc}.c>div{position:relative}b,u,s{position:absolute;width:30px;height:12px;background:#b3372cAA;text-decoration:none}u{display:block;background:#1d4e89AA}s{display:inline-block;background:#d98b2bAA}</style></head><body style="margin:0"><div data-composition-id="main" data-width="640" data-height="360" data-duration="2" style="position:relative;width:640px;height:360px;background:#f6f1e4;color:#2f6f4f">
+<div class="c" style="left:5px;top:5px;text-align:center"><b></b></div>
+<div class="c" style="left:165px;top:5px;text-align:center">satu<b></b> dua</div>
+<div class="c" style="left:325px;top:5px;text-align:center">satu<u></u> dua</div>
+<div class="c" style="left:485px;top:5px;text-align:right"><s></s></div>
+<div class="c" style="left:5px;top:95px;text-align:right">satu <b></b></div>
+<div class="c" style="left:165px;top:95px;text-align:center"><u></u></div>
+<div class="c" style="left:325px;top:95px;text-align:center"><span>satu <i>dua<b></b></i> tiga empat</span></div>
+<div class="c" style="left:485px;top:95px;text-align:center">satu dua tiga<b></b> empat lima</div>
+<div class="c" style="left:5px;top:185px;text-align:center"><div>satu</div><b></b><div>dua</div></div>
+<div class="c" style="left:165px;top:185px;display:flex;justify-content:center;align-items:center"><b></b></div>
+<div class="c" style="left:325px;top:185px;display:grid;place-items:end center"><b></b></div>
+<div class="c" style="left:485px;top:185px;direction:rtl">satu<b></b></div>
+<div class="c" style="left:5px;top:275px;text-align:center">satu<br><b></b></div>
+<div class="c" style="left:165px;top:275px;text-align:center"><b style="right:0"></b>satu<b style="top:30px"></b></div>
+<div class="c" style="left:325px;top:275px;text-align:center"><b style="margin-left:-15px"></b>pusat</div>
+<div class="c" style="left:485px;top:275px;text-align:center;padding:10px 20px;box-sizing:border-box"><span><b></b></span></div>
+</div></body></html>

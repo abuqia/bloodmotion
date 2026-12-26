@@ -1,0 +1,99 @@
+/// Pixels drawn apart from the frame, and the plain steps on them.
+namespace kilat.gfx
+
+/// Premultiplied pixels over an area, without gaps. Rows are whole eights wide, the last `pad` columns only fill them up. `linear` when the colors are linearRGB. `tail` are color steps still to be done, which leave empty pixels empty.
+struct Surf { at: Area, px: Vec<u8>, linear: bool, tail: Vec<Tone> = [], pad: i32 = 0 }
+
+/// Rows handed to one core at a time.
+priv const STRIP: u64 = 16
+
+/// An area made wider on the right, to whole eights.
+fn eights(a: Area) -> Area { Area { x1: a.x0 + ((a.w() + 7) / 8 * 8).to_i32(), ..a } }
+fn Surf.blank(want: Area, linear: bool) -> Surf {
+    let at = eights(want)
+    Surf { at, px: Vec.zeroed_u8(at.w() * at.h() * 4), linear, pad: at.x1 - want.x1 }
+}
+fn Surf.sheet(s: Surf) -> Sheet { Sheet { at: s.at, stride: s.at.w() * 4 } }
+/// The strip `i` of rows of an area.
+fn strip_of(at: Area, i: u64) -> Area {
+    let y = at.y0 + (i * STRIP).to_i32()
+    Area { x0: at.x0, y0: y, x1: at.x1, y1: std.num.min(at.y1, y + STRIP.to_i32()) }
+}
+
+/// The part of a surface inside `to`. Pixels outside of the surface are empty.
+fn Surf.cut(s: Surf, to: Area) -> Surf needs { std.tasks.Tasks } {
+    let out = Surf.blank(to, s.linear)
+    out.tail = s.tail.clone()
+    out.put(s, .Copy, .New)
+    if !to.empty() { out.trim() }
+    out
+}
+/// Empties the columns that only fill the rows up.
+fn Surf.trim(mut s: Surf) {
+    if s.pad == 0 { return }
+    let wide = s.at.w()
+    let keep = wide - s.pad.to_u64()
+    for y in 0..s.at.h() { std.slice.fill(mut s.px[(y * wide + keep) * 4..(y + 1) * wide * 4], 0) }
+}
+/// The same as `cut`, on the pixels it has when they already lie as wanted.
+fn Surf.fit(move s: Surf, to: Area) -> Surf needs { std.tasks.Tasks } {
+    let all = eights(to)
+    if s.at != all || to.empty() { return s.cut(to) }
+    let s = move s
+    s.pad = all.x1 - to.x1
+    s.trim()
+    s
+}
+/// Blends `s` onto the pixels both share.
+fn Surf.put(mut d: Surf, s: Surf, how: Blend, round: Rounding) needs { std.tasks.Tasks } {
+    let part = d.at.meet(s.at)
+    if part.empty() { return }
+    let stride = d.at.w() * 4
+    let at = d.at
+    let from = s.sheet()
+    let to = d.px.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut to, stride * STRIP, |i: u64, mut o: [u8]| -> () {
+        let own = strip_of(at, i)
+        let sheet = Sheet { at: own, stride }
+        let p = own.meet(part)
+        if !p.empty() { for y in p.y0..p.y1 {
+            if how == .Copy { copy_row(mut o, sheet.byte(p.x0, y), s.px, from.byte(p.x0, y), p.w()) } else { blend_run(how, round, mut o, sheet.byte(p.x0, y), s.px, from.byte(p.x0, y), p.w(), 255, [], 0) }
+        } }
+    })
+}
+/// Eight pixels as floats of 0 to 1.
+@derive(Copy)
+struct Px8 { r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8>, a: simd<f32, 8> }
+@inline(always) @overflow(wrap) fn lane8(v: simd<u32, 8>) -> simd<f32, 8> { float8(v & w32(255)) * f8(1.0 / 255.0) }
+@inline(always) @overflow(wrap) fn Px8.of(v: simd<u32, 8>) -> Px8 { Px8 { r: lane8(v), g: lane8(v >> w32(8)), b: lane8(v >> w32(16)), a: lane8(v >> w32(24)) } }
+@inline(always) fn unit8(v: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.min(std.simd.f32x8.max(v, f8(0.0)), f8(1.0)) }
+@inline(always) @overflow(wrap) fn Px8.bytes(p: Px8) -> simd<u32, 8> {
+    let k = f8(255.0)
+    round8(p.r * k) | (round8(p.g * k) << w32(8)) | (round8(p.b * k) << w32(16)) | (round8(p.a * k) << w32(24))
+}
+/// Plain colors, black where nothing is.
+@inline(always) fn Px8.plain(p: Px8) -> Px8 {
+    let k = std.simd.f32x8.select(p.a > f8(0.0), f8(1.0) / std.simd.f32x8.max(p.a, f8(0.001)), f8(0.0))
+    Px8 { r: p.r * k, g: p.g * k, b: p.b * k, a: p.a }
+}
+/// Clamps plain colors and multiplies by alpha.
+@inline(always) fn Px8.solid(p: Px8) -> Px8 {
+    let a = unit8(p.a)
+    Px8 { r: unit8(p.r) * a, g: unit8(p.g) * a, b: unit8(p.b) * a, a }
+}
+fn to_linear(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) } }
+fn from_linear(c: f32) -> f32 { if c <= 0.0031308 { c * 12.92 } else { std.f32.pow(c, 1.0 / 2.4) * 1.055 - 0.055 } }
+
+test "colors go to linear and back" {
+    let t = curve_steps()
+    let one = f8(188.0 / 255.0)
+    let there = bend8(t, 0, one)
+    assert std.f32.abs(std.simd.f32x8.lane(there, 0) - 0.50289) < 0.0001 && std.f32.abs(std.simd.f32x8.lane(bend8(t, 65536, there), 3) - 188.0 / 255.0) < 0.0001
+}
+test "a cut keeps what is inside and leaves the rest empty" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = Surf { at: Area { x0: 0, y0: 0, x1: 2, y1: 1 }, px: [1, 2, 3, 4, 5, 6, 7, 8], linear: false }
+        let c = s.cut(Area { x0: 1, y0: -1, x1: 3, y1: 1 })
+        assert c.px[0..8] == [0u8, 0, 0, 0, 0, 0, 0, 0] && c.px[32..40] == [5u8, 6, 7, 8, 0, 0, 0, 0]
+    }
+}

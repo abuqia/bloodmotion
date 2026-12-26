@@ -1,0 +1,16 @@
+#!/bin/bash
+# tools/costs [--again] [--each] <production or page.html>... [-- more words for render]: where the processor time of a render goes, as the programs' own + the kernel's for them. Every ffmpeg and ffprobe runs through a wrapper that notes its time;
+# what is left is the engine's own, and how its drawing processes used theirs follows below. --again renders once more from the shelf, --each lists every run of ffmpeg. Slower than a plain render by the time the wrappers take to start.
+here=$(cd "$(dirname "$0")/.." && pwd); APP=${APP:-$here/out/bloodmotion}; REF=${REF:-/opt/judge/refs}; T=$(mktemp -d /tmp/bm-XXXXXX); trap 'rm -rf "$T"' EXIT; mkdir "$T/bin" "$T/home"
+for t in ffmpeg ffprobe; do real=$(command -v $t); cat > "$T/bin/$t" <<WRAP
+#!/bin/bash
+kind=probe; if [ $t = ffmpeg ]; then case " \$* " in *" -f rawvideo - "*) kind=decode;; *"libx264"*|*"libvpx"*|*"prores"*) kind=encode;; *" concat "*) kind=join;; *) kind=other;; esac; fi
+w="\$*"; f=\${w##*-i }; at=\${w#*-ss }; TIMEFORMAT="\$kind %U %S %R \${at%% *} \${f%% *}"; { time $real "\$@" 2>&3; } 3>&2 2>>"$T/log"
+WRAP
+chmod +x "$T/bin/$t"; done
+names=(); more=(); again=""; each=""; while [ $# -gt 0 ]; do case $1 in --again) again=1;; --each) each=1;; --) shift; more=("$@"); break;; *) names+=("$1");; esac; shift; done
+once() { : > "$T/log"; TIMEFORMAT="%U %S %R"; s=$( { time PATH="$T/bin:$PATH" BM_TIME=1 BLOODMOTION_CACHE="$T/home" "$APP" render "$page" --quiet -q draft "${more[@]}" -o "$T/o.mp4" >"$T/say" 2>&1; } 2>&1 ); sleep 0.3
+  awk -v n="$1" -v all="$s" '{c[$1]++; u[$1]+=$2; s[$1]+=$3; U+=$2; S+=$3} END {split(all,a," "); printf "%s: %.1f s, processor %.1f+%.1f s:", n, a[3], a[1], a[2]; for (k in c) printf " %s %d times %.1f+%.1f s,", k, c[k], u[k], s[k]; printf " engine %.1f+%.1f s\n", a[1]-U, a[2]-S}' "$T/log"
+  awk '$1=="spent"{for(i=2;i<NF;i+=2){if(!($i in s))o[++n]=$i;s[$i]+=$(i+1)}} END{if(n){printf "   inside:";for(i=1;i<=n;i++)printf " %s %.1f",o[i],s[o[i]]/1000;print " s"}}' "$T/say"; [ -z "$each" ] || sort -k1,1 -k6,6 -k5,5n "$T/log" | cut -c1-160; }
+for n in "${names[@]}"; do case $n in *.html) page=$n;; *) page=$(awk -v n="$n" '$1==n{$1="";sub(/^ /,"");print}' "$REF/list.txt");; esac
+  rm -rf "$T/home"; once "$n"; [ -n "$again" ] && once "$n, again"; done

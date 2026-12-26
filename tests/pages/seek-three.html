@@ -1,0 +1,12 @@
+<!-- at 1.7 --><!doctype html><html><head><meta charset="utf-8"><script type="importmap">{"imports":{"three":"./lib/three/three.module.min.js"}}</script></head><body style="margin:0"><div data-composition-id="main" data-start="0" data-duration="4" data-width="400" data-height="300" style="position:relative;width:400px;height:300px;overflow:hidden;background:#fff"><canvas id="c" width="400" height="300"></canvas></div>
+<script type="module">
+import * as T from "three";
+const r = new T.WebGLRenderer({ canvas: document.getElementById("c"), antialias: true, preserveDrawingBuffer: true }); r.setSize(400, 300, false); r.shadowMap.enabled = true;
+const s = new T.Scene(); s.background = new T.Color("#dfe7ef"); const k = new T.PerspectiveCamera(45, 4 / 3, .1, 50); k.position.set(0, 2, 6); k.lookAt(0, 0, 0);
+const sun = new T.DirectionalLight("#fff", 3); sun.position.set(3, 5, 4); sun.castShadow = true; s.add(sun, new T.AmbientLight("#88a", 1));
+const floor = new T.Mesh(new T.PlaneGeometry(12, 12), new T.MeshStandardMaterial({ color: "#9ab" })); floor.rotation.x = -Math.PI / 2; floor.position.y = -1.2; floor.receiveShadow = true;
+const box = new T.Mesh(new T.BoxGeometry(1.6, 1.6, 1.6), new T.MeshStandardMaterial({ color: "#e4572e", roughness: .4 })), ball = new T.Mesh(new T.SphereGeometry(.7, 32, 20), new T.MeshPhysicalMaterial({ color: "#2e86ab", clearcoat: 1 })); box.castShadow = ball.castShadow = true; s.add(floor, box, ball);
+const clip = new T.AnimationClip("turn", 4, [new T.NumberKeyframeTrack(".rotation[y]", [0, 2, 4], [0, 3, 1]), new T.VectorKeyframeTrack(".position", [0, 1, 4], [-1, 0, 0, 0, .6, 0, 1, 0, 0])]), mixer = new T.AnimationMixer(box); mixer.clipAction(clip).play();
+addEventListener("hf-seek", e => { const t = e.detail.time; mixer.setTime(t); ball.position.set(Math.cos(t * 2) * 2, Math.sin(t * 3) * .5, Math.sin(t * 2) * 2); r.render(s, k); });
+window.__timelines = {};
+</script></body></html>

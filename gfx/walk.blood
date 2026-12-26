@@ -1,0 +1,819 @@
+/// Coverage of filled shapes, row by row between trapezoids, as Skia's analytic rasterizer finds it.
+/// It rounds and approximates where Skia does, so edges come out with the same bytes.
+namespace kilat.gfx
+
+/// A shape as `Plan.rungs[from..to]`, sorted from the top. `box` holds its control points.
+/// `small` shapes add up in a mask of their own, and `many` points spare the search for crossings.
+@derive(Copy)
+struct Walked { from: u64, to: u64, even_odd: bool, convex: bool, small: bool, many: bool, box: Area }
+
+/// How far from the origin the fixed point numbers reach.
+priv const REACH: i32 = 8000
+
+/// Readies the edges of a shape. None when they lie too far out.
+fn walk_of(list: [Mono], even_odd: bool, convex: bool, points: u64, mut out: Vec<Rung>) -> Option<Walked> {
+    let box = mono_area(list)
+    if box.x0 < -REACH || box.y0 < -REACH || box.x1 > REACH || box.y1 > REACH { return .None }
+    let from = out.len()
+    let own: Vec<Rung> = []
+    for m in list { add_rung(m, convex, mut own) }
+    own.sort_by(|a: Rung, b: Rung| -> std.Ordering { a.uy.cmp(b.uy).then(a.x.cmp(b.x)).then(a.dx.cmp(b.dx)) })
+    for r in own { out.push(r) }
+    let small = box.w() <= 32 && (box.w() + 3) / 4 * 4 * box.h() <= 1024
+    .Some(Walked { from, to: out.len(), even_odd, convex: convex && own.len() > 1, small, many: points > box.h() * 2, box })
+}
+/// The pixels around the control points.
+fn mono_area(list: [Mono]) -> Area {
+    if list.len() == 0 { return NOWHERE }
+    let x0 = list[0].a.x
+    let y0 = list[0].a.y
+    let x1 = x0
+    let y1 = y0
+    for m in list { for p in [m.a, m.b, m.c, m.d] {
+        x0 = std.f32.min(x0, p.x)
+        x1 = std.f32.max(x1, p.x)
+        y0 = std.f32.min(y0, p.y)
+        y1 = std.f32.max(y1, p.y)
+    } }
+    Area { x0: floor_px(x0), y0: floor_px(y0), x1: ceil_px(x1), y1: ceil_px(y1) }
+}
+
+test "the area of a shape does not reach back to the origin" {
+    let p = kilat.geom.Path.new()
+    p.move_to(900.0, 1800.0)
+    p.quad_to(903.0, 1803.0, 906.0, 1800.0)
+    p.line_to(900.0, 1809.0)
+    p.close()
+    let list: Vec<Mono> = []
+    flatten(p, kilat.geom.Mat {}, mut list)
+    let a = mono_area(list)
+    assert a.x0 == 900 && a.y0 == 1800 && a.x1 == 906 && a.y1 == 1809
+}
+
+/// Follows the turns of one contour to learn whether it is convex.
+struct Turns { first: Dot, last: Dot, vec0: Dot, vec: Dot, way: i32, back: u32 }
+fn Turns.at(mut t: Turns, p: Dot) -> bool {
+    if t.last == p { return true }
+    let v = Dot { x: p.x - t.last.x, y: p.y - t.last.y }
+    if t.first == t.last && t.way == 0 && t.vec.x == 0.0 && t.vec.y == 0.0 {
+        t.vec = v
+        t.vec0 = v
+    } else if !t.turn(v) { return false }
+    t.last = p
+    true
+}
+fn Turns.turn(mut t: Turns, v: Dot) -> bool {
+    let cross = t.vec.x * v.y - t.vec.y * v.x
+    if cross == 0.0 {
+        if t.vec.x * v.x + t.vec.y * v.y >= 0.0 { return true }
+        t.vec = v
+        t.back += 1
+        return t.back < 3
+    }
+    let way: i32 = if cross > 0.0 { 1 } else { -1 }
+    if t.way != 0 && way != t.way { return false }
+    t.way = way
+    t.vec = v
+    true
+}
+fn Turns.close(mut t: Turns) -> bool {
+    let first = t.first
+    let v = t.vec0
+    t.at(first) && t.turn(v)
+}
+fn convex(path: kilat.geom.Path, m: kilat.geom.Mat) -> bool {
+    let n = path.verbs.len()
+    let k = path.pts.len() / 2
+    while n > 0 && path.verbs[n - 1] == kilat.geom.MOVE {
+        n -= 1
+        k -= 1
+    }
+    if n == 0 { return true }
+    if folds(path, m, k) { return false }
+    let none = Dot { x: 0.0, y: 0.0 }
+    let t = Turns { first: none, last: none, vec0: none, vec: none, way: 0, back: 0 }
+    let i: u64 = 0
+    let part: u32 = 0
+    for j in 0..n {
+        let v = path.verbs[j]
+        if part == 0 {
+            if v == kilat.geom.MOVE {
+                t.first = dot_at(path, m, i)
+                t.last = t.first
+            } else { part = 1 }
+        }
+        let take: u64 = if v == kilat.geom.CLOSE { 0 } else if v == kilat.geom.MOVE || v == kilat.geom.LINE { 1 } else if v == kilat.geom.CUBIC { 3 } else { 2 }
+        if part == 1 {
+            if take == 0 || v == kilat.geom.MOVE {
+                if !t.close() { return false }
+                part = 2
+            } else { for q in i..i + take { if !t.at(dot_at(path, m, q)) { return false } } }
+        } else if part > 1 && v != kilat.geom.MOVE { return false }
+        i += take
+    }
+    if part == 1 && !t.close() { return false }
+    t.way != 0 || t.back < 3
+}
+@inline fn dot_at(path: kilat.geom.Path, m: kilat.geom.Mat, i: u64) -> Dot { Dot.of(m, path.pts[i * 2], path.pts[i * 2 + 1]) }
+/// Whether the first `n` points change direction too often for a convex shape.
+fn folds(path: kilat.geom.Path, m: kilat.geom.Mat, n: u64) -> bool {
+    if n <= 3 { return false }
+    let first = dot_at(path, m, 0)
+    let last = first
+    let xs: u32 = 0
+    let ys: u32 = 0
+    let lx: u32 = 2
+    let ly: u32 = 2
+    for i in 1..=n {
+        let q = if i == n { first } else { dot_at(path, m, i) }
+        let x = q.x - last.x
+        let y = q.y - last.y
+        last = q
+        if x == 0.0 && y == 0.0 { continue }
+        let sx: u32 = if x < 0.0 { 1 } else { 0 }
+        let sy: u32 = if y < 0.0 { 1 } else { 0 }
+        if sx != lx { xs += 1 }
+        if sy != ly { ys += 1 }
+        if xs > 3 || ys > 3 { return true }
+        lx = sx
+        ly = sy
+    }
+    false
+}
+
+/// Scratch space of a walk: the edges, and the row at hand. `sum` adds up the parts of a row, while whole rows go
+/// straight to `now`. Both hold the columns of `at`, and `lo..hi` of them are in use.
+struct Rower { e: Vec<Rung>, now: Vec<u8>, sum: Vec<u8>, cut: Vec<u8>, at: Area, row: i32, lo: i32, hi: i32, slo: i32, shi: i32, small: bool }
+fn Rower.new() -> Rower { Rower { e: [], now: [], sum: [], cut: [], at: NOWHERE, row: 0, lo: 0, hi: 0, slo: 0, shi: 0, small: false } }
+
+/// Marks the row as empty. A region off the picture may end left of where it starts, and must not pass for a part in use.
+@inline fn Rower.wake(mut w: Rower) {
+    w.lo = std.num.max(w.at.x0, w.at.x1)
+    w.hi = w.at.x0
+    w.slo = w.lo
+    w.shi = w.at.x0
+}
+/// Whether row `y` is one to draw, after the rows before it are done.
+fn Rower.on(mut w: Rower, y: i32, mut c: Cover) -> bool {
+    if y < w.at.y0 || y >= w.at.y1 { return false }
+    if y != w.row { w.flush(y, mut c) }
+    true
+}
+/// Ends the current row and leaves the rows before `y` empty.
+fn Rower.flush(mut w: Rower, y: i32, mut c: Cover) {
+    let left = w.at.x0
+    if w.slo < w.shi {
+        let i = (w.slo - left).to_u64() / 16 * 16
+        let to = (w.shi - left).to_u64()
+        while i < to {
+            let (a, b) = (std.bytes.load_u64_le(w.sum, i), std.bytes.load_u64_le(w.sum, i + 8))
+            if a | b != 0 {
+                if std.bytes.load_u64_le(w.now, i) | std.bytes.load_u64_le(w.now, i + 8) == 0 { w.settle_alone(i) } else {
+                    if a != 0 { w.settle(i, a) }
+                    if b != 0 { w.settle(i + 8, b) }
+                }
+                std.simd.u8x16.store(std.simd.u8x16.splat(0), mut w.sum, i)
+            }
+            i += 16
+        }
+        w.lo = std.num.min(w.lo, w.slo)
+        w.hi = std.num.max(w.hi, w.shi)
+    }
+    c.start_row()
+    if w.lo < w.hi {
+        let from = (w.lo - left).to_u64() / 8 * 8
+        let to = (w.hi - left).to_u64()
+        let base = (w.row - w.at.y0).to_u64() * c.stride
+        let wide = w.at.w()
+        let run = Run { x0: left, x1: left, v: 0 }
+        let i = from
+        while i < to {
+            let all = std.bytes.load_u64_le(w.now, i)
+            if all != 0 {
+                let start = left + i.to_i32()
+                let end = left + std.num.min(i + 8, wide).to_i32()
+                let v: u32 = if all == std.u64.MAX { 255 } else { MASK }
+                if v == MASK { std.bytes.store_u64_le(mut c.mask.items, base + i, all) }
+                if run.v == v && run.x1 == start { run.x1 = end } else {
+                    if run.v != 0 { c.runs.push(run) }
+                    run = Run { x0: start, x1: end, v }
+                }
+                std.bytes.store_u64_le(mut w.now.items, i, 0)
+            }
+            i += 8
+        }
+        if run.v != 0 { c.runs.push(run) }
+    }
+    w.wake()
+    for k in w.row + 1..y { c.start_row() }
+    w.row = y
+}
+/// Puts eight sums on the row. Next to nothing counts as nothing, and nearly all as all.
+@inline @overflow(wrap) fn Rower.settle(mut w: Rower, i: u64, parts: u64) {
+    let had = std.bytes.load_u64_le(w.now, i)
+    let out: u64 = 0
+    let k: u64 = 0
+    while k < 64 {
+        let v = ((parts >> k) & 255).to_u32()
+        let v = if v > 247 { 255u32 } else if v < 8 { 0 } else { v }
+        let a = ((had >> k) & 255).to_u32()
+        out |= (if v == 0 { a } else { over_part(a, v).to_u32() }).to_u64() << k
+        k += 8
+    }
+    std.bytes.store_u64_le(mut w.now.items, i, out)
+}
+/// The same for sixteen sums where the row is still empty.
+@inline fn Rower.settle_alone(mut w: Rower, i: u64) {
+    let v = std.simd.u8x16.load(w.sum, i)
+    let ends = std.simd.u8x16.select(v > std.simd.u8x16.splat(127), std.simd.u8x16.splat(255), std.simd.u8x16.splat(0))
+    std.simd.u8x16.store(std.simd.u8x16.select(std.simd.u8x16.in_range(v, 8, 247), v, ends), mut w.now, i)
+}
+/// Two coverages drawn one over the other.
+@inline fn over_part(a: u32, b: u32) -> u8 { if a == 0 { b.to_u8() } else { (a + b - mul255(a, b)).to_u8() } }
+
+@inline fn Rower.inside(w: Rower, x: i32) -> bool { x >= w.at.x0 && x < w.at.x1 }
+/// Notes that the pixels from `x0` to `x1` are about to be drawn, `real` when the row is whole. The ones below do not note it themselves.
+@inline fn Rower.touch(mut w: Rower, x0: i32, x1: i32, real: bool) {
+    let a = std.num.max(x0, w.at.x0)
+    let b = std.num.min(x1, w.at.x1)
+    if a >= b { return }
+    if real || w.small {
+        w.lo = std.num.min(w.lo, a)
+        w.hi = std.num.max(w.hi, b)
+    } else {
+        w.slo = std.num.min(w.slo, a)
+        w.shi = std.num.max(w.shi, b)
+    }
+}
+/// Adds to a pixel of the row.
+@inline fn Rower.add(mut w: Rower, x: i32, v: u32) {
+    if v == 0 || !w.inside(x) { return }
+    let i = (x - w.at.x0).to_u64()
+    if w.small { w.now[i] = std.num.min(w.now[i].to_u32() + v, 255).to_u8() } else { w.sum[i] = std.num.min(w.sum[i].to_u32() + v, 255).to_u8() }
+}
+/// Draws a pixel of a whole row. In a small shape it takes the place of what is there.
+@inline fn Rower.set(mut w: Rower, x: i32, v: u32) {
+    if !w.inside(x) { return }
+    let i = (x - w.at.x0).to_u64()
+    w.now[i] = if w.small { v.to_u8() } else { over_part(w.now[i].to_u32(), v) }
+}
+fn Rower.single(mut w: Rower, x: i32, v: u32, full: u32, real: bool) { if real { w.set(x, v) } else { w.add(x, v * full >> 8) } }
+fn Rower.put(mut w: Rower, x: i32, v: u32, real: bool) { if real && !w.small { w.set(x, v) } else { w.add(x, v) } }
+priv const EDGE: [u8; 32] = [255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+/// Adds `v` to `n` bytes from `at` on. Sixteen more have to be there.
+@inline fn add_run(mut d: [u8], at: u64, n: u64, v: u8) {
+    let i: u64 = 0
+    while i < n {
+        let on = std.simd.u8x16.splat(v)
+        if n - i < 16 { on = on & std.simd.u8x16.load(EDGE, 16 - (n - i)) }
+        std.simd.u8x16.store(std.simd.u8x16.sat_add(std.simd.u8x16.load(d, at + i), on), mut d, at + i)
+        i += 16
+    }
+}
+fn Rower.span(mut w: Rower, x0: i32, x1: i32, v: u32, real: bool) {
+    let a = std.num.max(x0, w.at.x0)
+    let b = std.num.min(x1, w.at.x1)
+    if a >= b { return }
+    let from = (a - w.at.x0).to_u64()
+    let to = (b - w.at.x0).to_u64()
+    if v < 255 {
+        if v == 0 { return }
+        if w.small { add_run(mut w.now, from, to - from, v.to_u8()) } else if !real { add_run(mut w.sum, from, to - from, v.to_u8()) } else { for x in a..b { w.set(x, v) } }
+        return
+    }
+    if real || w.small { std.slice.fill(mut w.now[from..to], 255) } else { std.slice.fill(mut w.sum[from..to], 255) }
+}
+
+/// Half the sum of two widths, as coverage.
+@inline fn trapezoid(a: i32, b: i32) -> u32 { (((a + b) / 2) >> 8).to_u32() & 255 }
+/// The triangle of width `a` with the slope `b`.
+@inline @overflow(wrap) fn triangle(a: i32, b: i32) -> u32 { ((a >> 11) * (a >> 11) * (b >> 11) >> 8).to_u32() & 255 }
+@inline fn part_of(h: i32) -> u32 { ((255 * h + 32768) >> 16).to_u32() & 255 }
+@inline @overflow(wrap) fn low8(v: u32) -> u32 { v & 255 }
+
+/// Takes `v` off the coverage of a pixel in `Rower.cut`.
+@inline fn Rower.less(mut w: Rower, i: u64, v: u32) { w.cut[i] = if w.cut[i].to_u32() > v { (w.cut[i].to_u32() - v).to_u8() } else { 0 } }
+/// Takes away what lies right of an edge that goes from `l` to `r`, counted from pixel `at`.
+@overflow(wrap) fn Rower.cut_right(mut w: Rower, at: u64, l: i32, r: i32, dy: i32, full: u32) {
+    let n = up_px(r)
+    if n == 0 { return }
+    if n == 1 {
+        w.less(at, low8((((n << 17) - l - r) >> 9).to_u32()) * full >> 8)
+        return
+    }
+    let first = ONE - l
+    let last = r - ((n - 1) << 16)
+    let h = fix_mul(first, dy)
+    w.less(at, low8((fix_mul(first, h) >> 9).to_u32()))
+    let a = sat_add(h, dy >> 1)
+    for i in 1..n - 1 {
+        w.less(at + i.to_u64(), low8((a >> 8).to_u32()))
+        a = sat_add(a, dy)
+    }
+    w.less(at + (n - 1).to_u64(), low8(full - triangle(last, dy)))
+}
+/// Takes away what lies left of an edge.
+@overflow(wrap) fn Rower.cut_left(mut w: Rower, at: u64, l: i32, r: i32, dy: i32, full: u32) {
+    let n = up_px(r)
+    if n == 0 { return }
+    if n == 1 {
+        w.less(at, trapezoid(l, r) * full >> 8)
+        return
+    }
+    let first = ONE - l
+    let last = r - ((n - 1) << 16)
+    let h = fix_mul(last, dy)
+    w.less(at + (n - 1).to_u64(), low8((fix_mul(last, h) >> 9).to_u32()))
+    let a = sat_add(h, dy >> 1)
+    let i = n - 2
+    while i > 0 {
+        w.less(at + i.to_u64(), low8((a >> 8).to_u32()))
+        a = sat_add(a, dy)
+        i -= 1
+    }
+    w.less(at, low8(full - triangle(first, dy)))
+}
+/// A trapezoid whose sides share pixels or lean over many of them.
+@overflow(wrap) fn Rower.slant(mut w: Rower, ul: i32, ur: i32, ll: i32, lr: i32, ldy: i32, rdy: i32, full: u32, real: bool) {
+    let left = ul >> 16
+    let n = (up_px(lr) - left).to_u64()
+    if n == 1 {
+        w.single(left, trapezoid(ur - ul, lr - ll), full, real)
+        return
+    }
+    if w.cut.len() < n { w.cut.resize_u8(n, 0) }
+    std.slice.fill(mut w.cut[0..n], full.to_u8())
+    let a = ul >> 16
+    let b = up_px(ll)
+    if a + 2 == b {
+        let first = (a << 16) + ONE - ul
+        let second = ll - ul - first
+        w.less(0, low8(full - triangle(first, ldy)))
+        w.less(1, triangle(second, ldy))
+    } else if a < b { w.cut_left(0, ul - (a << 16), ll - (a << 16), ldy, full) }
+    let c = ur >> 16
+    let d = up_px(lr)
+    if c + 2 == d {
+        let first = (c << 16) + ONE - ur
+        let second = lr - ur - first
+        w.less(n - 2, triangle(first, rdy))
+        w.less(n - 1, low8(full - triangle(second, rdy)))
+    } else if c < d { w.cut_right((c - left).to_u64(), ur - (c << 16), lr - (c << 16), rdy, full) }
+    for i in 0..n { w.put(left + i.to_i32(), w.cut[i].to_u32(), real) }
+}
+/// The part of a pixel row between two edges, which run from `ul` to `ll` and from `ur` to `lr`. `real` when the row is whole.
+@overflow(wrap) fn Rower.between(mut w: Rower, ul0: i32, ur0: i32, ll0: i32, lr0: i32, ldy: i32, rdy: i32, full: u32, real: bool) {
+    if ul0 > ur0 { return }
+    let ll = ll0
+    let lr = lr0
+    if ll > lr {
+        ll = (std.num.max(std.num.min(ul0, ll0), std.num.min(ur0, lr0)) + std.num.min(std.num.max(ul0, ll0), std.num.max(ur0, lr0))) / 2
+        lr = ll
+    }
+    if ul0 == ur0 && ll == lr { return }
+    let ul = std.num.min(ul0, ll)
+    let ll = std.num.max(ul0, ll)
+    let ur = std.num.min(ur0, lr)
+    let lr = std.num.max(ur0, lr)
+    let jl = up_row(ll)
+    let jr = ur & -65536
+    w.touch(ul >> 16, up_px(lr), real)
+    if jl > jr {
+        w.slant(ul, ur, ll, lr, ldy, rdy, full, real)
+        return
+    }
+    if ul < jl {
+        let n = up_px(jl - ul)
+        if n == 1 { w.single(ul >> 16, trapezoid(jl - ul, jl - ll), full, real) } else if n == 2 {
+            let first = jl - ONE - ul
+            let second = ll - ul - first
+            w.put(ul >> 16, triangle(first, ldy), real)
+            w.put((ul >> 16) + 1, low8(full - triangle(second, ldy)), real)
+        } else { w.slant(ul, jl, ll, jl, ldy, MOST, full, real) }
+    }
+    if jl < jr { w.span(jl >> 16, jr >> 16, full, real) }
+    if lr > jr {
+        let n = up_px(lr - jr)
+        if n == 1 { w.single(jr >> 16, trapezoid(ur - jr, lr - jr), full, real) } else if n == 2 {
+            let first = jr + ONE - ur
+            let second = lr - ur - first
+            w.put(jr >> 16, low8(full - triangle(first, rdy)), real)
+            w.put((jr >> 16) + 1, triangle(second, rdy), real)
+        } else { w.slant(jr, ur, jr, lr, MOST, rdy, full, real) }
+    }
+}
+
+/// Fills `c` with the coverage of a shape over `at`.
+fn scan_walk(s: Walked, rungs: [Rung], at: Area, mut w: Rower, mut c: Cover) {
+    c.reset(at)
+    let size = at.w() + 16
+    if w.now.len() < size {
+        w.now.resize_u8(size, 0)
+        w.sum.resize_u8(size, 0)
+    }
+    w.at = at
+    w.row = at.y0
+    w.small = s.small
+    w.wake()
+    if s.to > s.from && !s.box.meet(at).empty() {
+        w.e.clear()
+        for i in s.from..s.to { w.e.push(rungs[i]) }
+        w.link()
+        if s.convex { w.convex(s, mut c) } else { w.any(s, mut c) }
+    }
+    w.flush(at.y1, mut c)
+}
+/// Chains the sorted edges between a first and a last one that never count.
+fn Rower.link(mut w: Rower) {
+    let n = w.e.len().to_u32()
+    for i in 0..n {
+        w.e[i.to_u64()].next = i + 1
+        w.e[i.to_u64()].prev = if i == 0 { n + 1 } else { i - 1 }
+    }
+    // The end, then the head, whose `prev` is itself.
+    w.e.push(Rung { x: MOST, ux: MOST, uy: MOST, ly: MOST, dy: MOST, next: n, prev: n - 1 })
+    w.e.push(Rung { x: LEAST, ux: LEAST, uy: LEAST, ly: LEAST, dy: MOST, next: 0, prev: n + 1 })
+}
+
+/// Whether the slope hardly changes from edge `a` to `b`.
+@overflow(wrap) fn smooth(a: Rung, b: Rung) -> bool {
+    if a.count < 0 {
+        return abs32(a.d1x) >> 1 >= abs32(a.d2x) >> a.shift && abs32(a.d1y) >> 1 >= abs32(a.d2y) >> a.shift && (a.d1y - (a.d2y >> a.shift)) >> a.down >= ONE
+    }
+    if a.count > 0 {
+        return abs32(a.d1x) >> 1 >= abs32(a.d2x) && abs32(a.d1y) >> 1 >= abs32(a.d2y) && (a.d1y - a.d2y) >> a.shift >= ONE
+    }
+    std.f64.abs(b.dx.to_f64() - a.dx.to_f64()) <= 65536.0 && b.ly - b.uy >= ONE
+}
+@overflow(wrap) fn Rower.smooth(w: Rower, l: u64, r: u64, k: u64, stop: i32) -> bool {
+    if w.e[k].uy >= stop << 16 { return false }
+    if w.e[l].ly + ONE < w.e[r].ly { return smooth(w.e[l], w.e[k]) }
+    if w.e[l].ly > w.e[r].ly + ONE { return smooth(w.e[r], w.e[k]) }
+    let n = w.e[k].next.to_u64()
+    if w.e[n].uy >= stop << 16 { return false }
+    if w.e[n].ux < w.e[k].ux { return smooth(w.e[l], w.e[n]) && smooth(w.e[r], w.e[k]) }
+    smooth(w.e[l], w.e[k]) && smooth(w.e[r], w.e[n])
+}
+
+/// Walks a convex shape: there is one left and one right edge at a time.
+@overflow(wrap) fn Rower.convex(mut w: Rower, s: Walked, mut c: Cover) {
+    let l: u64 = 0
+    let r: u64 = 1
+    let k: u64 = 2
+    let stop = s.box.y1
+    let bound = if s.small { s.box } else { Area { x0: -REACH, y0: 0, x1: REACH, y1: 0 } }
+    let low = bound.x0 << 16
+    let high = bound.x1 << 16
+    let y = std.num.max(w.e[l].uy, w.e[r].uy)
+    while true {
+        while w.e[l].ly <= y || w.e[r].ly <= y {
+            while w.e[l].ly <= y {
+                if !w.e[l].more() {
+                    if w.e[k].uy >> 16 >= stop { return }
+                    l = k
+                    k = w.e[k].next.to_u64()
+                }
+            }
+            while w.e[r].ly <= y {
+                if !w.e[r].more() {
+                    if w.e[k].uy >> 16 >= stop { return }
+                    r = k
+                    k = w.e[k].next.to_u64()
+                }
+            }
+            y = std.num.max(y, std.num.max(w.e[l].uy, w.e[r].uy))
+        }
+        if y >> 16 >= stop || y >> 16 >= w.at.y1 { return }
+        w.e[l].go(y)
+        w.e[r].go(y)
+        if w.e[l].x > w.e[r].x || (w.e[l].x == w.e[r].x && w.e[l].dx > w.e[r].dx) {
+            let t = l
+            l = r
+            r = t
+        }
+        let end = std.num.min(w.e[l].ly, w.e[r].ly)
+        if w.smooth(l, r, k, stop) { end = up_row(end) }
+        end = std.num.min(end, stop << 16)
+        let left = std.num.max(low, std.num.min(high, w.e[l].x))
+        let right = std.num.max(low, std.num.min(high, w.e[r].x))
+        let dl = w.e[l].dx
+        let dr = w.e[r].dx
+        if dl == 0 && dr == 0 {
+            w.upright(left, right, y, end, mut c)
+            y = end
+        } else {
+            // Sides are met on sixteenths of a pixel.
+            left += 2048
+            right += 2048
+            while y < end {
+                // Rows above the region only carry the sides on, all at once unless one of them runs into the bounds.
+                let rows = std.num.min((end - y) >> 16, w.at.y0 - (y >> 16))
+                if rows > 0 && y & 65535 == 0 {
+                    let (l2, r2) = (left.to_i64() + dl.to_i64() * rows.to_i64(), right.to_i64() + dr.to_i64() * rows.to_i64())
+                    let (from, to) = (low.to_i64() + 2048, high.to_i64() + 2048)
+                    if l2 >= from && l2 <= to && r2 >= from && r2 <= to {
+                        left = l2.to_i32()
+                        right = r2.to_i32()
+                        y += rows << 16
+                        continue
+                    }
+                }
+                let next = std.num.min(end, up_row(y + 1))
+                let h = next - y
+                let nl = std.num.max(low + 2048, std.num.min(high + 2048, sat_add(left, if h == ONE { dl } else { fix_mul(dl, h) })))
+                let nr = std.num.max(low + 2048, std.num.min(high + 2048, sat_add(right, if h == ONE { dr } else { fix_mul(dr, h) })))
+                if w.on(y >> 16, mut c) {
+                    let full = part_of(h)
+                    w.between(left & -4096, right & -4096, nl & -4096, nr & -4096, w.e[l].dy, w.e[r].dy, full, full == 255)
+                }
+                left = nl
+                right = nr
+                y = next
+            }
+            left -= 2048
+            right -= 2048
+        }
+        w.e[l].x = left
+        w.e[r].x = right
+        w.e[l].y = y
+        w.e[r].y = y
+    }
+}
+/// The part between two upright edges from row `y` to `end`.
+@overflow(wrap) fn Rower.upright(mut w: Rower, left: i32, right: i32, y: i32, end: i32, mut c: Cover) {
+    let fl = up_px(left)
+    let fr = right >> 16
+    let pl = (fl << 16) - left
+    let pr = right - (fr << 16)
+    let from = std.num.max(y, w.at.y0 << 16)
+    let row = from
+    let stop = std.num.min(end, w.at.y1 << 16)
+    while row < stop {
+        let next = std.num.min(end, up_row(row + 1))
+        let h = next - row
+        if w.on(row >> 16, mut c) {
+            let whole = h == ONE
+            w.touch(fl - 1, std.num.max(fl, fr + 1), whole)
+            if fr >= fl {
+                let a = if whole { part_of(pl) } else { part_of(fix_mul(h, pl)) }
+                let b = if whole { part_of(pr) } else { part_of(fix_mul(h, pr)) }
+                if whole {
+                    if a > 0 { w.set(fl - 1, a) }
+                    w.span(fl, fr, 255, true)
+                    if b > 0 { w.set(fr, b) }
+                } else {
+                    w.add(fl - 1, a)
+                    w.span(fl, fr, part_of(h), false)
+                    w.add(fr, b)
+                }
+            } else if right > left {
+                if whole { w.set(fl - 1, part_of(right - left)) } else { w.add(fl - 1, part_of(fix_mul(h, right - left))) }
+            }
+        }
+        row = next
+    }
+}
+
+@inline fn sooner(y: i32, now: i32, best: i32) -> i32 { if y > now && y < best { y } else { best } }
+fn Rower.unlink(mut w: Rower, i: u64) {
+    let p = w.e[i].prev
+    let n = w.e[i].next
+    w.e[p.to_u64()].next = n
+    w.e[n.to_u64()].prev = p
+}
+fn Rower.link_after(mut w: Rower, i: u64, after: u64) {
+    let n = w.e[after].next
+    w.e[i].prev = after.to_u32()
+    w.e[i].next = n
+    w.e[n.to_u64()].prev = i.to_u32()
+    w.e[after].next = i.to_u32()
+}
+/// Goes back from `i` to the edge that `x` comes after.
+fn Rower.before(w: Rower, from: u64, x: i32) -> u64 {
+    let p = from
+    while p != w.e.len() - 1 && w.e[p].x > x { p = w.e[p].prev.to_u64() }
+    p
+}
+/// The row to stop at next, when an edge is about to cross the one before it.
+@inline fn Rower.crossing(w: Rower, i: u64, y: i32, best: i32) -> i32 {
+    let p = w.e[i].prev.to_u64()
+    if p != w.e.len() - 1 && w.e[p].x.to_i64() + w.e[p].dx.to_i64() > w.e[i].x.to_i64() + w.e[i].dx.to_i64() { y + 16384 } else { best }
+}
+@inline fn Rower.crossing_next(w: Rower, i: u64, y: i32, best: i32) -> i32 {
+    let n = w.e[i].next.to_u64()
+    if n != w.e.len() - 2 && w.e[i].x.to_i64() + w.e[i].dx.to_i64() > w.e[n].x.to_i64() + w.e[n].dx.to_i64() { y + 16384 } else { best }
+}
+/// Puts the edges that start by row `y` in their place.
+fn Rower.enter(mut w: Rower, first: u64, y: i32, best0: i32) -> i32 {
+    let best = best0
+    let i = first
+    if w.e[i].uy > y { return sooner(w.e[i].uy, y, best) }
+    let p = w.e[i].prev.to_u64()
+    if w.e[p].x <= w.e[i].x {
+        while w.e[i].uy <= y {
+            best = w.crossing(i, y, best)
+            best = sooner(w.e[i].ly, y, best)
+            i = w.e[i].next.to_u64()
+        }
+        return sooner(w.e[i].uy, y, best)
+    }
+    let start = w.before(p, w.e[i].x)
+    while true {
+        let next = w.e[i].next.to_u64()
+        while true {
+            let after = w.e[start].next.to_u64()
+            if after == i { break }
+            if w.e[after].x >= w.e[i].x {
+                w.unlink(i)
+                w.link_after(i, start)
+                break
+            }
+            start = after
+        }
+        best = w.crossing(i, y, best)
+        best = w.crossing_next(i, y, best)
+        best = sooner(w.e[i].ly, y, best)
+        start = i
+        i = next
+        if w.e[i].uy > y { break }
+    }
+    sooner(w.e[i].uy, y, best)
+}
+fn Rower.near(w: Rower, p: u64, n: u64, low: i32) -> bool {
+    p < w.e.len() - 2 && w.e[n].uy < low && w.e[p].x.to_i64() + 65536 >= w.e[n].x.to_i64() - abs32(w.e[n].dx).to_i64()
+}
+
+/// Walks any shape by its winding, with a stop wherever edges start, end or cross.
+@overflow(wrap) fn Rower.any(mut w: Rower, s: Walked, mut c: Cover) {
+    let head = w.e.len() - 1
+    let bound = if s.small { s.box } else { Area { x0: -REACH, y0: 0, x1: REACH, y1: 0 } }
+    let low = bound.x0 << 16
+    let high = bound.x1 << 16
+    w.e[head].x = low
+    w.e[head - 1].x = high
+    let stop = std.num.min(s.box.y1, w.at.y1) << 16
+    let y = std.num.max(w.e[0].uy, s.box.y0 << 16)
+    let best = MOST
+    let i: u64 = 0
+    while w.e[i].uy <= y {
+        w.e[i].go(y)
+        best = sooner(w.e[i].ly, y, best)
+        i = w.e[i].next.to_u64()
+    }
+    best = sooner(w.e[i].uy, y, best)
+    let mask: i32 = if s.even_odd { 1 } else { -1 }
+    while y < stop {
+        let wind: i32 = 0
+        let within = false
+        let last_x = low
+        let next = std.num.min(best, up_row(y + 1))
+        let part: i32 = 0
+        if (next - y) & 16384 != 0 {
+            part = 2
+            next = y + 16384
+        } else if (next - y) & 32768 != 0 { part = 1 }
+        best = MOST
+        let l = head
+        let left = low
+        let ldy: i32 = 0
+        let last_right = low >> 16
+        let full = part_of(next - y)
+        let draw = w.on(y >> 16, mut c)
+        i = w.e[head].next.to_u64()
+        while w.e[i].uy <= y {
+            wind += w.e[i].wind
+            let was = within
+            within = wind & mask != 0
+            if was && !within {
+                let right = std.num.min(high, w.e[i].x)
+                w.e[i].go_part(next, part)
+                if draw {
+                    let n = w.e[i].next.to_u64()
+                    let real = full == 255 && !(last_right > left >> 16 || last_right > w.e[l].x >> 16 || w.near(i, n, next))
+                    w.between(left, right, std.num.max(low, w.e[l].x), std.num.min(high, w.e[i].x), ldy, w.e[i].dy, full, real)
+                }
+                last_right = up_px(std.num.max(right, w.e[i].x))
+            } else {
+                if within && !was {
+                    left = std.num.max(w.e[i].x, low)
+                    ldy = w.e[i].dy
+                    l = i
+                }
+                w.e[i].go_part(next, part)
+            }
+            let after = w.e[i].next.to_u64()
+            while w.e[i].ly <= next {
+                if w.e[i].count == 0 { break }
+                w.e[i].stay()
+                if !w.e[i].more() { break }
+            }
+            if w.e[i].ly <= next { w.unlink(i) } else {
+                best = sooner(w.e[i].ly, next, best)
+                let x = w.e[i].x
+                if x < last_x {
+                    let p = w.before(w.e[i].prev.to_u64(), x)
+                    if w.e[p].next.to_u64() != i {
+                        w.unlink(i)
+                        w.link_after(i, p)
+                    }
+                } else { last_x = x }
+                if !s.many { best = w.crossing(i, next, best) }
+            }
+            i = after
+        }
+        y = next
+        if y >= stop { return }
+        best = w.enter(i, y, best)
+    }
+}
+
+fn test_walk(p: kilat.geom.Path, even_odd: bool, at: Area) -> Cover {
+    let list: Vec<Mono> = []
+    flatten(p, kilat.geom.Mat.id(), mut list)
+    let rungs: Vec<Rung> = []
+    let c = Cover.new()
+    let .Some(s) = walk_of(list, even_odd, convex(p, kilat.geom.Mat.id()), p.pts.len() / 2, mut rungs) else { return c }
+    let w = Rower.new()
+    scan_walk(s, rungs, at, mut w, mut c)
+    c
+}
+/// The worst difference from the exact area.
+fn test_far(p: kilat.geom.Path, even_odd: bool, at: Area) -> i32 {
+    let a = test_walk(p, even_odd, at)
+    let b = test_cover(p, even_odd, at)
+    let far: i32 = 0
+    for y in at.y0..at.y1 { for x in at.x0..at.x1 { far = std.num.max(far, abs32(test_at(a, x, y).to_i32() - test_at(b, x, y).to_i32())) } }
+    far
+}
+test "a walk stays close to the exact area" {
+    let at = Area { x0: 0, y0: 0, x1: 100, y1: 90 }
+    let box = kilat.geom.Path.new()
+    trace_box(RRect { x: 3.3, y: 4.7, w: 80.0, h: 70.0, tlx: 19.0, tly: 19.0, brx: 40.0, bry: 32.0 }, false, mut box)
+    assert convex(box, kilat.geom.Mat.id()) && test_far(box, false, at) < 60
+    let star = kilat.geom.Path.new()
+    star.move_to(50.0, 3.0)
+    star.line_to(78.0, 86.0)
+    star.line_to(5.0, 35.0)
+    star.line_to(95.0, 35.0)
+    star.line_to(22.0, 86.0)
+    star.close()
+    assert !convex(star, kilat.geom.Mat.id()) && test_far(star, false, at) < 60
+    assert test_at(test_walk(star, false, at), 50, 50) == 255 && test_at(test_walk(star, true, at), 50, 50) == 0
+}
+test "a walk sees the same rows in any region" {
+    let p = kilat.geom.Path.new()
+    p.move_to(3.0, 2.0)
+    p.cubic_to(90.0, 11.0, -20.0, 40.0, 70.0, 60.0)
+    p.quad_to(30.0, 90.0, 5.0, 40.0)
+    p.close()
+    let whole = test_walk(p, false, Area { x0: 0, y0: 0, x1: 100, y1: 90 })
+    let part = test_walk(p, false, Area { x0: 24, y0: 18, x1: 56, y1: 64 })
+    for y in 18i32..64 { for x in 24i32..56 { assert test_at(part, x, y) == test_at(whole, x, y) } }
+}
+test "a turned card sees the same rows in any region" {
+    let box = kilat.geom.Path.new()
+    trace_box(RRect { x: 20.3, y: 14.2, w: 300.4, h: 160.9, tlx: 40.0, tly: 40.0, brx: 40.0, bry: 40.0 }, false, mut box)
+    for turn in [0.01f32, -0.04, 0.3, 1.2] {
+        let (s, c) = (std.f32.sin(turn), std.f32.cos(turn))
+        let p = kilat.geom.Path.new()
+        let list: Vec<Mono> = []
+        flatten(box, kilat.geom.Mat { a: c, b: s, c: -s, d: c, e: 100.0, f: 60.0 }, mut list)
+        let rungs: Vec<Rung> = []
+        let .Some(q) = walk_of(list, false, true, box.pts.len() / 2, mut rungs) else { assert false; return }
+        let (w, whole, part) = (Rower.new(), Cover.new(), Cover.new())
+        scan_walk(q, rungs, Area { x0: 0, y0: 0, x1: 480, y1: 480 }, mut w, mut whole)
+        for at in [Area { x0: 128, y0: 128, x1: 256, y1: 192 }, Area { x0: 0, y0: 131, x1: 480, y1: 133 }, Area { x0: 256, y0: 320, x1: 384, y1: 384 }] {
+            scan_walk(q, rungs, at, mut w, mut part)
+            for y in at.y0..at.y1 { for x in at.x0..at.x1 { assert test_at(part, x, y) == test_at(whole, x, y) } }
+        }
+    }
+}
+test "a region that ends left of its start has no coverage" {
+    let p = kilat.geom.Path.new()
+    trace_box(RRect { x: -100.0, y: 2.0, w: 80.0, h: 20.0, tlx: 6.0, tly: 6.0, brx: 6.0, bry: 6.0 }, false, mut p)
+    for at in [Area { x0: 0, y0: 0, x1: -20, y1: 30 }, Area { x0: 40, y0: 0, x1: 40, y1: 30 }, Area { x0: 40, y0: 9, x1: 7, y1: 4 }] {
+        let c = test_walk(p, false, at)
+        assert c.runs.len() == 0
+        let segs: Vec<Seg> = [Seg { x0: -30.0, y0: 3.0, x1: 50.0, y1: 8.0 }]
+        let h = Cover.new()
+        scan_hair(segs, 1.0, at, mut h)
+        assert h.runs.len() == 0
+        let b = Cover.new()
+        scan_box(-30.0, 3.0, 50.0, 8.0, at, mut b)
+        scan_crisp(segs, at, mut b)
+        let a = Accum.new()
+        scan(segs, false, at, mut a, mut b)
+        assert b.runs.len() == 0
+    }
+}
+test "convexity survives a turn and fails on a dent" {
+    let m = kilat.geom.Mat { a: 0.8, b: 0.6, c: -0.6, d: 0.8 }
+    let p = kilat.geom.Path.new()
+    p.move_to(0.0, 0.0)
+    p.line_to(10.0, 0.0)
+    p.line_to(10.0, 10.0)
+    p.line_to(0.0, 10.0)
+    assert convex(p, m)
+    p.line_to(5.0, 5.0)
+    assert !convex(p, m)
+}

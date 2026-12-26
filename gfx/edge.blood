@@ -1,0 +1,318 @@
+/// The edges of a filled shape in 16.16 fixed point, stepped the way Skia's analytic edges are, bit for bit.
+namespace kilat.gfx
+
+/// 1.0 in 16.16.
+priv const ONE: i32 = 65536
+priv const MOST: i32 = 2147483647
+priv const LEAST: i32 = -2147483648
+
+/// One edge that runs down, or the current straight step of a curve. `ux`, `uy` is where the step starts and `ly`
+/// where it ends, `dx` the slope and `dy` the size of its inverse. `next` and `prev` chain the edges of a row.
+/// Curves keep a point, its differences, the point it was snapped to and the end.
+@derive(Copy)
+struct Rung {
+    x: i32 = 0
+    dx: i32 = 0
+    ux: i32 = 0
+    y: i32 = 0
+    uy: i32 = 0
+    ly: i32 = 0
+    dy: i32 = 0
+    wind: i32 = 1
+    /// Steps left. Below 0 for a cubic, 0 for a line.
+    count: i32 = 0
+    curve: bool = false
+    shift: i32 = 0
+    down: i32 = 0
+    next: u32 = 0
+    prev: u32 = 0
+    px: i32 = 0
+    py: i32 = 0
+    d1x: i32 = 0
+    d1y: i32 = 0
+    d2x: i32 = 0
+    d2y: i32 = 0
+    d3x: i32 = 0
+    d3y: i32 = 0
+    ex: i32 = 0
+    ey: i32 = 0
+    sx: i32 = 0
+    sy: i32 = 0
+}
+
+@inline(always) fn abs32(v: i32) -> i32 { if v < 0 { -v } else { v } }
+@inline(always) fn sat(v: i64) -> i32 { if v > 2147483647 { MOST } else if v < -2147483648 { LEAST } else { v.to_i32() } }
+@inline(always) fn sat_add(a: i32, b: i32) -> i32 { sat(a.to_i64() + b.to_i64()) }
+@inline(always) @overflow(wrap) fn fix_mul(a: i32, b: i32) -> i32 { sat((a.to_i64() * b.to_i64()) >> 16) }
+@inline(always) @overflow(wrap) fn up_px(v: i32) -> i32 { (v + 65535) >> 16 }
+@inline(always) @overflow(wrap) fn up_row(v: i32) -> i32 { (v + 65535) & -65536 }
+/// Rows are met on quarters.
+@inline(always) @overflow(wrap) fn snap_row(y: i32) -> i32 { (y + 8192) & -16384 }
+
+/// 2^22 / x for a small x, cut toward zero.
+@inline(always) fn quick_inverse(x: i32) -> i32 { if x == 0 { 0 } else { 4194304 / x } }
+@inline fn dot6_div(a: i32, b: i32) -> i32 { sat((a.to_i64() * 65536) / b.to_i64()) }
+@inline @overflow(wrap) fn quick_div(a: i32, b: i32) -> i32 {
+    let m = abs32(b)
+    if m >= 8 && m < 1024 && abs32(a) < 4096 { return (a * quick_inverse(b)) >> 6 }
+    dot6_div(a, b)
+}
+/// The slope over a step, or `MOST` when it has no height.
+@inline @overflow(wrap) fn slope_of(dx: i32, dy: i32) -> i32 {
+    let h = dy >> 10
+    if h == 0 { MOST } else { quick_div(dx >> 10, h) }
+}
+
+/// Moves the edge to row `y`.
+@inline @overflow(wrap) fn Rung.go(mut e: Rung, y: i32) {
+    if y == e.y + ONE {
+        e.x = sat_add(e.x, e.dx)
+        e.y = y
+    } else if y != e.y {
+        e.x = sat(e.ux.to_i64() + ((e.dx.to_i64() * (y - e.uy).to_i64()) >> 16))
+        e.y = y
+    }
+}
+@inline @overflow(wrap) fn Rung.go_part(mut e: Rung, y: i32, part: i32) {
+    e.y = y
+    e.x = sat_add(e.x, e.dx >> part)
+}
+
+@overflow(wrap) fn Rung.line(a: Dot, b: Dot) -> Option<Rung> {
+    let x0 = ((a.x * 4.0 * 64.0).to_i32() << 10) >> 2
+    let y0 = snap_row(((a.y * 4.0 * 64.0).to_i32() << 10) >> 2)
+    let x1 = ((b.x * 4.0 * 64.0).to_i32() << 10) >> 2
+    let y1 = snap_row(((b.y * 4.0 * 64.0).to_i32() << 10) >> 2)
+    let up = y0 > y1
+    let (tx, ty, ex, ey) = if up { (x1, y1, x0, y0) } else { (x0, y0, x1, y1) }
+    let dy = (ey - ty) >> 10
+    if dy == 0 { return .None }
+    let dx = (ex - tx) >> 10
+    let slope = quick_div(dx, dy)
+    let flat = abs32(slope)
+    let inv = if dx == 0 || slope == 0 { MOST } else if flat < 1024 { quick_inverse(flat) } else { abs32(quick_div(dy, dx)) }
+    .Some(Rung { x: tx, dx: slope, ux: tx, y: ty, uy: ty, ly: ey, dy: inv, wind: if up { -1 } else { 1 } })
+}
+
+/// Makes the step from (x0, y0) to (x1, y1) the current one. False when it has no height.
+@overflow(wrap) fn Rung.step(mut e: Rung, ax: i32, ay: i32, bx: i32, by: i32, slope: i32) -> bool {
+    let turn = ay > by
+    if turn { e.wind = -e.wind }
+    let (x0, y0, x1, y1) = if turn { (bx, by, ax, ay) } else { (ax, ay, bx, by) }
+    let dx = (x1 - x0) >> 10
+    let dy = (y1 - y0) >> 10
+    if dy == 0 { return false }
+    let flat = abs32(slope >> 10)
+    e.x = x0
+    e.dx = slope
+    e.ux = x0
+    e.y = y0
+    e.uy = y0
+    e.ly = y1
+    e.dy = if dx == 0 || slope == 0 { MOST } else if flat < 1024 { quick_inverse(flat) } else { abs32(quick_div(dy, dx)) }
+    true
+}
+
+/// Log 2 of the number of steps for a curve that strays (dx, dy) from its chord, in 1/256 of a pixel.
+@overflow(wrap) fn bend_shift(dx: i32, dy: i32) -> i32 {
+    let ax = abs32(dx)
+    let ay = abs32(dy)
+    let far = if ax > ay { ax + (ay >> 1) } else { ay + (ax >> 1) }
+    (32 - ((far + 16) >> 5).to_u32().leading_zeros().to_i32()) >> 1
+}
+@inline fn dot8(v: f32) -> i32 { (v * 256.0).to_i32() }
+
+@overflow(wrap) fn Rung.quad(a: Dot, b: Dot, c: Dot) -> Option<Rung> {
+    let up = dot8(a.y) > dot8(c.y)
+    let (p, q) = if up { (c, a) } else { (a, c) }
+    let (x0, y0, x1, y1, x2, y2) = (dot8(p.x), dot8(p.y), dot8(b.x), dot8(b.y), dot8(q.x), dot8(q.y))
+    if (y0 + 32) >> 6 == (y2 + 32) >> 6 { return .None }
+    let shift = std.num.max(1, std.num.min(6, bend_shift((x1 * 2 - x0 - x2) >> 2, (y1 * 2 - y0 - y2) >> 2)))
+    let ax = (x0 - x1 - x1 + x2) << 9
+    let bx = (x1 - x0) << 10
+    let ay = (y0 - y1 - y1 + y2) << 9
+    let by = (y1 - y0) << 10
+    let e = Rung { wind: if up { -1 } else { 1 }, curve: true, count: 1 << shift, shift: shift - 1 }
+    e.px = (x0 << 10) >> 2
+    e.d1x = (bx + (ax >> shift)) >> 2
+    e.d2x = (ax >> (shift - 1)) >> 2
+    e.py = snap_row((y0 << 10) >> 2)
+    e.d1y = (by + (ay >> shift)) >> 2
+    e.d2y = (ay >> (shift - 1)) >> 2
+    e.ex = (x2 << 10) >> 2
+    e.ey = snap_row((y2 << 10) >> 2)
+    e.sx = e.px
+    e.sy = e.py
+    if e.next_quad() { .Some(e) } else { .None }
+}
+@overflow(wrap) fn Rung.next_quad(mut e: Rung) -> bool {
+    let done = false
+    while true {
+        e.count -= 1
+        let nx = e.ex
+        let ny = e.ey
+        let sx = e.ex
+        let sy = e.ey
+        let slope: i32 = 0
+        if e.count > 0 {
+            nx = e.px + (e.d1x >> e.shift)
+            ny = e.py + (e.d1y >> e.shift)
+            if abs32(e.d1y >> e.shift) >= ONE * 2 && abs32(e.d1y).to_i64() * 64 > abs32(e.d1x).to_i64() {
+                slope = slope_of(nx - e.sx, ny - e.sy)
+                sy = std.num.min(e.ey, (ny + 32768) & -65536)
+                sx = nx - fix_mul(slope, ny - sy)
+            } else {
+                sy = std.num.min(e.ey, snap_row(ny))
+                sx = nx
+                slope = slope_of(nx - e.sx, sy - e.sy)
+            }
+            e.d1x += e.d2x
+            e.d1y += e.d2y
+        } else { slope = slope_of(nx - e.sx, ny - e.sy) }
+        if slope < MOST { done = e.step(e.sx, e.sy, sx, sy, slope) }
+        e.px = nx
+        e.py = ny
+        // Every step measures from the last place that became a step.
+        if done || e.count <= 0 {
+            e.sx = sx
+            e.sy = sy
+            return done
+        }
+    }
+    false
+}
+
+/// How far the two handles pull a cubic off its chord, on one axis.
+@overflow(wrap) fn pull_of(a: i32, b: i32, c: i32, d: i32) -> i32 {
+    std.num.max(abs32((a * 8 - b * 15 + 6 * c + d) * 19 >> 9), abs32((a + 6 * b - c * 15 + d * 8) * 19 >> 9))
+}
+@overflow(wrap) fn Rung.cubic(a: Dot, b: Dot, c: Dot, d: Dot) -> Option<Rung> {
+    let up = dot8(a.y) > dot8(d.y)
+    let (p, q, r, s) = if up { (d, c, b, a) } else { (a, b, c, d) }
+    let (x0, x1, x2, x3) = (dot8(p.x), dot8(q.x), dot8(r.x), dot8(s.x))
+    let (y0, y1, y2, y3) = (dot8(p.y), dot8(q.y), dot8(r.y), dot8(s.y))
+    if (y0 + 32) >> 6 == (y3 + 32) >> 6 { return .None }
+    let shift = std.num.min(6, bend_shift(pull_of(x0, x1, x2, x3), pull_of(y0, y1, y2, y3)) + 1)
+    let rise: i32 = 6
+    let down = shift + rise - 10
+    if down < 0 {
+        down = 0
+        rise = 10 - shift
+    }
+    let e = Rung { wind: if up { -1 } else { 1 }, curve: true, count: -(1 << shift), shift, down }
+    let (d1x, d2x, d3x) = cubic_steps_of(x0, x1, x2, x3, rise, shift)
+    let (d1y, d2y, d3y) = cubic_steps_of(y0, y1, y2, y3, rise, shift)
+    e.px = (x0 << 10) >> 2
+    e.d1x = d1x
+    e.d2x = d2x
+    e.d3x = d3x
+    e.py = snap_row((y0 << 10) >> 2)
+    e.d1y = d1y
+    e.d2y = d2y
+    e.d3y = d3y
+    e.ex = (x3 << 10) >> 2
+    e.ey = snap_row((y3 << 10) >> 2)
+    e.sy = e.py
+    if e.next_cubic() { .Some(e) } else { .None }
+}
+/// The first, second and third difference of a cubic on one axis.
+@overflow(wrap) fn cubic_steps_of(a: i32, b: i32, c: i32, d: i32, rise: i32, shift: i32) -> (i32, i32, i32) {
+    let u = (3 * (b - a)) << rise
+    let v = (3 * (a - b - b + c)) << rise
+    let w = (d + 3 * (b - c) - a) << rise
+    let third = (3i64 * w.to_i64()) >> (shift - 1).to_i64()
+    let one = u + (v >> shift) + (w >> (2 * shift))
+    (one >> 2, sat(2i64 * v.to_i64() + third) >> 2, sat(third) >> 2)
+}
+@overflow(wrap) fn Rung.next_cubic(mut e: Rung) -> bool {
+    let ox = e.px
+    let oy = e.py
+    while true {
+        e.count += 1
+        let nx = e.ex
+        let ny = e.ey
+        if e.count < 0 {
+            nx = ox + (e.d1x >> e.down)
+            e.d1x += e.d2x >> e.shift
+            e.d2x += e.d3x
+            ny = oy + (e.d1y >> e.down)
+            e.d1y += e.d2y >> e.shift
+            e.d2y += e.d3y
+        }
+        if ny < oy { ny = oy }
+        let sy = snap_row(ny)
+        if e.ey < sy {
+            sy = e.ey
+            e.count = 0
+        }
+        let h = (sy - e.sy) >> 10
+        let slope = if h == 0 { MOST } else { dot6_div((nx - ox) >> 10, h) }
+        let done = e.step(ox, e.sy, nx, sy, slope)
+        ox = nx
+        oy = ny
+        e.sy = sy
+        if done || e.count >= 0 {
+            e.px = nx
+            e.py = ny
+            return done
+        }
+    }
+    false
+}
+
+/// The next step of a curve, if it has one.
+@inline fn Rung.more(mut e: Rung) -> bool { if e.count < 0 { e.next_cubic() } else if e.count > 0 { e.next_quad() } else { false } }
+/// Starts the next step where this one really is.
+@inline fn Rung.stay(mut e: Rung) {
+    if e.count < 0 { e.px = e.x } else { e.sx = e.x }
+    e.sy = e.y
+}
+
+fn close_rows(a: i32, b: i32) -> bool { abs32(a - b) < 256 }
+/// Joins an upright edge with an upright edge before it. False when both have to stay.
+fn join_upright(e: Rung, convex: bool, mut out: Vec<Rung>) -> bool {
+    let n = out.len()
+    if n == 0 || e.dx != 0 { return false }
+    let l = out[n - 1]
+    if l.curve || l.dx != 0 || l.x != e.x { return false }
+    if e.wind == l.wind {
+        if e.ly == l.uy { l.uy = e.uy } else if close_rows(e.uy, l.ly) { l.ly = e.ly } else { return false }
+    } else if convex { return false } else if close_rows(e.uy, l.uy) {
+        if close_rows(e.ly, l.ly) {
+            out.truncate(n - 1)
+            return true
+        }
+        if e.ly < l.ly { l.uy = e.ly } else {
+            l.uy = l.ly
+            l.ly = e.ly
+            l.wind = e.wind
+        }
+    } else if close_rows(e.ly, l.ly) {
+        if e.uy > l.uy { l.ly = e.uy } else {
+            l.ly = l.uy
+            l.uy = e.uy
+            l.wind = e.wind
+        }
+    } else { return false }
+    l.y = l.uy
+    out[n - 1] = l
+    true
+}
+fn add_rung(m: Mono, convex: bool, mut out: Vec<Rung>) {
+    let e = if m.n == 1 { Rung.line(m.a, m.b) } else if m.n == 2 { Rung.quad(m.a, m.b, m.c) } else { Rung.cubic(m.a, m.b, m.c, m.d) }
+    if e is .Some(r) { if m.n != 1 || !join_upright(r, convex, mut out) { out.push(r) } }
+}
+
+test "a line edge meets quarter rows and knows its slope" {
+    let .Some(e) = Rung.line(Dot { x: 2.0, y: 1.1 }, Dot { x: 6.0, y: 9.0 }) else { return }
+    assert e.uy == ONE && e.ly == 9 * ONE && e.dx == ONE / 2 && e.dy == 2 * ONE && e.wind == 1
+    assert Rung.line(Dot { x: 2.0, y: 1.1 }, Dot { x: 6.0, y: 1.0 }) is .None
+}
+test "curve edges run down to their end" {
+    let .Some(q) = Rung.quad(Dot { x: 0.0, y: 0.0 }, Dot { x: 0.0, y: 20.0 }, Dot { x: 20.0, y: 20.0 }) else { return }
+    let .Some(c) = Rung.cubic(Dot { x: 20.0, y: 30.0 }, Dot { x: 0.0, y: 20.0 }, Dot { x: 30.0, y: 10.0 }, Dot { x: 3.0, y: 0.0 }) else { return }
+    assert q.wind == 1 && c.wind == -1
+    while q.more() {}
+    while c.more() {}
+    assert q.ly == 20 * ONE && c.ly == 30 * ONE
+}

@@ -1,0 +1,257 @@
+/// Rows of premultiplied RGBA8, eight pixels at a time, with the rounding of Skia's 8 bit paths.
+/// Rows are written in whole vectors: lanes past the end of a run get coverage 0, which leaves a pixel as it was.
+/// So every pixel buffer ends in `PAD` spare bytes.
+namespace kilat.gfx
+
+/// Spare bytes after the last row of every pixel or mask buffer.
+priv const PAD: u64 = 64
+
+/// Eight pixels as 16 bit lanes holding 0 to 255.
+@derive(Copy)
+struct Px { rb: simd<u16, 16>, ag: simd<u16, 16> }
+
+@inline(always) fn w16(x: u16) -> simd<u16, 16> { std.simd.u16x16.splat(x) }
+@inline(always) fn w32(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
+
+@inline(always) fn as16(v: simd<u32, 8>) -> simd<u16, 16> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u32x8.store(v, mut t, 0)
+    std.simd.u16x16.load(t, 0)
+}
+@inline(always) fn as32(v: simd<u16, 16>) -> simd<u32, 8> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u16x16.store(v, mut t, 0)
+    std.simd.u32x8.load(t, 0)
+}
+
+@inline(always) @overflow(wrap) fn split(v: simd<u32, 8>) -> Px {
+    let w = as16(v)
+    Px { rb: w & w16(255), ag: w >> w16(8) }
+}
+@inline(always) @overflow(wrap) fn join(p: Px) -> simd<u32, 8> { as32(p.rb | (p.ag << w16(8))) }
+@inline(always) fn px_load(d: [u8], at: u64) -> Px { split(std.simd.u32x8.load(d, at)) }
+@inline(always) fn px_store(p: Px, mut d: [u8], at: u64) { std.simd.u32x8.store(join(p), mut d, at) }
+
+/// The alpha of each pixel in both of its lanes.
+@inline(always) @overflow(wrap) fn alphas(ag: simd<u16, 16>) -> simd<u16, 16> {
+    let a = as32(ag) >> w32(16)
+    as16(a | (a << w32(16)))
+}
+/// Eight coverage bytes, each in both lanes of its pixel. Reads sixteen.
+@inline(always) fn cov8(c: [u8], at: u64) -> simd<u16, 16> {
+    let a = std.simd.u32x4.to_array(std.simd.u32x4.load(c, at))
+    let t: [u8; 32] = [0; 32]
+    std.simd.u32x8.store(std.simd.u32x8.from_array([a[0], a[1], a[2], a[3], a[0], a[1], a[2], a[3]]), mut t, 0)
+    let spread = std.simd.u8x32.from_array([0, 255, 0, 255, 1, 255, 1, 255, 2, 255, 2, 255, 3, 255, 3, 255, 4, 255, 4, 255, 5, 255, 5, 255, 6, 255, 6, 255, 7, 255, 7, 255])
+    std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(t, 0), spread), mut t, 0)
+    std.simd.u16x16.load(t, 0)
+}
+priv const LANES: [u32; 16] = [0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0, 0, 0, 0, 0, 0, 0, 0]
+/// All ones in the first `n` pixels, for `n` below 8.
+@inline(always) fn first(n: u64) -> simd<u16, 16> { as16(std.simd.u32x8.load_slice(LANES, 8 - n)) }
+
+/// Division by 255 as Skia's low precision pipeline rounds it.
+@inline(always) @overflow(wrap) fn div255(v: simd<u16, 16>) -> simd<u16, 16> { (v + w16(255)) >> w16(8) }
+@inline(always) fn lo16(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> { std.simd.u16x16.select(a < b, a, b) }
+@inline(always) fn hi16(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> { std.simd.u16x16.select(a > b, a, b) }
+
+/// Eight floats of 0 to 65535 to integers, nearest even.
+@inline(always) fn round8(v: simd<f32, 8>) -> simd<u32, 8> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.f32x8.store(v + std.simd.f32x8.splat(8388608.0), mut t, 0)
+    std.simd.u32x8.load(t, 0) & w32(0x7fffff)
+}
+/// Eight floats cut down to whole numbers, as floats and as integers, below 4194304 either way.
+/// The conversion of the standard library guards every lane on its own, which is many times slower.
+@inline(always) @overflow(wrap) fn cut8(v: simd<f32, 8>) -> (simd<f32, 8>, simd<i32, 8>) {
+    let low = floor8(v)
+    let t: [u8; 32] = [0; 32]
+    std.simd.f32x8.store(low + f8(12582912.0), mut t, 0)
+    (low, std.simd.i32x8.load(t, 0) - std.simd.i32x8.splat(0x4b400000))
+}
+/// Whole numbers from -4194304 to 4194303 as floats.
+@inline(always) @overflow(wrap) fn float8_signed(v: simd<i32, 8>) -> simd<f32, 8> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.i32x8.store(v + std.simd.i32x8.splat(0x4b400000), mut t, 0)
+    std.simd.f32x8.load(t, 0) - f8(12582912.0)
+}
+/// Eight small floats, none below zero, cut down to integers.
+@inline(always) fn whole8(v: simd<f32, 8>) -> simd<u32, 8> { round8(floor8(v)) }
+/// Low byte of each lane, as eight bytes.
+@inline(always) fn bytes8(v: simd<u32, 8>, mut o: [u8], at: u64) {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u32x8.store(v, mut t, 0)
+    let pick = std.simd.u8x32.from_array([0, 4, 8, 12, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 4, 8, 12, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255])
+    std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(t, 0), pick), mut t, 0)
+    std.bytes.store_u32_le_slice(mut o, at, std.bytes.load_u32_le(t, 0))
+    std.bytes.store_u32_le_slice(mut o, at + 4, std.bytes.load_u32_le(t, 16))
+}
+
+/// A premultiplied color times (v + 1) / 256.
+@overflow(wrap) fn scale_color(c: u32, v: u32) -> u32 {
+    let k = v + 1
+    (((c & 0xff00ff) * k >> 8) & 0xff00ff) | (((c >> 8) & 0xff00ff) * k & 0xff00ff00)
+}
+@inline(always) fn byte_of(x: f32) -> u32 { (x * 255.0 + 0.5).to_u32() }
+/// 8 bit first, then premultiplied, in the order Skia rounds.
+fn premul(c: Color) -> u32 {
+    let a = byte_of(clamp01(c.a))
+    let r = byte_of(clamp01(c.r)) * a + 128
+    let g = byte_of(clamp01(c.g)) * a + 128
+    let b = byte_of(clamp01(c.b)) * a + 128
+    ((r + (r >> 8)) >> 8) | (((g + (g >> 8)) >> 8) << 8) | (((b + (b >> 8)) >> 8) << 16) | (a << 24)
+}
+@inline(always) fn clamp01(x: f32) -> f32 { std.f32.max(0.0, std.f32.min(1.0, x)) }
+
+/// Source-over of one premultiplied color on `n` pixels.
+@overflow(wrap) fn fill_row(mut d: [u8], at: u64, n: u64, color: u32) {
+    let c = split(w32(color))
+    let whole = color >> 24 == 255
+    let inv = w16((256 - (color >> 24)).to_u16())
+    let i: u64 = 0
+    while i + 8 <= n {
+        if whole { std.simd.u32x8.store(w32(color), mut d, at + i * 4) } else {
+            let v = as16(std.simd.u32x8.load(d, at + i * 4))
+            let rb = ((v & w16(255)) * inv >> w16(8)) + c.rb
+            let ag = ((v >> w16(8)) * inv & w16(65280)) + (c.ag << w16(8))
+            std.simd.u16x16.store(rb | ag, mut d, at + i * 4)
+        }
+        i += 8
+    }
+    if i < n { solid8(mut d, at + i * 4, c, w16((color >> 24).to_u16()), first(n - i) & w16(255)) }
+}
+
+@inline(always) @overflow(wrap) fn solid8(mut d: [u8], at: u64, c: Px, ca: simd<u16, 16>, cov: simd<u16, 16>) {
+    let k = cov + w16(1)
+    let inv = w16(256) - (ca * k >> w16(8))
+    let v = as16(std.simd.u32x8.load(d, at))
+    let rb = ((v & w16(255)) * inv >> w16(8)) + (c.rb * k >> w16(8))
+    let ag = ((v >> w16(8)) * inv & w16(65280)) + (c.ag * k & w16(65280))
+    std.simd.u16x16.store(rb | ag, mut d, at)
+}
+/// Source-over of one premultiplied color through a row of coverage.
+@overflow(wrap) fn mask_row(mut d: [u8], at: u64, n: u64, color: u32, m: [u8], mat: u64) {
+    let c = split(w32(color))
+    let ca = w16((color >> 24).to_u16())
+    let i: u64 = 0
+    while i + 8 <= n {
+        if std.bytes.load_u64_le(m, mat + i) != 0 { solid8(mut d, at + i * 4, c, ca, cov8(m, mat + i)) }
+        i += 8
+    }
+    if i < n { solid8(mut d, at + i * 4, c, ca, cov8(m, mat + i) & first(n - i)) }
+}
+
+/// Whole numbers of any size as floats, rounded once: the upper and the lower half are exact.
+@inline(always) @overflow(wrap) fn float8_any(v: simd<u32, 8>) -> simd<f32, 8> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u32x8.store((v >> w32(16)) | w32(0x53000000), mut t, 0)
+    let up = std.simd.f32x8.load(t, 0) - std.simd.f32x8.splat(549764202496.0)
+    std.simd.u32x8.store((v & w32(65535)) | w32(0x4b000000), mut t, 0)
+    up + std.simd.f32x8.load(t, 0)
+}
+/// Whole numbers below 8388608 as floats. The conversion of the standard library goes lane by lane, in a function of its own.
+@inline(always) fn float8(v: simd<u32, 8>) -> simd<f32, 8> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u32x8.store(v | w32(0x4b000000), mut t, 0)
+    std.simd.f32x8.load(t, 0) - std.simd.f32x8.splat(8388608.0)
+}
+/// `n` plain pixels to premultiplied ones, as a canvas takes them from a script.
+@overflow(wrap) pub fn premul_row(mut d: [u8], at: u64, s: [u8], sat: u64, n: u64) {
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.simd.u32x8.load(s, sat + i * 4)
+        if !std.simd.boolx8.all(v >= w32(0xff000000)) {
+            let p = split(v)
+            let a = alphas(p.ag)
+            let (r, g) = (p.rb * a + w16(128), p.ag * a + w16(128))
+            let (rb, ag) = ((r + (r >> w16(8))) >> w16(8), (g + (g >> w16(8))) >> w16(8))
+            v = (join(Px { rb, ag }) & w32(0xffffff)) | (v & w32(0xff000000))
+        }
+        std.simd.u32x8.store(v, mut d, at + i * 4)
+        i += 8
+    }
+    while i < n {
+        let (k, q) = (sat + i * 4, at + i * 4)
+        let a = s[k + 3].to_u32()
+        for c in 0..3u64 { let v = s[k + c].to_u32() * a + 128; d[q + c] = ((v + (v >> 8)) >> 8).to_u8() }
+        d[q + 3] = s[k + 3]
+        i += 1
+    }
+}
+/// The way back.
+@overflow(wrap) pub fn plain_row(mut d: [u8], at: u64, s: [u8], sat: u64, n: u64) {
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.simd.u32x8.load(s, sat + i * 4)
+        if !std.simd.boolx8.all(v >= w32(0xff000000)) && !std.simd.boolx8.all(v == w32(0)) {
+            let a = v >> w32(24)
+            // Without alpha there is no color either: whatever is divided by 1 here is gone after that.
+            let (by, half, seen) = (float8(std.simd.u32x8.select(a == w32(0), w32(1), a)), a >> w32(1), std.simd.u32x8.select(a == w32(0), w32(0), w32(0xffffffff)))
+            let out = a << w32(24)
+            for c in 0..3u32 {
+                let x = ((v >> w32(c * 8)) & w32(255)) * w32(255) + half
+                let q = whole8(std.simd.f32x8.min(float8(x) / by, std.simd.f32x8.splat(255.0)))
+                out = out | ((q & seen) << w32(c * 8))
+            }
+            v = out
+        }
+        std.simd.u32x8.store(v, mut d, at + i * 4)
+        i += 8
+    }
+    while i < n {
+        let (k, q) = (sat + i * 4, at + i * 4)
+        let a = s[k + 3].to_u32()
+        for c in 0..3u64 { d[q + c] = if a == 0 { 0 } else { std.num.min(255u32, (s[k + c].to_u32() * 255 + a / 2) / a).to_u8() } }
+        d[q + 3] = s[k + 3]
+        i += 1
+    }
+}
+test "pixels for scripts are the same whether they go one by one or by eight" {
+    let s: Vec<u8> = []
+    // Every alpha with every value, also those that no premultiplied pixel has.
+    for a in 0..256u32 { for v in 0..256u32 { s.push(v.to_u8()); s.push((255 - v).to_u8()); s.push((v * 7 % 256).to_u8()); s.push(a.to_u8()) } }
+    let n = s.len() / 4
+    let (d, e) = (Vec.filled<u8>(s.len() + 64, 0), Vec.filled<u8>(s.len() + 64, 0))
+    premul_row(mut d, 0, s, 0, n)
+    for i in 0..n { premul_row(mut e, i * 4, s, i * 4, 1) }
+    assert d == e
+    plain_row(mut d, 0, s, 0, n)
+    for i in 0..n { plain_row(mut e, i * 4, s, i * 4, 1) }
+    assert d == e
+    // An odd piece leaves its neighbors alone.
+    let f = Vec.filled<u8>(400, 9)
+    plain_row(mut f, 20, s, 131000, 13)
+    assert f[19] == 9 && f[20 + 52] == 9 && f[20] == d[131000]
+}
+
+test "scaling a color by full coverage keeps it" {
+    assert scale_color(0xff336699, 255) == 0xff336699
+    assert scale_color(0x80402010, 0) == 0
+}
+
+test "eight whole numbers become the floats of one" {
+    let v: u32 = 1
+    for i in 0..4000u32 {
+        v = (v.to_u64() * 48271 % 2147483647).to_u32()
+        let all = std.simd.u32x8.from_array([v, v >> 7, v * 2, std.u32.MAX - i, i, 0x7fffff80 + i % 256, 0x1000000 + i, 0x80000000 + i])
+        let small = all & w32(0x7fffff)
+        for k in 0..8 {
+            assert std.simd.f32x8.lane(float8_any(all), k) == std.simd.u32x8.lane(all, k).to_f32()
+            assert std.simd.f32x8.lane(float8(small), k) == std.simd.u32x8.lane(small, k).to_f32()
+            let near = std.simd.u32x8.lane(small, k).to_i32() % 4194304 * (if k % 2 == 0 { 1 } else { -1 })
+            assert std.simd.f32x8.lane(float8_signed(std.simd.i32x8.splat(near)), k) == near.to_f32()
+        }
+    }
+}
+test "eight floats are cut down like one" {
+    let v = [-31999.75f32, -1.0, -0.001, 0.0, 0.999, 1.0, 2.5, 65535.996]
+    let (f, i) = cut8(std.simd.f32x8.from_array(v))
+    for k in 0..8 { assert std.simd.f32x8.lane(f, k) == std.f32.floor(v[k]) && std.simd.i32x8.lane(i, k) == std.f32.floor(v[k]).to_i32() }
+}
+
+test "half red over white rounds as Skia does" {
+    let d: Vec<u8> = Vec.filled<u8>(40 + PAD, 255)
+    fill_row(mut d.items.slice_mut(0, 40 + PAD), 0, 9, premul(Color { r: 1.0, g: 0.23529412, b: 0.078431375, a: 0.5 }))
+    assert d[0] == 255 && d[1] == 157 && d[2] == 137 && d[3] == 255
+    assert d[32] == 255 && d[33] == 157 && d[36] == 255 && d[37] == 255
+}

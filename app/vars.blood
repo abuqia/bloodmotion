@@ -1,0 +1,98 @@
+/// Variables from the command line, and a batch of films with other variables each.
+namespace kilat.app
+
+/// The texts of the `data-composition-variables` attributes of a page, as a script list.
+fn declared(p: kilat.dom.Page) -> str {
+    let out: Vec<str> = []
+    for n in p.doc.select(0, kilat.dom.parse_selectors("[data-composition-variables]"), false) { out.push(json_text(p.doc.attr(n, "data-composition-variables"))) }
+    "[${std.text.join(out, ",")}]"
+}
+/// Asks the script of variables. What it says no to becomes an error.
+fn ask(mut p: kilat.dom.Page, what: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, kilat.js.Vm, kilat.media.Pipe, kilat.gl.Gl } fails { Wrong } {
+    p.gave = ""
+    if p.run("__vars.$what", "variables") is .Some(e) { fail Wrong { title: "Render failed", hint: e.clone() } }
+    let t = p.gave.clone()
+    if t.starts_with("wrong\n") { let v: Vec<str> = []; for l in t.split("\n") { v.push(l.clone()) }; fail Wrong { title: v[1].clone(), hint: v[2].clone() } }
+    if t.len() > 3 { t[3..].clone() } else { "" }
+}
+/// Looks whether the variables of an order fit what the page declares.
+fn fit_variables(mut p: kilat.dom.Page, o: Order) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, kilat.js.Vm, kilat.media.Pipe, kilat.gl.Gl } fails { Wrong } {
+    if o.vars.trim() == "" { return }
+    if p.run(VARS, "variables") is .Some(e) { fail Wrong { title: "Render failed", hint: e.clone() } }
+    let said = ask(mut p, "one(${json_text(o.vars)},${declared(p)},${o.vars_file})")?
+    if said == "" || !o.first { return }
+    if !o.quiet && !o.json { std.sys.Stdio.eprintln("Variable issues, values may not render as expected:\n  ${said.replace("\n", "\n  ")}") }
+    if o.strict_vars { fail Wrong { title: "Variable validation failed", hint: "Aborting render due to variable issues (--strict-variables mode). ${said.replace("\n", " ")}" } }
+}
+
+struct Task { row: u64, out: str, from: u64, stream: kilat.media.Stream }
+
+/// Renders one film per row, a few at a time, and keeps `manifest.json` up to date.
+fn render_batch(o: Order, args: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, kilat.js.Vm, kilat.media.Pipe, kilat.gl.Gl } fails { std.sys.IoError, Wrong } {
+    let p = read_page(o.file)?
+    if p.run(VARS, "variables") is .Some(e) { fail Wrong { title: "Render failed", hint: e.clone() } }
+    let .Some(b) = (try std.sys.Fs.read(o.batch)).ok() else { fail Wrong { title: "Could not read --batch", hint: "${o.batch} cannot be read." } }
+    let cwd = (try std.sys.Fs.resolve(".")).ok() ?? "/"
+    let out: str = if o.out != "" { o.out.clone() } else { let e = if o.format == "png-sequence" { "" } else { ".${o.format}" }; "${o.dir}/renders/${file_name(o.dir)}_${stamp_now()}_{index}$e" }
+    let said = ask(mut p, "plan({text:${json_text(std.text.from_utf8(b) ?? "")},batch:${json_text(o.batch)},cwd:${json_text(cwd)},output:${json_text(out)},strict:${o.strict_vars},decls:${declared(p)}})")?
+    let lines: Vec<str> = []
+    for l in said.split("\n") { lines.push(l.clone()) }
+    let list = lines[0].clone()
+    let n: u64 = 0
+    while n + 1 < lines.len() && lines[n + 1] != "" { n += 1 }
+    if !o.quiet && !o.json {
+        for k in n + 2..lines.len() { if lines[k] != "" { std.sys.Stdio.eprintln(lines[k]) } }
+        std.sys.Stdio.eprintln("batch of $n films, list in $list")
+    }
+    std.sys.Fs.make_dir_all(folder_of(list))?
+    write_list(ask(mut p, "text()")?, list)?
+    // The words of the order, without what belongs to the batch and the output.
+    let words: str = ""
+    let skip = false
+    for i in 1..args.len() {
+        let a = args[i].clone()
+        if skip { skip = false; continue }
+        if a == "--batch" || a == "--batch-concurrency" || a == "--output" || a == "-o" { skip = true; continue }
+        if a.starts_with("--batch") || a.starts_with("--output=") || a.starts_with("-o=") || a == "--json" || a == "--quiet" || a == "--strict-variables" { continue }
+        words = "$words ${kilat.media.quoted(a)}"
+    }
+    let work = kilat.media.output("mktemp -d ${kilat.media.quoted("$list.XXXXXX")}").trim().clone()
+    if work == "" { fail Wrong { title: "Cannot write the films", hint: "There is no way to write next to $list." } }
+    let running: Vec<Task> = []
+    let next: u64 = 0
+    let failed = false
+    while next < n || running.len() > 0 {
+        while next < n && running.len() < o.batch_jobs && !(failed && o.fail_fast) {
+            let l = lines[next + 1].clone()
+            let cut = std.text.find(l, "\t") ?? l.len()
+            let to = l[0..cut].clone()
+            let values = l[cut + 1..].clone()
+            std.sys.Fs.write("$work/$next.json", bytes_of(values))?
+            write_list(ask(mut p, "row($next,'running',${now_ms()})")?, list)?
+            if !o.quiet && !o.json { std.sys.Stdio.eprintln("row $next: $to") }
+            if kilat.media.Stream.open("exec \"$$(readlink /proc/$$PPID/exe)\" render$words --quiet --variables-file ${kilat.media.quoted("$work/$next.json")} -o ${kilat.media.quoted(to)} 2>&1", "r") is .Some(s) { running.push(Task { row: next, out: to, from: std.perf.now_ns(), stream: s }) }
+            next += 1
+        }
+        if running.len() == 0 { break }
+        let .Some(t) = (try running.remove(0)).ok() else { break }
+        let (told, code) = t.stream.rest()
+        let took = since(t.from, std.perf.now_ns())
+        if code == 0 {
+            let long = std.num.parse_f64(kilat.media.output("ffprobe -v error -show_entries format=duration -of csv=p=0 ${kilat.media.quoted(t.out)} 2>/dev/null").trim()) ?? 0.0
+            write_list(ask(mut p, "row(${t.row},'completed',${now_ms()},$took,${std.f64.round(long * 1000.0)})")?, list)?
+        } else {
+            failed = true
+            let why = (std.text.from_utf8(told) ?? "").trim().clone()
+            if !o.quiet && !o.json { std.sys.Stdio.eprintln("row ${t.row} failed: $why") }
+            write_list(ask(mut p, "row(${t.row},'failed',${now_ms()},0,0,${json_text(why)})")?, list)?
+        }
+    }
+    if failed && o.fail_fast { write_list(ask(mut p, "skip(${now_ms()})")?, list)? }
+    std.sys.Fs.remove_tree(work)?
+    if o.json { let t = ask(mut p, "done()")?; say(t) } else if !o.quiet { std.sys.Stdio.eprintln(if failed { "some films of the batch failed, see $list" } else { "$n films done, list in $list" }) }
+    !failed
+}
+fn bytes_of(s: str) -> Vec<u8> { let b: Vec<u8> = Vec.with_capacity<u8>(s.len()); for i in 0..s.len() { b.push(s.byte(i)) }; b }
+fn write_list(text: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write("$to.new", bytes_of(text))?; std.sys.Fs.rename("$to.new", to)? }
+fn now_ms() -> str needs { kilat.media.Pipe } { kilat.media.output("date +%s%3N").trim().clone() }
+fn stamp_now() -> str needs { kilat.media.Pipe } { kilat.media.output("date +%Y-%m-%d_%H-%M-%S").trim().clone() }

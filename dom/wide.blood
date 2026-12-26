@@ -1,0 +1,43 @@
+namespace kilat.dom
+
+/// A map of the plane in 64 bits, for planes in perspective. Their way back from the screen loses too much in 32.
+@derive(Copy)
+pub struct Wide { pub a: f64 = 1.0, pub b: f64 = 0.0, pub c: f64 = 0.0, pub d: f64 = 1.0, pub e: f64 = 0.0, pub f: f64 = 0.0, pub g: f64 = 0.0, pub h: f64 = 0.0, pub i: f64 = 1.0 }
+
+pub fn Wide.of(m: kilat.geom.Mat) -> Wide { Wide { a: m.a.to_f64(), b: m.b.to_f64(), c: m.c.to_f64(), d: m.d.to_f64(), e: m.e.to_f64(), f: m.f.to_f64(), g: m.g.to_f64(), h: m.h.to_f64(), i: m.i.to_f64() } }
+/// What a 4x4 map does to the points of the plane.
+pub fn Wide.flat(m: [f64; 16]) -> Wide { Wide { a: m[0], b: m[1], c: m[4], d: m[5], e: m[12], f: m[13], g: m[3], h: m[7], i: m[15] } }
+pub fn Wide.slim(m: Wide) -> kilat.geom.Mat { kilat.geom.Mat { a: m.a.to_f32(), b: m.b.to_f32(), c: m.c.to_f32(), d: m.d.to_f32(), e: m.e.to_f32(), f: m.f.to_f32(), g: m.g.to_f32(), h: m.h.to_f32(), i: m.i.to_f32() } }
+/// `m` after `n`.
+pub fn Wide.mul(m: Wide, n: Wide) -> Wide {
+    Wide {
+        a: m.a * n.a + m.c * n.b + m.e * n.g, b: m.b * n.a + m.d * n.b + m.f * n.g, g: m.g * n.a + m.h * n.b + m.i * n.g
+        c: m.a * n.c + m.c * n.d + m.e * n.h, d: m.b * n.c + m.d * n.d + m.f * n.h, h: m.g * n.c + m.h * n.d + m.i * n.h
+        e: m.a * n.e + m.c * n.f + m.e * n.i, f: m.b * n.e + m.d * n.f + m.f * n.i, i: m.g * n.e + m.h * n.f + m.i * n.i
+    }
+}
+pub fn Wide.det(m: Wide) -> f64 { m.a * (m.d * m.i - m.f * m.h) + m.c * (m.f * m.g - m.b * m.i) + m.e * (m.b * m.h - m.d * m.g) }
+pub fn Wide.invert(m: Wide) -> Option<Wide> {
+    let (p, q, r) = (m.d * m.i - m.f * m.h, m.f * m.g - m.b * m.i, m.b * m.h - m.d * m.g)
+    let det = m.a * p + m.c * q + m.e * r
+    if std.f64.abs(det) < 0.00000000000001 { return .None }
+    let k = 1.0 / det
+    .Some(Wide { a: p * k, b: q * k, g: r * k, c: (m.e * m.h - m.c * m.i) * k, d: (m.a * m.i - m.e * m.g) * k, h: (m.c * m.g - m.a * m.h) * k, e: (m.c * m.f - m.d * m.e) * k, f: (m.b * m.e - m.a * m.f) * k, i: (m.a * m.d - m.b * m.c) * k })
+}
+/// Does the far side come out smaller than the near one?
+pub fn Wide.tilts(m: Wide) -> bool { let k = std.f64.abs(m.i) * 0.0000000001; std.f64.abs(m.g) > k || std.f64.abs(m.h) > k }
+/// The same map with a last number of 1, or -1 when its origin lies behind the eye.
+pub fn Wide.even(m: Wide) -> Wide {
+    let n = std.f64.abs(m.i)
+    if n < 0.000000001 || n == 1.0 { return m }
+    let k = 1.0 / n
+    Wide { a: m.a * k, b: m.b * k, c: m.c * k, d: m.d * k, e: m.e * k, f: m.f * k, g: m.g * k, h: m.h * k, i: if m.i < 0.0 { -1.0 } else { 1.0 } }
+}
+/// A number that rounding moved a hair off a whole one is that whole one.
+priv fn near(v: f64, by: f64) -> f64 { let r = std.f64.floor(v + 0.5); if std.f64.abs(v - r) < by { r } else { v } }
+/// A map between two rooms that are in one plane, without the hair of perspective that rounding leaves.
+pub fn Wide.level(m: Wide) -> Wide {
+    if m.i == 0.0 { return m }
+    let k = 1.0 / m.i
+    Wide { a: near(m.a * k, 0.0000000001), b: near(m.b * k, 0.0000000001), c: near(m.c * k, 0.0000000001), d: near(m.d * k, 0.0000000001), e: near(m.e * k, 0.0000001), f: near(m.f * k, 0.0000001) }
+}

@@ -1,0 +1,180 @@
+/// The files a film's sound comes from. WAV and MP3 are read here, sample for sample the way ffmpeg gives them to HyperFrames; ffmpeg reads the others.
+namespace kilat.sound
+
+/// Plain samples in a file. `kind` 1 is whole numbers, 3 is floats.
+struct Wav { kind: u64, rate: u64, channels: u64, wide: u64, at: u64, frames: u64 }
+/// A source and what is known of it. `ask` waits for ffprobe where the file cannot be read here.
+struct File { path: str, probe: Probe, ask: Option<kilat.media.Stream>, raw: Vec<u8>, wav: Option<Wav>, mp3: Option<Mp3> }
+
+priv fn small(b: [u8], at: u64, n: u64) -> u64 { let v: u64 = 0; for i in 0..n { v += b[at + i].to_u64() << (i * 8) }; v }
+fn Wav.read(b: [u8]) -> Option<Wav> {
+    if b.len() < 44 || small(b, 0, 4) != 0x46464952 || small(b, 8, 4) != 0x45564157 { return .None }
+    let w = Wav { kind: 0, rate: 0, channels: 0, wide: 0, at: 0, frames: 0 }
+    let at: u64 = 12
+    while at + 8 <= b.len() {
+        let size = small(b, at + 4, 4)
+        if small(b, at, 4) == 0x20746d66 && at + 24 <= b.len() {
+            w = Wav { kind: small(b, at + 8, 2), channels: small(b, at + 10, 2), rate: small(b, at + 12, 4), wide: small(b, at + 22, 2) / 8, ..w }
+            // The long form says the kind further on.
+            if w.kind == 0xfffe && size >= 40 && at + 48 <= b.len() { w.kind = small(b, at + 32, 2) }
+            if small(b, at + 20, 2) != w.channels * w.wide { return .None }
+        }
+        if small(b, at, 4) == 0x61746164 {
+            if !(w.channels == 1 || w.channels == 2) || !(w.kind == 1 && w.wide >= 2 && w.wide <= 4 || w.kind == 3 && w.wide == 4) || !steps_known(w.rate) { return .None }
+            w.at = at + 8
+            w.frames = std.num.min(size, b.len() - w.at) / (w.channels * w.wide)
+            return .Some(w)
+        }
+        at += 8 + size + size % 2
+    }
+    .None
+}
+/// A sample as ffmpeg makes 16 bits of it: finer whole numbers are cut off, floats are rounded.
+@inline(always) fn Wav.sample(w: Wav, b: [u8], frame: u64, side: u64) -> f32 {
+    let k = w.at + (frame * w.channels + side) * w.wide
+    if w.kind == 3 { return sixteen(std.f32.from_bits(small(b, k, 4).to_u32())) }
+    let v = b[k + w.wide - 2].to_i32() + b[k + w.wide - 1].to_i32() * 256
+    (if v >= 32768 { v - 65536 } else { v }).to_f32() / 32768.0f32
+}
+/// A sample with all its bits.
+@inline(always) fn Wav.fine(w: Wav, b: [u8], frame: u64, side: u64) -> f32 {
+    let k = w.at + (frame * w.channels + side) * w.wide
+    if w.kind == 3 { return std.f32.from_bits(small(b, k, 4).to_u32()) }
+    let v = small(b, k, w.wide).to_i64()
+    let full = 1i64 << (w.wide * 8 - 1).to_i64()
+    ((if v >= full { v - full * 2 } else { v }).to_f64() / full.to_f64()).to_f32()
+}
+/// Rounded to 16 bits, halves to the even number, and cut off at full scale.
+@inline(always) fn sixteen(v: f32) -> f32 {
+    let x = v * 32768.0f32
+    if !(x > -32768.0f32) { return if x != x { 0.0f32 } else { -1.0f32 } }
+    if x >= 32767.0f32 { return 32767.0f32 / 32768.0f32 }
+    // Adding this number pushes the fraction out of a float, which rounds it.
+    let up = 12582912.0f32
+    ((x + up) - up) / 32768.0f32
+}
+
+/// Greatest common divisor.
+priv fn common(a: u64, b: u64) -> u64 { let (x, y) = (a, b); while y > 0 { let t = x % y; x = y; y = t }; x }
+/// Whether 48 kHz can be reached from a rate in few enough steps between two samples. ffmpeg takes a nearby step for the others.
+fn steps_known(rate: u64) -> bool { rate >= 4000 && rate <= 384000 && 48000 / common(48000, rate) <= 1024 }
+/// Another rate to 48 kHz with ffmpeg's filter: a sinc of 32 samples in a Kaiser window. The sound is mirrored at both ends.
+fn to_rate(x: Vec<f32>, rate: u64) -> Vec<f32> {
+    let n = x.len()
+    if rate == 48000 || n == 0 { return x.clone() }
+    let g = common(48000, rate)
+    let (steps, stride) = (48000 / g, rate / g)
+    let factor = std.f64.min(48000.0 * 0.97 / rate.to_f64(), 1.0)
+    let taps = std.f64.ceil(32.0 / factor).to_u64()
+    taps += taps % 2
+    let middle = (taps - 1) / 2
+    // Rows are filled up to whole vectors.
+    let wide = (taps + 7) / 8 * 8
+    let bank: Vec<f32> = Vec.filled<f32>(steps * wide, 0.0f32)
+    let norm: f64 = 0.0
+    for p in 0..steps {
+        let row: Vec<f64> = []
+        for i in 0..taps {
+            let at = PI * (i.to_f64() - middle.to_f64() - p.to_f64() / steps.to_f64()) * factor
+            let w = 2.0 * at / (factor * taps.to_f64() * PI)
+            row.push((if at == 0.0 { 1.0 } else { std.f64.sin(at) / at }) * bessel(9.0 * std.f64.sqrt(std.f64.max(0.0, 1.0 - w * w))))
+        }
+        if p == 0 { for v in row { norm += v } }
+        for i in 0..taps { bank[p * wide + i] = (row[i] / norm).to_f32() }
+    }
+    // The sound with its mirrored ends, so that every sum runs over plain memory.
+    let long: Vec<f32> = Vec.with_capacity<f32>(n + middle + wide * 2)
+    for i in 0..middle { let k = middle - i; long.push(if k < n { x[k] } else { 0.0f32 }) }
+    for v in x { long.push(v) }
+    for i in 0..wide + 8 { long.push(if i < taps / 2 && i < n { x[n - 1 - i] } else { 0.0f32 }) }
+    let count = (n * steps + stride - 1) / stride
+    let out: Vec<f32> = Vec.with_capacity<f32>(count)
+    let (at, step): (u64, u64) = (0, 0)
+    for k in 0..count {
+        let sum = std.simd.f32x8.splat(0.0f32)
+        let i: u64 = 0
+        while i < wide { sum = sum + std.simd.f32x8.load_slice(long, at + i) * std.simd.f32x8.load_slice(bank, step * wide + i); i += 8 }
+        out.push(std.simd.f32x8.reduce_add(sum))
+        step += stride
+        while step >= steps { step -= steps; at += 1 }
+    }
+    out
+}
+
+/// Looks at a file. What cannot be read here is asked of ffprobe.
+fn File.open(path: str) -> File needs { std.sys.Fs, kilat.media.Pipe } {
+    let film = false
+    for e in [".mp4", ".m4a", ".mov", ".webm", ".mkv", ".ogg", ".opus", ".aac", ".flac"] { if path.ends_with(e) { film = true } }
+    let raw = if film { [] } else { (try std.sys.Fs.read(path)).ok() ?? [] }
+    let f = File { path: path.clone(), probe: Probe { ok: false, shift: 0.0, codec: "", channels: 0.0, lead: 0.0, seconds: 0.0 }, ask: .None, raw: [], wav: Wav.read(raw), mp3: .None }
+    if f.wav is .Some(w) { f.probe = Probe { ok: true, codec: "pcm", channels: w.channels.to_f64(), seconds: six(w.frames.to_f64() / w.rate.to_f64()), ..f.probe } }
+    else { f.mp3 = Mp3.read(raw); if f.mp3 is .Some(m) { f.probe = Probe { ok: true, codec: "mp3", channels: m.channels.to_f64(), seconds: six(m.seconds), ..f.probe } } }
+    if f.probe.ok { f.raw = raw } else { f.ask = kilat.media.Stream.open("ffprobe -v error -select_streams a:0 -show_entries stream=codec_name,channels,start_time:format=duration,start_time,format_name -of default ${kilat.media.quoted(path)} 2>/dev/null", "r") }
+    f
+}
+fn File.here(f: File) -> bool { f.wav.is_some() || f.mp3.is_some() }
+/// `much` seconds of a file that can be read here, from `from` on, at 48 kHz and in 16 bits.
+fn File.cut(f: File, from: f64, much: f64) -> Wave {
+    let w = Wave.still(0)
+    if f.wav is .Some(p) {
+        let at = std.num.min(p.frames, whole(from, p.rate))
+        let to = std.num.min(p.frames, at + whole(much, p.rate))
+        if p.rate == 48000 { for i in at..to { let v = p.sample(f.raw, i, 0); w.l.push(v); w.r.push(if p.channels == 2 { p.sample(f.raw, i, 1) } else { v }) }; return w }
+        for i in at..to { w.l.push(p.fine(f.raw, i, 0)); if p.channels == 2 { w.r.push(p.fine(f.raw, i, 1)) } }
+        w.l = to_rate(w.l, p.rate)
+        if p.channels == 2 { w.r = to_rate(w.r, p.rate) }
+        for i in 0..w.l.len() { w.l[i] = sixteen(w.l[i]) }
+        for i in 0..w.r.len() { w.r[i] = sixteen(w.r[i]) }
+        if p.channels == 1 { w.r = w.l.clone() }
+    }
+    if f.mp3 is .Some(m) {
+        // The place counts from the first sample that is no silence of the encoder.
+        let place = from + six(m.skip.to_f64() / m.rate.to_f64())
+        let at = whole(place, m.rate)
+        let to = std.num.min(std.num.min(at + whole(much, m.rate), m.end), m.at.len() * m.per)
+        // ffmpeg begins with the frame that holds the place, so what that frame needs from the ones before it is missing.
+        let k = std.f64.floor(spot(place, m.rate) / m.per.to_f64()).to_u64()
+        let run = Mp3Run.new()
+        let got: Vec<f32> = []
+        while k * m.per < to {
+            got.clear()
+            run.frame(f.raw, m.at[k], m.sizes[k], mut got)
+            for i in 0..m.per { let n = k * m.per + i; if n >= at && n < to { let q = i / 576 * 1152 + i % 576; w.l.push(got[q]); w.r.push(got[q + 576]) } }
+            k += 1
+        }
+        w.l = to_rate(w.l, m.rate)
+        w.r = to_rate(w.r, m.rate)
+        for i in 0..w.l.len() { w.l[i] = sixteen(w.l[i]); w.r[i] = sixteen(w.r[i]) }
+    }
+    w
+}
+/// Seconds in samples. ffmpeg counts in millionths of a second first, and cuts off what is finer.
+priv fn spot(t: f64, rate: u64) -> f64 { std.f64.floor(std.f64.max(0.0, t) * 1000000.0 + 0.001) * rate.to_f64() / 1000000.0 }
+priv fn whole(t: f64, rate: u64) -> u64 { std.f64.floor(spot(t, rate) + 0.5).to_u64() }
+/// What a track plays of a file that can be read here. One that goes round does so in whole samples.
+fn Track.taken(t: Track, f: File, most: u64) -> Wave {
+    let round = f.probe.seconds - t.from
+    if !(t.loops && round > 0.0 && t.dur > round) {
+        let w = f.cut(t.from, t.dur)
+        if w.len() > most { w.l.truncate(most); w.r.truncate(most) }
+        return w
+    }
+    let size = std.f64.floor(round * RATE + 0.5).to_u64()
+    let one = f.cut(t.from, round)
+    let w = Wave.still(most)
+    for i in 0..most { let k = i % size; if k < one.len() { w.l[i] = one.l[k]; w.r[i] = one.r[k] } }
+    w
+}
+/// Samples of 16 bits in stereo, as ffmpeg hands them over.
+fn samples(b: [u8], most: u64) -> Wave {
+    let w = Wave.still(std.num.min(b.len() / 4, most))
+    for i in 0..w.len() { w.l[i] = sample(b, i * 4); w.r[i] = sample(b, i * 4 + 2) }
+    w
+}
+priv fn sample(b: [u8], at: u64) -> f32 { let v = b[at].to_i32() + b[at + 1].to_i32() * 256; (if v >= 32768 { v - 65536 } else { v }).to_f32() / 32768.0f32 }
+/// For the checks: a stretch of a file, and what is known of it. A file that ffmpeg has to read gives nothing.
+pub fn hear(path: str, from: f64, much: f64) -> (Wave, str) needs { std.sys.Fs, kilat.media.Pipe } {
+    let f = File.open(path)
+    if !f.here() { return (Wave.still(0), "ffmpeg") }
+    (f.cut(from, much), "${f.probe.codec} ${f.probe.channels} ${kilat.media.plain(f.probe.seconds)}")
+}

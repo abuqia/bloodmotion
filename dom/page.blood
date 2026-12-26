@@ -1,0 +1,1132 @@
+namespace kilat.dom
+
+/// A loaded page: its tree, styles, layout and everything its script can reach.
+pub struct Page {
+    pub doc: Doc
+    pub cascade: Cascade
+    pub lay: Layout
+    pub fonts: Fonts
+    pub files: Files
+    pub paint: Painter
+    pub canvases: Map<u32, Canvas>
+    /// Natural sizes of pictures.
+    pub nat: Natural
+    pub vw: f32
+    pub vh: f32
+    pub log: Vec<str>
+    /// What the page says about itself: width, height, seconds, frames per second.
+    pub info: [f64; 4]
+    /// The last answer of a script that was asked something.
+    pub said: f64
+    pub sound: (str, str)
+    /// A browser layer to use instead of the built-in one, for work on it.
+    pub prelude: str
+    /// A script that runs before anything else: the settings of a render.
+    pub before: str
+    /// Errors of scripts.
+    pub wrong: Vec<str>
+    /// The last text a script gave away.
+    pub gave: str
+    /// The script that reports what the page asks for in vain. Empty: no report.
+    pub audit: str
+    priv sheet_old: bool
+    priv style_old: bool
+    priv box_old: bool
+    /// Containers got another size, which styles have not read yet.
+    priv resized: bool
+    priv rooms_old: bool
+    /// Attribute names that selectors look at.
+    /// How far a change of `.class`, `#id` or `[attribute` reaches: 1 the element, 2 what it holds, 3 what follows it, 4 everything.
+    priv asked: Map<str, u8>
+    /// Works everything out again on every change. The slow way, kept as the check for the quick one.
+    pub full: bool
+    /// How often styles were updated, worked out from nothing, and boxes laid out.
+    pub counts: [u64; 4]
+    /// Pictures may have changed since they were last looked up.
+    priv pics_old: bool
+    /// The text of drawings stands where the page has it now, and no script changed anything since.
+    /// The <text> elements whose letters stand ready for questions, with NONE in it for all.
+    priv placed: Map<u32, bool>
+    /// Elements whose boxes may differ, while the rest of the page stands.
+    priv shifts: Vec<u32>
+    /// Boxes there were after the last full layout.
+    priv solid: u64
+    /// Elements whose own declarations changed, and subtrees whose rules may match differently.
+    priv soft: Vec<u32>
+    priv deep: Vec<u32>
+    /// Selectors look at neighbours, so a class change reaches them too.
+    /// The same for a change of children, which rules like `:first-child` see.
+    priv shape: u8
+    priv links: Map<str, str>
+    /// Keyframes that scripts made.
+    priv waves: Vec<str>
+    priv films: Map<u32, kilat.media.Clip>
+    priv reels: Map<u32, Reel>
+    /// What ffprobe says about each video file.
+    priv facts: Map<str, str>
+    /// This is one of many processes that draw at the same time.
+    pub crowded: bool
+    /// Two folders that all copies of this page in a render share: what ffprobe said about video files, and who asks it. Empty: this page is alone.
+    pub lore: (str, str)
+    priv wanted: Vec<u32>
+    priv solo: u32
+    /// Videos that could not be opened.
+    priv dark: Vec<u32>
+}
+
+pub fn Page.open(base: str, vw: f32, vh: f32) -> Page needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } { Page.of(base, vw, vh, Fonts.open()) }
+fn Page.of(base: str, vw: f32, vh: f32, move fonts: Fonts) -> Page {
+    Page {
+        doc: Doc.new(), cascade: Cascade.new(vw, vh), lay: Layout.new(vw, vh), fonts: move fonts, files: Files { base: base.clone(), blobs: [], made: Map.new() }, paint: Painter.new()
+        canvases: Map.new(), nat: Natural { map: Map.new() }, vw, vh, log: [], info: [0.0, 0.0, 0.0, 0.0], said: 0.0, sound: ("", ""), prelude: "", before: "", wrong: [], gave: "", audit: "", sheet_old: true, style_old: true, box_old: true, resized: false, rooms_old: true, asked: Map.new(), full: false, counts: [0, 0, 0, 0], pics_old: true, placed: Map.new(), shifts: [], solid: 0, soft: [], deep: [], shape: 0, links: Map.new(), waves: [], films: Map.new(), reels: Map.new(), facts: Map.new(), crowded: false, lore: ("", ""), wanted: [], solo: 0, dark: []
+    }
+}
+/// Lets go of what lives outside of this program. The next page starts its scripts afresh.
+pub fn Page.leave(mut p: Page) needs { kilat.media.Pipe, kilat.gl.Gl } {
+    for n in p.films.keys() { if p.films.remove(n) is .Some(c) { c.close() } }
+    for n in p.canvases.keys() { kilat.gl.drop(n) }
+}
+/// Ends the programs that read videos. They start again when a picture is wanted.
+pub fn Page.hush(mut p: Page) needs { kilat.media.Pipe } { for n in p.films.keys() { if p.films.remove(n) is .Some(c) { c.close(); p.films.insert(n, c) } } }
+pub fn Page.resize(mut p: Page, vw: f32, vh: f32) {
+    p.vw = vw; p.vh = vh
+    p.cascade.vw = vw; p.cascade.vh = vh
+    p.lay.vw = vw; p.lay.vh = vh
+    if p.cascade.sheet.vw != vw || p.cascade.sheet.vh != vh { p.sheet_old = true }
+    p.style_old = true
+}
+/// Seconds on the clock of CSS animations.
+pub fn Page.at_time(mut p: Page, t: f32) { if p.cascade.now != t { p.cascade.now = t; for n in p.cascade.moving.clone() { p.soften(n) } } }
+
+pub fn Page.load(mut p: Page, html: str) {
+    let s = p.files.take_blobs(html)
+    let root = p.doc.html
+    p.doc.parse(root, s)
+}
+
+/// Runs the page's scripts and waits until nothing is left to do.
+pub fn Page.boot(mut p: Page) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, kilat.js.Vm, kilat.media.Pipe, kilat.gl.Gl } {
+    let root = p.doc.select(0, parse_selectors("[data-composition-id]"), true)
+    if root.len() > 0 {
+        let (w, h) = (number(p.doc.attr(root[0], "data-width")), number(p.doc.attr(root[0], "data-height")))
+        if w > 0.0 && h > 0.0 { p.resize(w, h) }
+    }
+    if p.before != "" { p.call(p.before.clone(), "settings") }
+    let first = if p.prelude != "" { p.prelude.clone() } else { PRELUDE.clone() }
+    p.call(first, "prelude")
+    if p.audit != "" { p.call(p.audit.clone(), "audit") }
+    p.call("__kilat.boot()", "boot")
+    for k in 0..2000u64 {
+        p.call("__kilat.settle()", "settle")
+        if p.said == 0.0 { break }
+    }
+    p.call("__kilat.info()", "info")
+}
+/// Runs a script and notes its error, if any.
+pub fn Page.call(mut p: Page, src: str, name: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, kilat.js.Vm, kilat.media.Pipe, kilat.gl.Gl } {
+    if p.run(src, name) is .Some(e) { p.log.push("$name: $e"); p.wrong.push("$name: $e") }
+}
+/// Moves the page to a time, works out its drawing steps, and draws the pictures they use.
+pub fn Page.seek(mut p: Page, t: f64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, kilat.js.Vm, kilat.media.Pipe, kilat.gl.Gl } { p.aim(t); p.develop() }
+/// The same without the pictures. Enough to know what a frame is going to show (`Raster.key`).
+pub fn Page.aim(mut p: Page, t: f64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, kilat.js.Vm, kilat.media.Pipe, kilat.gl.Gl } {
+    p.at_time(t.to_f32())
+    p.paint.turn += 1
+    p.said = 0.0
+    p.call("__kilat.frame($t)", "frame")
+    let k: u64 = 0
+    while p.said != 0.0 && k < 1000 { p.call("__kilat.present()", "present"); k += 1 }
+    if p.said != 0.0 { p.log.push("frame: something this page waits for at $t s never came") }
+    p.paint.settle_shown()
+    p.steps()
+    if p.paint.settle_all() { p.steps() }
+}
+
+/// Reads every <style> and stylesheet link again.
+priv fn Page.read_sheets(mut p: Page) needs { std.sys.Fs, std.sys.Stdio } {
+    let sheet = Sheet.new()
+    sheet.vw = p.vw
+    sheet.vh = p.vh
+    let list = p.doc.select(0, parse_selectors("style,link"), false)
+    // The browser's own rules have none for `::before`, and only a page with quotes needs these.
+    if p.doc.select(0, parse_selectors("q"), true).len() > 0 { sheet.parse("q::before{content:open-quote}q::after{content:close-quote}") }
+    for n in list {
+        if p.doc.has(n, "kilat-off") { continue }
+        if p.doc.nodes[n.to_u64()].tag == "style" { let scope = p.doc.scope(n); if scope == 0 { sheet.parse(p.doc.text_of(n)) } else {
+            let from = sheet.faces.len()
+            sheet.parse_scoped(p.doc.text_of(n), scope)
+            let host = p.doc.nodes[scope.to_u64()].parent
+            if host != NONE && p.doc.nodes[host.to_u64()].tag == "iframe" { for k in from..sheet.faces.len() { sheet.faces[k].framed = true } }
+        }; continue }
+        if !p.doc.attr(n, "rel").contains("stylesheet") { continue }
+        let href = p.doc.attr(n, "href")
+        if href.starts_with("http") || href == "" { continue }
+        if p.links.lookup(href) is .None {
+            let text: str = ""
+            if p.files.read(href) is .Some(b) { text = p.files.take_blobs(std.text.from_utf8(b) ?? "") } else { std.sys.Stdio.eprintln("stylesheet not found: $href") }
+            p.links.insert(href.clone(), text)
+        }
+        sheet.parse(p.links.lookup(href) ?? "")
+    }
+    for t in p.waves { sheet.parse(t) }
+    p.asked.clear()
+    p.shape = 0
+    for r in sheet.rules { note_reach(r.selector, 1, mut p.asked, mut p.shape) }
+    p.cascade.sheet = sheet
+    p.fonts.repick()
+    p.cascade.gauges.clear()
+    p.cascade.rematch()
+}
+priv fn Page.soften(mut p: Page, n: u32) { if !p.soft.contains(n) { p.soft.push(n) } }
+priv fn Page.deepen(mut p: Page, n: u32) { if !p.deep.contains(n) { p.deep.push(n) } }
+priv fn note_reach(s: Selector, least: u8, mut out: Map<str, u8>, mut shape: u8) {
+    for i in 0..s.parts.len() {
+        let far = if i == 0 { least } else if s.parts[i - 1].link == Link.Next || s.parts[i - 1].link == Link.Later { shape = std.num.max(shape, 3); 3 } else { std.num.max(least, 2) }
+        for t in s.parts[i].tests {
+            let key: str = ""
+            match t {
+                .Id { name } => { key = "#$name" }
+                .Class { name } => { key = ".$name" }
+                .Attr { name, .. } => { key = "[$name" }
+                .Any { list, .. } => { for x in list { note_reach(x, far, mut out, mut shape) } }
+                .Has { list } => { shape = 4; for x in list { note_reach(x, 4, mut out, mut shape) } }
+                .Nth { .. } => { shape = std.num.max(shape, 3) }
+                .NthOf { list, .. } => { shape = std.num.max(shape, 3); for x in list { note_reach(x, std.num.max(far, 3), mut out, mut shape) } }
+                .Empty => { shape = std.num.max(shape, 3) }
+                _ => {}
+            }
+            if key != "" { if (out.lookup(key) ?? 0) < far { out.insert(key, far) } }
+        }
+    }
+}
+/// Marks what a change with this reach touches.
+priv fn Page.spread(mut p: Page, n: u32, far: u8) {
+    let up = p.doc.nodes[n.to_u64()].parent
+    if far == 4 { p.deepen(p.doc.html) } else if far == 3 { p.deepen(if up != NONE { up } else { n }) } else if far == 2 { p.deepen(n) } else {
+        if far == 1 { p.cascade.unmatch(n) }
+        p.soften(n)
+    }
+}
+
+/// Styles that measure by the letters of their font ask for them here. A style that measures by a size made that way asks again.
+priv fn Page.run_styles(mut p: Page) needs { std.sys.Fs, std.sys.Stdio } {
+    for round in 0..6u64 {
+        p.cascade.run(p.doc)
+        if !p.look_at_fonts() { return }
+    }
+}
+priv fn Page.look_at_fonts(mut p: Page) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if p.cascade.asked.len() == 0 { return false }
+    for t in p.cascade.asked.clone() {
+        let key = gauge_key(t)
+        if p.cascade.gauges.contains(key) { continue }
+        let list = p.fonts.pick(p.files, p.cascade.sheet, t)
+        p.cascade.gauges.insert(key, p.fonts.gauge(p.files, list, t))
+    }
+    p.cascade.asked.clear()
+    true
+}
+
+/// The rules of the page and its fonts, not yet who gets which. A canvas needs no more, neither to draw nor to measure a text, and as in a browser what a
+/// script moved meanwhile stays unsettled: pages that measure on every turn of a timeline would settle everything each time.
+pub fn Page.rules(mut p: Page) needs { std.sys.Fs, std.sys.Stdio } { if p.sheet_old { p.read_sheets(); p.sheet_old = false; p.style_old = true } }
+pub fn Page.style(mut p: Page) needs { std.sys.Fs, std.sys.Stdio } {
+    p.rules()
+    if p.full && p.soft.len() + p.deep.len() > 0 { p.style_old = true; p.cascade.rematch() }
+    if !p.style_old {
+        if p.soft.len() + p.deep.len() == 0 && p.cascade.of.len() == p.doc.nodes.len() { return }
+        p.counts[0] += 1
+        p.cascade.update(p.doc, p.soft, p.deep)
+        if p.look_at_fonts() { p.style_old = true; p.style(); return }
+        p.soft.clear()
+        p.deep.clear()
+        for x in p.cascade.shifted { p.shifts.push(x) }
+        p.cascade.shifted.clear()
+        if p.cascade.moved { p.box_old = true; p.cascade.moved = false }
+        return
+    }
+    p.soft.clear()
+    p.deep.clear()
+    p.counts[1] += 1
+    p.pics_old = true
+    p.run_styles()
+    p.cascade.moved = false
+    p.cascade.shifted.clear()
+    p.style_old = false
+    p.box_old = true; p.pics_old = true
+}
+
+/// The boxes in `n` need new places.
+pub fn Page.shift(mut p: Page, n: u32) { p.shifts.push(n) }
+/// The nearest box out of the flow around `n`, `n` included: nothing outside it moves when something inside changes.
+priv fn Page.unit(p: Page, n: u32) -> u32 {
+    let at = n
+    while at != NONE {
+        let k = at.to_u64()
+        if k < p.lay.of.len() && p.lay.of[k] != NONE && p.cascade.of[k] != NONE {
+            let st = p.cascade.pool[p.cascade.of[k].to_u64()]
+            if p.lay.boxes[p.lay.of[k].to_u64()].out && st.shown && !st.contents && (st.place == .Absolute || st.place == .Fixed) { return at }
+        }
+        at = p.doc.nodes[k].parent
+    }
+    NONE
+}
+/// Lays out only the parts that changed. False when that cannot be done.
+priv fn Page.layout_parts(mut p: Page) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if p.cascade.anchored { return false }
+    let units: Vec<u32> = []
+    for n in p.shifts.clone() {
+        if !p.doc.inside(p.doc.html, n) { continue }
+        let u = p.unit(n)
+        if u == NONE { return false }
+        if !units.contains(u) { units.push(u) }
+    }
+    while p.lay.of.len() < p.doc.nodes.len() { p.lay.of.push(NONE) }
+    if p.pics_old || p.cascade.pictured.len() > 0 { p.pictures(units); p.pics_old = false }
+    for u in units {
+        let nested = false
+        for v in units { if v != u && p.doc.inside(v, u) { nested = true } }
+        if nested { continue }
+        let from = p.lay.boxes.len()
+        let old = p.lay.of[u.to_u64()]
+        let fresh = p.lay.rebuild(p.doc, mut p.cascade, p.nat, u)
+        p.size_initials()
+        p.size_rubies()
+        // Its text asks what stands before it.
+        p.lay.boxes[fresh.to_u64()].parent = p.lay.boxes[old.to_u64()].parent
+        p.lay.prepare_from(p.cascade.pool, mut p.fonts, p.files, p.cascade.sheet, from)
+        p.lay.swap_in(old, fresh)
+        p.lay.place_out(p.cascade.pool, p.fonts, old)
+        p.lay.nudge_from(p.cascade.pool, from)
+        p.lay.settle(p.cascade.pool, from)
+    }
+    p.shifts.clear()
+    p.counts[3] += 1
+    if !p.cascade.used_container || !p.measure_containers() { return true }
+    p.resized = true
+    false
+}
+
+pub fn Page.layout(mut p: Page) needs { std.sys.Fs, std.sys.Stdio } {
+    p.style()
+    if !p.box_old {
+        if p.shifts.len() == 0 { return }
+        p.rooms_old = true
+        if !p.full && p.lay.boxes.len() < p.solid * 3 + 4096 { if p.layout_parts() { return } }
+        p.box_old = true
+        // The try above may have noted new sizes of containers, which styles read.
+        if p.resized { p.resized = false; p.run_styles() }
+    }
+    p.shifts.clear()
+    p.rooms_old = true
+    p.counts[2] += 1
+    if p.pics_old || p.cascade.pictured.len() > 0 { p.pictures([p.doc.html]); p.pics_old = false }
+    p.boxes()
+    if p.cascade.used_container {
+        // Container units need the sizes of a first pass.
+        for round in 0..3u64 {
+            if !p.measure_containers() { break }
+            p.run_styles()
+            p.boxes()
+        }
+    }
+    p.lay.nudge(p.cascade.pool)
+    p.lay.settle(p.cascade.pool, 0)
+    p.box_old = false
+    p.solid = p.lay.boxes.len()
+}
+priv fn Page.boxes(mut p: Page) needs { std.sys.Fs, std.sys.Stdio } {
+    p.cascade.let_go()
+    p.lay.build(p.doc, mut p.cascade, p.nat)
+    p.size_initials()
+    p.size_rubies()
+    p.lay.prepare(p.cascade.pool, mut p.fonts, p.files, p.cascade.sheet)
+    p.lay.run(p.cascade.pool, p.fonts)
+}
+/// Gives a first letter with `initial-letter` its size: its capitals reach from those of the first line down to the baseline of the last line it covers.
+priv fn Page.size_initials(mut p: Page) needs { std.sys.Fs, std.sys.Stdio } {
+    for x in p.lay.initials.clone() {
+        let (b, q) = (x.0.to_u64(), x.1.to_u64())
+        let up = p.cascade.pool[p.lay.boxes[b].style.to_u64()].clone()
+        let st = p.cascade.pool[p.lay.boxes[q].style.to_u64()].clone()
+        let list = p.fonts.pick(p.files, p.cascade.sheet, up.inh)
+        let around = p.fonts.gauge(p.files, list, up.inh)
+        let (asc, desc, normal) = p.fonts.height(list, up.inh.size)
+        let line = if up.inh.line_kind == 0 { normal } else { line_px(up.inh, 1.2) }
+        let own_list = p.fonts.pick(p.files, p.cascade.sheet, st.inh)
+        let own = p.fonts.gauge(p.files, own_list, st.inh)
+        if own.cap <= 0.0 { continue }
+        let cap = line * (st.initial - 1.0) + around.cap * up.inh.size
+        st.inh.size = cap / own.cap
+        let (a, d, _) = p.fonts.height(own_list, st.inh.size)
+        let text = p.lay.boxes[p.lay.boxes[q].first.to_u64()].text.clone()
+        let ink = p.fonts.ink_of(p.files, own_list, st.inh, text)
+        // The box is as large as the ink, on whole pixels. A letter that reaches to the left of its pen keeps doing so.
+        let (up_ink, down_ink) = (std.f32.ceil(-ink.1), std.f32.ceil(ink.3))
+        let skip = most(0.0, std.f32.floor(ink.0))
+        let (high, across) = (most(1.0, up_ink + down_ink), most(1.0, std.f32.ceil(ink.2) - skip))
+        // A line whose baseline is where the box ends above the ink under it.
+        st.inh.line_kind = 2
+        st.inh.line = 2.0 * up_ink - a + d
+        st.inh.indent = px(-skip)
+        st.border_box = false
+        st.w = px(across)
+        st.h = px(high)
+        let first = std.f32.floor((line - asc - desc) / 2.0) + asc
+        let raise = most(0.0, std.f32.floor(st.initial) - st.initial_sink) * line
+        st.margin[0] = px(first - std.f32.round(around.cap * up.inh.size) + std.f32.round(cap) - up_ink - raise)
+        p.lay.boxes[q].style = p.cascade.own_whole(st, p.lay.boxes[q].style)
+        let k = p.lay.boxes[q].first
+        if k != NONE { p.lay.boxes[k.to_u64()].style = p.lay.boxes[q].style }
+        if raise > 0.0 { up.padding[0].px += raise; p.lay.boxes[b].style = p.cascade.own_whole(up, p.lay.boxes[b].style) }
+    }
+}
+priv fn Page.measure_containers(mut p: Page) -> bool {
+    let changed = false
+    for n in 0..p.doc.nodes.len() {
+        let sid = p.cascade.of[n]
+        if sid == NONE || p.cascade.pool[sid.to_u64()].container == 0 { continue }
+        let b = p.lay.of[n]
+        if b == NONE { continue }
+        let x = p.lay.boxes[b.to_u64()]
+        let size = (x.w - wide(x), x.h - tall(x))
+        let was = p.cascade.sizes.lookup(n.to_u32()) ?? (-1.0, -1.0)
+        if std.f32.abs(was.0 - size.0) > 0.01 || std.f32.abs(was.1 - size.1) > 0.01 { p.cascade.sizes.insert(n.to_u32(), size); changed = true }
+    }
+    changed
+}
+
+/// Loads the pictures the page uses and notes their natural sizes.
+priv fn Page.pictures(mut p: Page, tops: Vec<u32>) needs { std.sys.Fs, std.sys.Stdio } {
+    let all: Vec<u32> = []
+    for top in tops { let at = top; while at != NONE { all.push(at); at = p.doc.after(top, at, false) } }
+    for id in all {
+        let n = id.to_u64()
+        if p.cascade.of[n] == NONE { continue }
+        let tag = p.doc.nodes[n].tag
+        if tag == "img" || tag == "image" || tag == "feImage" {
+            let src = p.doc.attr(id, if tag == "img" { "src" } else { "href" })
+            if src == "" { src = p.doc.attr(id, "xlink:href") }
+            if tag == "img" && is_torn(p.doc, Natural { map: Map.new() }, id) && p.paint.images.sign == NONE && src == "" { p.paint.images.sign = p.paint.raster.add_image(torn_picture()) }
+            if src == "" || src.starts_with("#") { if tag == "img" { let _ = p.nat.map.remove(id) }; continue }
+            let q = p.paint.images.load(mut p.paint.raster, p.files, src)
+            p.paint.images.by_node.insert(id, q)
+            if q.id == NONE { let _ = p.nat.map.remove(id); if p.paint.images.sign == NONE { p.paint.images.sign = p.paint.raster.add_image(torn_picture()) } }
+            if q.id != NONE { p.nat.map.insert(id, (q.w, q.h, if q.h > 0.0 { q.w / q.h } else { 0.0 })) }
+        } else if tag == "canvas" {
+            if p.canvases.get_view(id) is .Some(c) { p.paint.images.by_node.insert(id, Pic { id: c.image, w: c.w.to_f32(), h: c.h.to_f32() }) }
+            let (w, h) = (canvas_size(p.doc, id, "width", 300.0), canvas_size(p.doc, id, "height", 150.0))
+            p.nat.map.insert(id, (w, h, if h > 0.0 { w / h } else { 0.0 }))
+        } else if tag == "svg" {
+            let b = numbers(p.doc.attr(id, "viewBox"))
+            let r = if b.len() == 4 && b[3] > 0.0 { b[2] / b[3] } else { 0.0 }
+            p.nat.map.insert(id, (0.0, 0.0, r))
+        } else if tag == "video" {
+            if p.paint.images.by_node.lookup(id) is .Some(q) { if q.h > 0.0 { p.nat.map.insert(id, (q.w, q.h, q.w / q.h)) } }
+        }
+    }
+    p.paint.images.load_styles(mut p.paint.raster, p.files, p.cascade.pool, std.mem.replace(mut p.cascade.pictured, []))
+}
+priv fn canvas_size(d: Doc, n: u32, name: str, other: f32) -> f32 { let v = d.attr(n, name); if v == "" { other } else { number(v) } }
+
+/// Works out the drawing steps of the page as it stands, and draws the pictures they use.
+pub fn Page.record(mut p: Page) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, kilat.media.Pipe } { p.steps(); p.develop() }
+/// The drawing steps of the page as it stands.
+pub fn Page.steps(mut p: Page) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    p.style()
+    p.cascade.settle_offs(p.doc)
+    p.cascade.follow_uses(p.doc)
+    p.layout()
+    p.cascade.follow_uses(p.doc)
+    p.cascade.lend_sight()
+    p.paint.ids.clear()
+    p.paint.ready_vectors(mut p.fonts, p.files)
+    p.rooms()
+    p.paint.place_text(p.doc, p.cascade, mut p.fonts, p.files, true)
+    p.paint.page(p.doc, p.cascade, p.lay, p.fonts)
+}
+/// Draws the pictures that the recorded steps use: canvases, pictures of videos, tiles of patterns and gradients, drawings from files.
+pub fn Page.develop(mut p: Page) needs { std.tasks.Tasks, kilat.media.Pipe } {
+    let seen = p.paint.reach(p.paint.ops)
+    let films: Vec<u32> = []
+    for n in p.late() { if p.paint.images.by_node.lookup(n) is .Some(q) { if seen.contains(q.id) { films.push(n) } } }
+    // All start reading before the first one is waited for. Of those that show the same, one is enough.
+    if films.len() > 1 {
+        let begun: Vec<u64> = []
+        for n in films { if p.reels.lookup(n) is .Some(r) { if !begun.contains(r.key()) && p.twin(n) is .None { begun.push(r.key()); p.begin(n) } } }
+    }
+    for n in films { p.fetch(n) }
+    p.paint.ready_for(p.paint.ops)
+}
+
+/// The rasterizer picture a node shows, for canvas `drawImage`.
+pub fn Page.picture_of(mut p: Page, n: u32) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, kilat.media.Pipe } {
+    if p.canvases.get_view(n) is .Some(c) { p.paint.ready(c.image); let _ = p.paint.settle(c.image); return c.image }
+    p.fetch(n)
+    if p.paint.images.by_node.lookup(n) is .Some(q) { return q.id }
+    let src = p.doc.attr(n, "src")
+    if src == "" { return NONE }
+    let q = p.paint.images.load(mut p.paint.raster, p.files, src)
+    p.paint.images.by_node.insert(n, q)
+    q.id
+}
+
+// Geometry for scripts
+
+/// The map from the space of a box's containing chain to the page, and the box's corner in it.
+pub fn Page.map_of(p: Page, b: u32) -> ([f64; 16], f32, f32) {
+    let chain: Vec<u32> = []
+    let at = b
+    while at != NONE { chain.push(at); at = p.lay.holder(at) }
+    let m = m4_id()
+    let (x, y) = (0.0f32, 0.0f32)
+    let deep = false
+    let k = chain.len()
+    while k > 0 {
+        k -= 1
+        let bx = p.lay.boxes[chain[k].to_u64()]
+        let st = p.cascade.pool[bx.style.to_u64()]
+        x += bx.x
+        y += bx.y
+        if bx.turned != 0 { m = m4_mul(m4_mul(m, m4_shift(x, y, 0.0)), upright_map(bx.turned, bx.w, bx.h)); x = 0.0; y = 0.0 }
+        if has_transform(st) && bx.kind != .Inline { m = m4_mul(m4_mul(m, m4_shift(x, y, 0.0)), p.lay.own_map(p.cascade, chain[k])); x = 0.0; y = 0.0 }
+        if k > 0 {
+            if st.depth > 0.0 { let (px0, py0) = (x + st.depth_x.of(bx.w), y + st.depth_y.of(bx.h)); let d = m4_id(); d[11] = -1.0 / st.depth.to_f64(); m = m4_mul(m4_mul(m4_mul(m, m4_shift(px0, py0, 0.0)), d), m4_shift(-px0, -py0, 0.0)) }
+            else if !st.keep_3d { m[2] = 0.0; m[6] = 0.0; m[10] = 1.0; m[14] = 0.0; m[8] = 0.0; m[9] = 0.0; m[11] = 0.0 }
+        }
+    }
+    let _ = deep
+    (m, x, y)
+}
+priv fn spread_rect(m: kilat.geom.Mat, x: f32, y: f32, w: f32, h: f32) -> [f64; 4] {
+    let a = Area {}
+    a.join(Area { l: x, t: y, r: x + w, b: y + h }, m)
+    [a.l.to_f64(), a.t.to_f64(), a.w().to_f64(), a.h().to_f64()]
+}
+/// The outermost <svg> around a node, or NONE.
+pub fn Page.svg_top(p: Page, n: u32) -> u32 {
+    let at = n
+    let top = NONE
+    while at != NONE && p.doc.nodes[at.to_u64()].svg { if p.doc.nodes[at.to_u64()].tag == "svg" { top = at }; at = p.doc.nodes[at.to_u64()].parent }
+    top
+}
+/// The map from an SVG element's space to its outermost <svg>'s border box, and the size percentages refer to.
+pub fn Page.svg_map(mut p: Page, n: u32) -> (kilat.geom.Mat, View) {
+    let top = p.svg_top(n)
+    let none = View { w: 0.0, h: 0.0, base: kilat.geom.Mat {} }
+    if top == NONE || p.lay.of[top.to_u64()] == NONE { return (kilat.geom.Mat {}, none) }
+    let bx = p.lay.boxes[p.lay.of[top.to_u64()].to_u64()]
+    let (vm, w, h) = view_map(p.doc, top, edges(bx, 3), edges(bx, 0), bx.w - wide(bx), bx.h - tall(bx))
+    let v = View { w, h, base: kilat.geom.Mat {} }
+    let chain: Vec<u32> = []
+    let at = n
+    while at != top { chain.push(at); at = p.doc.nodes[at.to_u64()].parent }
+    let m = vm
+    let k = chain.len()
+    while k > 0 {
+        k -= 1
+        if p.cascade.of[chain[k].to_u64()] == NONE { continue }
+        m = kilat.geom.Mat.mul(m, p.paint.local(p.doc, p.cascade, chain[k], v))
+        if p.doc.nodes[chain[k].to_u64()].tag == "svg" && k > 0 {
+            let st = p.cascade.pool[p.cascade.of[chain[k].to_u64()].to_u64()]
+            let (x, y, w, h) = inner_room(p.doc, chain[k], st, v)
+            let (vm2, w2, h2) = view_map(p.doc, chain[k], x, y, w, h)
+            m = kilat.geom.Mat.mul(m, vm2)
+            v.w = w2; v.h = h2
+        }
+    }
+    (m, v)
+}
+pub fn Page.rect(mut p: Page, n: u32) -> [f64; 4] needs { std.sys.Fs, std.sys.Stdio } {
+    p.layout()
+    if n.to_u64() >= p.lay.of.len() { return [0.0, 0.0, 0.0, 0.0] }
+    let b = p.lay.of[n.to_u64()]
+    if b == NONE {
+        if !p.doc.nodes[n.to_u64()].svg || p.cascade.of[n.to_u64()] == NONE { return [0.0, 0.0, 0.0, 0.0] }
+        let top = p.svg_top(n)
+        if top == NONE || p.lay.of[top.to_u64()] == NONE { return [0.0, 0.0, 0.0, 0.0] }
+        p.svg_text(n)
+        let (m, v) = p.svg_map(n)
+        let a = p.paint.area(p.doc, p.cascade, n, v)
+        if a.empty() { return [0.0, 0.0, 0.0, 0.0] }
+        let (q, x, y) = p.map_of(p.lay.of[top.to_u64()])
+        return spread_rect(kilat.geom.Mat.mul(kilat.geom.Mat.mul(m4_flat(q), kilat.geom.Mat.shift(x, y)), m), a.l, a.t, a.w(), a.h())
+    }
+    let (m, x, y) = p.map_of(b)
+    let bx = p.lay.boxes[b.to_u64()]
+    spread_rect(m4_flat(m), x, y, bx.w, bx.h)
+}
+priv fn Page.rooms(mut p: Page) {
+    if !p.rooms_old { return }
+    p.rooms_old = false
+    p.paint.rooms.clear()
+    for n in 0..std.num.min(p.doc.nodes.len(), p.lay.of.len()) {
+        if !p.doc.nodes[n].svg || p.doc.nodes[n].tag != "svg" || p.lay.of[n] == NONE { continue }
+        let b = p.lay.boxes[p.lay.of[n].to_u64()]
+        p.paint.rooms.insert(n.to_u32(), (b.w - wide(b), b.h - tall(b)))
+    }
+}
+/// Places the text that measuring element `n` looks at: what it holds, or the <text> it is part of.
+pub fn Page.svg_text(mut p: Page, n: u32) needs { std.sys.Fs, std.sys.Stdio } {
+    if p.full { p.placed.clear() }
+    if p.placed.contains(NONE) { return }
+    p.rooms()
+    let top = n
+    let at = n
+    while at != NONE && p.doc.nodes[at.to_u64()].svg {
+        // A box around an element that turns about its own middle is measured too.
+        let sid = if at.to_u64() < p.cascade.of.len() { p.cascade.of[at.to_u64()] } else { NONE }
+        if p.doc.nodes[at.to_u64()].tag == "text" || (sid != NONE && p.cascade.pool[sid.to_u64()].fill_box) { top = at }
+        at = p.doc.nodes[at.to_u64()].parent
+    }
+    let list: Vec<u32> = []
+    at = top
+    while at != NONE {
+        let tag = p.doc.nodes[at.to_u64()].tag
+        if tag == "use" { p.paint.ids.clear(); p.paint.sync(p.fonts); p.paint.place_text(p.doc, p.cascade, mut p.fonts, p.files, false); p.placed.insert(NONE, true); return }
+        if tag == "text" && !p.placed.contains(at) { list.push(at) }
+        at = p.doc.after(top, at, false)
+    }
+    if list.len() == 0 { return }
+    let fresh = p.placed.len() == 0
+    if fresh { p.paint.ids.clear(); p.paint.sync(p.fonts) }
+    p.paint.place_some(p.doc, p.cascade, mut p.fonts, p.files, list, fresh)
+    for x in list { p.placed.insert(x, true) }
+}
+/// Questions of a script that change nothing.
+priv fn only_asks(op: u32) -> bool { op == 5 || (op >= 8 && op <= 10) || op == 14 || op == 15 || op == 16 || (op >= 20 && op <= 22) || op == 24 || op == 25 || op == 26 || op == 29 || op == 33 || op == 41 || op == 42 || op == 49 || (op >= 53 && op <= 56) || op == 58 || op == 91 }
+
+/// offsetLeft, offsetTop, offsetWidth, offsetHeight, clientWidth, clientHeight, scrollWidth, scrollHeight, clientLeft, clientTop.
+pub fn Page.sizes(mut p: Page, n: u32) -> [f64; 10] needs { std.sys.Fs, std.sys.Stdio } {
+    p.layout()
+    let out: [f64; 10] = [0.0; 10]
+    if n.to_u64() >= p.lay.of.len() { return out }
+    let b = p.lay.of[n.to_u64()]
+    if b == NONE { return out }
+    if n == p.doc.html || n == p.doc.body { if n == p.doc.html { out[2] = p.vw.to_f64(); out[3] = p.vh.to_f64(); out[4] = out[2]; out[5] = out[3]; out[6] = out[2]; out[7] = out[3]; return out } }
+    let bx = p.lay.boxes[b.to_u64()]
+    let (x, y) = (bx.x, bx.y)
+    let at = p.lay.holder(b)
+    while at != NONE {
+        let up = p.lay.boxes[at.to_u64()]
+        let st = p.cascade.pool[up.style.to_u64()]
+        if up.node == p.doc.body { x += up.x; y += up.y; at = p.lay.holder(at); while at != NONE { x += p.lay.boxes[at.to_u64()].x; y += p.lay.boxes[at.to_u64()].y; at = p.lay.holder(at) }; break }
+        if st.place != .Static || has_transform(st) { x -= up.border[3]; y -= up.border[0]; break }
+        x += up.x
+        y += up.y
+        at = p.lay.holder(at)
+    }
+    out[0] = whole(x); out[1] = whole(y); out[2] = whole(bx.w); out[3] = whole(bx.h)
+    if bx.kind == .Inline { return out }
+    out[4] = whole(bx.w - bx.border[1] - bx.border[3]); out[5] = whole(bx.h - bx.border[0] - bx.border[2])
+    let (r, d) = p.lay.reach(p.cascade.pool, b)
+    let gone = p.scroll_at(n)
+    r += gone.0
+    d += gone.1
+    out[6] = most64(out[4], whole(r - bx.border[3])); out[7] = most64(out[5], whole(d - bx.border[0]))
+    out[8] = whole(bx.border[3]); out[9] = whole(bx.border[0])
+    out
+}
+priv fn whole(v: f32) -> f64 { std.f64.floor(v.to_f64() + 0.5) }
+priv fn most64(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+/// How far right and down the content of a box goes, from its corner.
+pub fn Layout.reach(l: Layout, s: Vec<Style>, b: u32) -> (f32, f32) {
+    let (r, d) = (0.0f32, 0.0f32)
+    let bx = l.boxes[b.to_u64()]
+    for fr in bx.frags { if fr.kind != 2 { r = most(r, fr.x + fr.w) } }
+    for ln in bx.lines { d = most(d, ln.y + ln.h) }
+    if bx.lines.len() > 0 { d += bx.padding[2]; r += 0.0 }
+    let k = bx.first
+    while k != NONE {
+        let kx = l.boxes[k.to_u64()]
+        if kx.kind != .Text && kx.kind != .Break && kx.kind != .Inline {
+            r = most(r, kx.x + kx.w + (if kx.out { 0.0 } else { kx.margin[1] + bx.padding[1] }))
+            d = most(d, kx.y + kx.h + (if kx.out { 0.0 } else { kx.margin[2] + bx.padding[2] }))
+            let st = s[kx.style.to_u64()]
+            if !st.clip_x && !st.clip_y { let (a, e) = l.reach(s, k); r = most(r, kx.x + a); d = most(d, kx.y + e) }
+        }
+        k = kx.next
+    }
+    (r, d)
+}
+
+// Scripts
+
+/// Runs a script to its end, answering what it asks. Gives back the error text, or nothing.
+pub fn Page.run(mut p: Page, src: str, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, kilat.js.Vm, kilat.media.Pipe, kilat.gl.Gl } {
+    p.placed.clear()
+    let s = kilat.js.eval(src, name)
+    loop {
+        match s {
+            .Done => return .None
+            .Threw { message } => return .Some(message.clone())
+            .Asked => { p.answer(); s = kilat.js.resume() }
+        }
+    }
+}
+priv fn id_arg(i: i32) -> u32 needs { kilat.js.Vm, kilat.media.Pipe } { if kilat.js.Vm.arg_kind(i) == 1 { kilat.js.num(i).to_u32() } else { NONE } }
+priv fn give_id(n: u32) needs { kilat.js.Vm, kilat.media.Pipe } { if n == NONE { kilat.js.Vm.reply_null() } else { kilat.js.Vm.reply_num(n.to_f64()) } }
+priv fn give_ids(v: Vec<u32>) needs { kilat.js.Vm, kilat.media.Pipe } { let o: Vec<f64> = []; for x in v { o.push(x.to_f64()) }; kilat.js.Vm.reply_nums(o) }
+priv fn give_bool(v: bool) needs { kilat.js.Vm, kilat.media.Pipe } { kilat.js.Vm.reply_num(if v { 1.0 } else { 0.0 }) }
+
+/// Something about the tree changed: which parts must be worked out again.
+priv fn Page.touch(mut p: Page, n: u32) {
+    if !p.doc.inside(p.doc.html, n) { return }
+    if p.shape == 4 { p.deepen(p.doc.html) } else if p.shape > 0 { p.deepen(n) } else {
+        let k = p.doc.nodes[n.to_u64()].first
+        while k != NONE {
+            if p.doc.nodes[k.to_u64()].kind == .Element && (k.to_u64() >= p.cascade.of.len() || p.cascade.of[k.to_u64()] == NONE) { p.soften(k) }
+            k = p.doc.nodes[k.to_u64()].next
+        }
+    }
+    p.shifts.push(n)
+    p.pics_old = true
+    p.paint.ids.clear()
+    let at = n
+    while at != NONE { if p.doc.nodes[at.to_u64()].tag == "style" { p.sheet_old = true }; at = p.doc.nodes[at.to_u64()].parent }
+}
+/// Does the subtree hold a stylesheet?
+priv fn Page.has_sheet(p: Page, n: u32) -> bool {
+    let at = n
+    while at != NONE { let t = p.doc.nodes[at.to_u64()].tag; if t == "style" || t == "link" { return true }; at = p.doc.after(n, at, false) }
+    false
+}
+
+priv fn Page.answer(mut p: Page) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, kilat.js.Vm, kilat.media.Pipe, kilat.gl.Gl } {
+    let op = kilat.js.num(0).to_u32()
+    let n = id_arg(1)
+    if !only_asks(op) { p.placed.clear() }
+    match op {
+        1 => {
+            let tag = kilat.js.text(1)
+            let how = kilat.js.num(2)
+            let id = if how == 2.0 { p.doc.make(.Fragment, "", false) } else if how == 3.0 { let q = p.doc.make(.Comment, "", false); p.doc.nodes[q.to_u64()].text = tag.clone(); q } else { p.doc.make(.Element, tag, how == 1.0) }
+            give_id(id)
+        }
+        2 => { let t = kilat.js.text(1); give_id(p.doc.make_text(t)) }
+        3 => {
+            let child = id_arg(2)
+            if p.has_sheet(child) { p.sheet_old = true }
+            p.cascade.lose(p.doc, child)
+            // A node that is already in the page leaves its old place first.
+            let was = p.doc.nodes[child.to_u64()].parent
+            p.doc.insert(n, child, id_arg(3))
+            if was != NONE && was != n { p.touch(was) }
+            p.touch(n)
+        }
+        4 => { if p.has_sheet(n) { p.sheet_old = true }; let up = p.doc.nodes[n.to_u64()].parent; if up != NONE { p.doc.detach(n); p.touch(up) } }
+        5 => {
+            let name = kilat.js.text(2)
+            if name == "style" { let s = decl_text(p.doc.nodes[n.to_u64()].inline); if s == "" && !p.doc.has(n, "style") { kilat.js.Vm.reply_null() } else { kilat.js.Vm.reply_str(s) }; return }
+            if p.doc.has(n, name) { kilat.js.Vm.reply_str(p.doc.attr(n, name)) } else { kilat.js.Vm.reply_null() }
+        }
+        6 => {
+            let (name, value) = (kilat.js.text(2), kilat.js.text(3))
+            if value.len() > 200 { value = p.files.take_blobs(value) }
+            if p.doc.has(n, name) && name != "style" { if p.doc.attr(n, name) == value { return } }
+            let old = p.doc.attr(n, name)
+            p.doc.set_attr(n, name, value)
+            p.attr_changed(n, name, old)
+        }
+        7 => { let name = kilat.js.text(2); if p.doc.has(n, name) || name == "style" { let old = p.doc.attr(n, name); p.doc.drop_attr(n, name); p.attr_changed(n, name, old) } }
+        8 => kilat.js.Vm.reply_num(match p.doc.nodes[n.to_u64()].kind { .Element => 0.0, .Text => 1.0, .Comment => 2.0, .Document => 3.0, .Fragment => 4.0 })
+        9 => { let x = p.doc.nodes[n.to_u64()]; give_id(match kilat.js.num(2).to_u32() { 0 => x.parent, 1 => x.first, 2 => x.last, 3 => x.prev, _ => x.next }) }
+        10 => kilat.js.Vm.reply_str(p.doc.text_of(n))
+        11 => {
+            let t = kilat.js.text(2)
+            if p.doc.nodes[n.to_u64()].kind == .Text || p.doc.nodes[n.to_u64()].kind == .Comment { if p.doc.nodes[n.to_u64()].text == t { return }; p.doc.nodes[n.to_u64()].text = t }
+            else {
+                // Counters write the same text most frames.
+                let k = p.doc.nodes[n.to_u64()].first
+                if k != NONE { if p.doc.nodes[k.to_u64()].next == NONE && p.doc.nodes[k.to_u64()].kind == .Text { if p.doc.nodes[k.to_u64()].text != t { p.doc.nodes[k.to_u64()].text = t; if !p.doc.nodes[n.to_u64()].svg { p.shifts.push(n) }; if p.doc.nodes[n.to_u64()].tag == "style" { p.sheet_old = true } }; return } }
+                p.doc.clear(n)
+                if t != "" { let q = p.doc.make_text(t); p.doc.append(n, q) }
+            }
+            p.touch(n)
+        }
+        12 => kilat.js.Vm.reply_str(p.doc.inner_html(n))
+        13 => { let t = kilat.js.text(2); if t.len() > 200 { t = p.files.take_blobs(t) }; if p.has_sheet(n) { p.sheet_old = true }; p.doc.clear(n); p.doc.parse(n, t); if p.has_sheet(n) { p.sheet_old = true }; p.touch(n) }
+        14 => kilat.js.Vm.reply_str(p.doc.outer_html(n))
+        15 => { let list = parse_selectors(kilat.js.text(2)); if list.len() == 0 { kilat.js.Vm.reply_null() } else { if p.doc.shadowed {
+                // A look around stays in its own tree.
+                let scope = if p.doc.nodes[n.to_u64()].tag == "kilat-shadow" { n } else { p.doc.scope(n) }
+                let all: Vec<u32> = []
+                for x in p.doc.select(n, list, false) { if p.doc.scope(x) == scope && !p.doc.nodes[x.to_u64()].tag.starts_with("kilat-") { all.push(x) } }
+                give_ids(all)
+            } else { give_ids(p.doc.select(n, list, kilat.js.num(3) == 1.0)) } } }
+        16 => { let hit = false; for s in parse_selectors(kilat.js.text(2)) { if matches(p.doc, n, s) { hit = true } }; give_bool(hit) }
+        17 => {
+            let (prop, value) = (kilat.js.text(2), kilat.js.text(3))
+            let strong = kilat.js.num(4) == 1.0
+            if value.len() > 200 { value = p.files.take_blobs(value) }
+            if value != "" && !value.ends_with("!important") && is_refused(prop, value) { kilat.js.Vm.reply_num(0.0); return }
+            let list = p.doc.nodes[n.to_u64()].inline.clone()
+            if value == "" { let keep: Vec<Decl> = []; for x in list { if x.prop != prop && !is_part_of(x.prop, prop) { keep.push(x.clone()) } }; list = keep }
+            else { if value.ends_with("!important") { value = value[0..value.len() - 10].trim().clone(); strong = true }; if !strong { for i in 0..list.len() { if list[i].prop == prop { list[i].important = false } } }; put_decl(mut list, prop, value, strong) }
+            p.doc.nodes[n.to_u64()].inline = list
+            p.spread(n, p.asked.lookup("[style") ?? 0)
+        }
+        18 => {
+            let prop = kilat.js.text(2)
+            let out: str = ""
+            for x in p.doc.nodes[n.to_u64()].inline { if x.prop == prop { out = if kilat.js.Vm.argc() > 3 { if x.important { "important" } else { "" } } else { x.value.clone() } } }
+            kilat.js.Vm.reply_str(out)
+        }
+        19 => {
+            if kilat.js.Vm.argc() > 2 { let t = kilat.js.text(2); if t.len() > 200 { t = p.files.take_blobs(t) }; p.doc.nodes[n.to_u64()].inline = parse_decls(t); p.spread(n, p.asked.lookup("[style") ?? 0) }
+            else { kilat.js.Vm.reply_str(decl_text(p.doc.nodes[n.to_u64()].inline)) }
+        }
+        20 => { let prop = kilat.js.text(2); let v = p.computed(n, kilat.js.num(3).to_u8(), prop); kilat.js.Vm.reply_str(v) }
+        21 => { let r = p.rect(n); kilat.js.Vm.reply_nums(r) }
+        22 => { let r = p.sizes(n); kilat.js.Vm.reply_nums(r) }
+        23 => { let id = p.doc.clone_node(n, kilat.js.num(2) == 1.0); give_id(id) }
+        24 => { let name = kilat.js.text(1); let hash: str = "#$name"; give_id(p.paint.find(p.doc, hash)) }
+        25 => {
+            let out: str = ""
+            for a in p.doc.nodes[n.to_u64()].attrs { if out != "" { out.push("\u{1}") }; out.push(a.name) }
+            if p.doc.nodes[n.to_u64()].inline.len() > 0 && !p.doc.has(n, "style") { if out != "" { out.push("\u{1}") }; out.push("style") }
+            kilat.js.Vm.reply_str(out)
+        }
+        26 => {
+            p.layout()
+            p.svg_text(n)
+            let (_, v) = p.svg_map(n)
+            let a = p.paint.area(p.doc, p.cascade, n, v)
+            let r: [f64; 4] = if a.empty() { [0.0, 0.0, 0.0, 0.0] } else { [a.l.to_f64(), a.t.to_f64(), a.w().to_f64(), a.h().to_f64()] }
+            kilat.js.Vm.reply_nums(r)
+        }
+        27 | 28 => {
+            let r = p.ruler(n)
+            if op == 27 { kilat.js.Vm.reply_num(r.total().to_f64()) } else { let (x, y, _) = r.point(kilat.js.num(2).to_f32()); let v: [f64; 2] = [x.to_f64(), y.to_f64()]; kilat.js.Vm.reply_nums(v) }
+        }
+        29 => {
+            p.layout()
+            let how = kilat.js.num(2)
+            let m = kilat.geom.Mat {}
+            if how == 2.0 { let (_, v) = p.svg_map(n); m = p.paint.local(p.doc, p.cascade, n, v) }
+            else {
+                m = p.svg_map(n).0
+                let top = p.svg_top(n)
+                if how == 1.0 && top != NONE { if p.lay.of[top.to_u64()] != NONE { let (q, x, y) = p.map_of(p.lay.of[top.to_u64()]); m = kilat.geom.Mat.mul(kilat.geom.Mat.mul(m4_flat(q), kilat.geom.Mat.shift(x, y)), m) } }
+            }
+            let v: [f64; 6] = [m.a.to_f64(), m.b.to_f64(), m.c.to_f64(), m.d.to_f64(), m.e.to_f64(), m.f.to_f64()]
+            kilat.js.Vm.reply_nums(v)
+        }
+        30 => {
+            let (w, h) = (std.num.max(1u32, kilat.js.num(2).to_u32()), std.num.max(1u32, kilat.js.num(3).to_u32()))
+            let id = NONE
+            if p.canvases.get_view(n) is .Some(c) { id = c.image }
+            if id != NONE { p.paint.redo(id, true) }
+            if id == NONE { id = p.paint.raster.add_blank(w, h) } else { p.paint.raster.set_blank(id, w, h) }
+            p.canvases.insert(n, Canvas.new(id, w, h))
+            p.box_old = true; p.pics_old = true
+        }
+        31 => {
+            let v = doubles(kilat.js.bytes(2))
+            let t = kilat.js.text(3)
+            p.rules()
+            p.draw(n, v, cut_words(t))
+        }
+        32 => { let r = p.measure_text(kilat.js.text(1), kilat.js.text(2), kilat.js.num(3).to_f32(), kilat.js.text(4), kilat.js.text(5), if kilat.js.Vm.argc() > 6 { kilat.js.num(6).to_f32() } else { 0.0 }, kilat.js.Vm.argc() < 8 || kilat.js.num(7) == 1.0); kilat.js.Vm.reply_nums(r) }
+        33 => {
+            let t = kilat.js.text(1)
+            if t == "sound" { p.sound = (kilat.js.text(2), kilat.js.text(3)) } else if t == "give" { p.gave = kilat.js.text(2) } else if t == "tell" { p.said = kilat.js.num(2) } else if t == "info" && kilat.js.Vm.argc() > 4 { for k in 0..4u64 { p.info[k] = kilat.js.num(k.to_i32() + 2) } } else { p.log.push(t) }
+        }
+        34 => { let v: [f64; 2] = [p.vw.to_f64(), p.vh.to_f64()]; kilat.js.Vm.reply_nums(v) }
+        35 => {
+            if p.doc.nodes[n.to_u64()].tag == "video" { let _ = p.film(n, 0.0, 0.0, -1) }
+            let id = if p.paint.images.by_node.lookup(n) is .Some(q) { q.id } else { p.picture_of(n) }
+            if p.paint.images.by_node.lookup(n) is .Some(q) { if id != NONE { let v: [f64; 2] = [q.w.to_f64(), q.h.to_f64()]; kilat.js.Vm.reply_nums(v); return } }
+            kilat.js.Vm.reply_null()
+        }
+        36 => {
+            let t = kilat.js.text(1)
+            if t.len() > 200 { t = p.files.take_blobs(t) }
+            let id = p.doc.make(.Fragment, "", false)
+            if kilat.js.num(2) == 1.0 {
+                // Markup inside an <svg> is read as SVG.
+                let hold = p.doc.make(.Element, "svg", true)
+                p.doc.parse(hold, t)
+                while p.doc.nodes[hold.to_u64()].first != NONE { let k = p.doc.nodes[hold.to_u64()].first; p.doc.append(id, k) }
+            } else { p.doc.parse(id, t) }
+            give_id(id)
+        }
+        37 => {
+            let name = kilat.js.text(1)
+            if name.starts_with("http") && name.contains("gsap") { name = p.files.nearby(name) }
+            if p.files.read(name) is .Some(b) { kilat.js.Vm.reply_str(std.text.from_utf8(b) ?? "") } else { kilat.js.Vm.reply_null() }
+        }
+        38 => { let v = p.pixels(n, kilat.js.num(2).to_i32(), kilat.js.num(3).to_i32(), kilat.js.num(4).to_u32(), kilat.js.num(5).to_u32()); kilat.js.Vm.reply_bytes(v) }
+        39 => { let b = kilat.js.bytes(2); p.put_pixels(n, b, kilat.js.num(3).to_u32(), kilat.js.num(4).to_u32(), kilat.js.num(5).to_i32(), kilat.js.num(6).to_i32(), kilat.js.num(7).to_u32(), kilat.js.num(8).to_u32(), kilat.js.num(9).to_u32(), kilat.js.num(10).to_u32()) }
+        41 => give_bool(p.doc.inside(n, id_arg(2)))
+        42 => { let x = p.doc.nodes[n.to_u64()]; let t: str = if x.svg { "s" } else { "h" }; t.push(x.tag); kilat.js.Vm.reply_str(t) }
+        43 => give_bool(is_property(kilat.js.text(1)))
+        45 => kilat.js.Vm.reply_num(p.film(n, kilat.js.num(2), kilat.js.num(3), kilat.js.num(4).to_i64()))
+        46 => p.webgl(n)
+        47 => kilat.js.Vm.reply_str(kilat.gl.WEBGL)
+        48 => kilat.js.Vm.reply_str(if kilat.js.Vm.argc() > 1 { QUEUE } else { GRADING })
+        49 => { if p.files.read(kilat.js.text(1)) is .Some(b) { kilat.js.Vm.reply_bytes(b) } else { kilat.js.Vm.reply_null() } }
+        50 => { let b = kilat.js.bytes(2); p.files.made.insert(kilat.js.text(1), move b) }
+        51 => {
+            if kilat.js.Vm.arg_kind(2) == 2 { p.doc.nodes[n.to_u64()].motion = kilat.js.text(2) }
+            if kilat.js.Vm.arg_kind(3) == 2 { p.doc.nodes[n.to_u64()].told = parse_decls(kilat.js.text(3)) }
+            p.soften(n)
+        }
+        52 => { let t = kilat.js.text(1); p.waves.push(t.clone()); if !p.sheet_old { p.cascade.sheet.parse(t) } }
+        53 => {
+            let own = kilat.js.Vm.arg_len(2) > 0
+            give_bool(p.canvas_hit(n, doubles(kilat.js.bytes(2)), cut_words(kilat.js.text(3)), own, kilat.js.num(4).to_f32(), kilat.js.num(5).to_f32(), kilat.js.num(6) == 1.0, kilat.js.num(7) == 1.0))
+        }
+        54 => {
+            p.layout()
+            let v = p.svg_map(n).1
+            let (x, y, line) = (kilat.js.num(2).to_f32(), kilat.js.num(3).to_f32(), kilat.js.num(4) == 1.0)
+            let hit = false
+            if shape_path(p.doc, p.cascade, n, v) is .Some(q) {
+                let t = p.cascade.pool[p.cascade.of[n.to_u64()].to_u64()].inh
+                let diag = std.f32.sqrt((v.w * v.w + v.h * v.h) / 2.0)
+                hit = if line { hits(kilat.gfx.stroke_path(q, pen(t, t.stroke_width.of(diag), diag, 1.0), 4.0), x, y, false) } else { hits(q, x, y, t.fill_odd) }
+            }
+            give_bool(hit)
+        }
+        55 => {
+            if read_color(kilat.js.text(1)) is .Some(c) { let v: [f64; 4] = [c.r.to_f64(), c.g.to_f64(), c.b.to_f64(), c.a.to_f64()]; kilat.js.Vm.reply_nums(v) }
+        }
+        57 => { p.doc.shadowed = true }
+        // What changed since the last time this was asked: the number of the layout, whether every style is new, and the elements that got a new one.
+        58 => {
+            if kilat.js.num(1) == 1.0 { p.layout() } else { p.style() }
+            let v: Vec<f64> = [(p.counts[2] + p.counts[3]).to_f64(), if p.cascade.all_new { 1.0 } else { 0.0 }]
+            if !p.cascade.all_new { for x in p.cascade.touched { v.push(x.to_f64()) } }
+            p.cascade.touched.clear()
+            p.cascade.all_new = false
+            kilat.js.Vm.reply_nums(v)
+        }
+        56 => { p.layout(); p.svg_text(n); kilat.js.Vm.reply_nums(p.paint.letters(p.doc, p.cascade, n)) }
+        59 => { let at = p.scroll_at(n); kilat.js.Vm.reply_nums([at.0.to_f64(), at.1.to_f64()]) }
+        60 => { let done = p.scroll_to(n, kilat.js.num(2).to_f32(), kilat.js.num(3).to_f32()); give_bool(done) }
+        91 => { let r = p.text_rects(n); kilat.js.Vm.reply_nums(r) }
+        90 => {
+            let (what, a) = (kilat.js.text(1), kilat.js.text(2))
+            kilat.js.Vm.reply_num(match what { "style" => reads(a, kilat.js.text(3)).to_f64(), "rules" => rules_in(a).to_f64(), "selector" => parse_selectors(a).len().to_f64(), "probe" => probe(a, kilat.js.text(3)), "font" => p.has_font(a).to_f64(), "alike" => (if alike(a, kilat.js.text(3), kilat.js.text(4)) { 1.0 } else { 0.0 }), _ => p.has_file(a).to_f64() })
+        }
+        _ => std.sys.Stdio.eprintln("script asked for $op, which is not known")
+    }
+}
+priv fn Doc.film_src(d: Doc, n: u32) -> str {
+    let src = d.attr(n, "src")
+    if src == "" { let a = d.nodes[n.to_u64()].first; while a != NONE { if d.nodes[a.to_u64()].tag == "source" { src = d.attr(a, "src"); break }; a = d.nodes[a.to_u64()].next } }
+    src
+}
+/// Asks what the file of video `n` holds, and along with it the files of the videos that wait for the same. A script that asks for a third one will ask for the rest too, so then the next ones of the page come along.
+priv fn Page.probe(mut p: Page, n: u32) needs { std.sys.Fs, kilat.media.Pipe } {
+    let names: Vec<str> = []
+    let asked: Vec<kilat.media.Stream> = []
+    let others: Vec<str> = []
+    let list: Vec<u32> = [n]
+    if p.wanted.len() > 0 { for k in p.wanted { list.push(k) }; p.wanted.clear() }
+    else { p.solo += 1; if p.solo > 2 { for k in n.to_u64()..p.doc.nodes.len() { if p.doc.nodes[k].tag == "video" { list.push(k.to_u32()) } } } }
+    for k in list {
+        let src = p.doc.film_src(k)
+        if src == "" && k != n { continue }
+        let file = p.files.path(src)
+        if names.contains(file) || others.contains(file) || p.facts.lookup(file) is .Some(_) { continue }
+        if kilat.media.head_of(file) is .Some(t) { p.facts.insert(file, t); continue }
+        if p.lore.0 != "" {
+            if lore_about(p.lore, file) is .Some(t) { p.facts.insert(file, t); continue }
+            let _ = (try std.sys.Fs.make_dir_all(p.lore.1)).ok()
+            if (try std.sys.Fs.create_dir_mode("${p.lore.1}/${file_mark(file)}", 0o700)).ok() is .None { others.push(file); continue }
+        }
+        if kilat.media.Clip.ask(file) is .Some(s) { names.push(file); asked.push(s) } else { p.facts.insert(file, "") }
+        if names.len() == 8 { break }
+    }
+    for k in 0..names.len() {
+        let t = kilat.media.Clip.told(asked[k])
+        if p.lore.0 != "" { keep_lore(p.lore, names[k], t) }
+        p.facts.insert(names[k].clone(), t)
+    }
+    for file in others {
+        let n: u32 = 0
+        let got: Option<str> = .None
+        while got is .None && n < 8000 { got = lore_about(p.lore, file); if got is .None { kilat.media.blink(); n += 1 } }
+        // Whoever wanted to ask is gone.
+        if got is .None { if kilat.media.Clip.ask(file) is .Some(s) { got = .Some(kilat.media.Clip.told(s)) } }
+        p.facts.insert(file.clone(), got ?? "")
+    }
+}
+/// What another copy of the page, or an earlier film, learned about a video file. What could not be kept for later films is known within the render.
+priv fn lore_about(at: (str, str), file: str) -> Option<str> needs { std.sys.Fs } {
+    let m = file_mark(file)
+    for from in ["${at.0}/$m", "${at.1}/$m/told"] { if (try std.sys.Fs.read(from)).ok() is .Some(b) { return .Some(std.text.from_utf8(b) ?? "") } }
+    .None
+}
+priv fn keep_lore(at: (str, str), file: str, t: str) needs { std.sys.Fs } {
+    let m = file_mark(file)
+    let b: Vec<u8> = []
+    for i in 0..t.len() { b.push(t.byte(i)) }
+    let _ = (try std.sys.Fs.make_dir_all(at.0)).ok()
+    // A file nothing could be read from may be whole by the next film.
+    if t.trim() == "" || (try std.sys.Fs.write_atomic("${at.0}/$m", b)).ok() is .None { let _ = (try std.sys.Fs.write_atomic("${at.1}/$m/told", b)).ok() }
+}
+/// Shows picture `k` of a video element, counted at `fps` from `start`, and tells the length of the video. `k` of -1 only opens it, or with a `start` of 1 notes that it is wanted soon.
+priv fn Page.film(mut p: Page, n: u32, start: f64, fps: f64, k: i64) -> f64 needs { std.sys.Fs, std.tasks.Tasks, kilat.media.Pipe } {
+    if p.dark.contains(n) { return 0.0 }
+    if k == -1 && start == 1.0 { if !p.films.contains(n) { p.wanted.push(n) }; return 0.0 }
+    let c: kilat.media.Clip = if p.films.remove(n) is .Some(c) { c } else {
+        let src = p.doc.film_src(n)
+        let file = p.files.path(src)
+        if p.facts.lookup(file) is .None { p.probe(n) }
+        let .Some(c) = kilat.media.Clip.open(file, p.facts.lookup(file) ?? "") else { p.dark.push(n); p.log.push("video not readable: $src"); return 0.0 }
+        c.crowded = p.crowded
+        let id = p.paint.raster.add_image(kilat.gfx.Image { w: 1, h: 1, px: [0, 0, 0, 0] })
+        p.paint.images.by_node.insert(n, Pic { id, w: c.w.to_f32(), h: c.h.to_f32() })
+        p.box_old = true; p.pics_old = true
+        c
+    }
+    let (len, solid) = (c.seconds, !c.alpha)
+    if k >= 0 {
+        let r = p.reels.lookup(n) ?? Reel { mark: file_mark(c.path), start: 0.0, fps: 0.0, k: -1, late: false }
+        // Nothing new comes after the end.
+        let to = if len > 0.0 { std.num.min(k, std.num.max(0i64, std.f64.floor((len - start) * fps).to_i64() + 2)) } else { k }
+        if to != r.k || start != r.start || fps != r.fps {
+            r = Reel { mark: r.mark, start, fps, k: to, late: true }
+            if p.paint.images.by_node.lookup(n) is .Some(q) { p.paint.raster.set_later(q.id, r.key(), solid) }
+            p.reels.insert(n, r)
+        }
+    }
+    p.films.insert(n, c)
+    len
+}
+/// How many microseconds the decoders of all videos may need together before the frame at each of these moments can be drawn, when none is running yet.
+/// Only counts videos whose files can be read here, because this must not take long.
+pub fn Page.early(mut p: Page, times: Vec<f64>) -> Vec<f64> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, kilat.js.Vm, kilat.media.Pipe, kilat.gl.Gl } {
+    p.gave = ""
+    p.call("__kilat.reels()", "videos")
+    let v: Vec<f64> = []
+    for x in p.gave.split(" ") { v.push(std.num.parse_f64(x) ?? 0.0) }
+    let out = Vec.filled<f64>(times.len(), 0.0)
+    // For each video its element, when it begins and ends, which second of the file it begins with, and how fast it goes.
+    let i: u64 = 0
+    while i + 5 <= v.len() {
+        let (from, to, begin, rate) = (v[i + 1], v[i + 2], v[i + 3], v[i + 4])
+        let file = p.files.path(p.doc.film_src(v[i].to_u32()))
+        if p.facts.lookup(file) is .None { if kilat.media.head_of(file) is .Some(t) { p.facts.insert(file.clone(), t) } }
+        if p.facts.lookup(file) is .Some(t) { if kilat.media.Clip.open(file, t) is .Some(c) {
+            for k in 0..times.len() { if times[k] > from - 0.0005 && times[k] < to - 0.0005 { out[k] += c.lead(begin + std.f64.max(0.0, times[k] - from) * rate) } }
+        } }
+        i += 5
+    }
+    out
+}
+/// Which picture of a video is shown, and whether it still has to be read from the file. `mark` stands for the file.
+priv struct Reel { mark: u64, start: f64, fps: f64, k: i64, late: bool }
+@overflow(wrap) priv fn Reel.key(r: Reel) -> u64 { mixed_in(mixed_in(mixed_in(r.mark, std.f64.to_bits(r.start)), std.f64.to_bits(r.fps)), r.k.to_u64()) }
+/// A number that changes when a file is another one or was written again.
+priv fn file_mark(path: str) -> u64 needs { std.sys.Fs } {
+    let h: u64 = 19
+    for i in 0..path.len() { h = mixed_in(h, path.byte(i).to_u64()) }
+    if (try std.sys.Fs.stat(path)).ok() is .Some(s) { h = mixed_in(mixed_in(h, s.len), std.num.max(0i64, s.modified.ns).to_u64()) }
+    h
+}
+/// The videos whose picture still has to be read.
+priv fn Page.late(p: Page) -> Vec<u32> { let v: Vec<u32> = []; for n in p.reels.keys() { if p.reels.lookup(n) is .Some(r) { if r.late { v.push(n) } } }; v }
+/// Starts reading a video at the picture it was last asked for.
+priv fn Page.begin(mut p: Page, n: u32) needs { kilat.media.Pipe } {
+    let .Some(r) = p.reels.lookup(n) else { return }
+    if p.films.remove(n) is .Some(c) { c.ready(r.start, r.fps, r.k); p.films.insert(n, c) }
+}
+/// Another video that holds the picture this one is asked for: the same moment of the same file.
+priv fn Page.twin(p: Page, n: u32) -> Option<u32> {
+    let r = p.reels.lookup(n)?
+    for m in p.reels.keys() { if m != n { if p.reels.lookup(m) is .Some(o) { if !o.late && o.key() == r.key() { return .Some(m) } } } }
+    .None
+}
+/// Reads the picture a video was last asked for. Frames that nobody draws need none.
+priv fn Page.fetch(mut p: Page, n: u32) needs { std.tasks.Tasks, kilat.media.Pipe } {
+    let .Some(r) = p.reels.lookup(n) else { return }
+    if !r.late { return }
+    if p.twin(n) is .Some(m) {
+        if p.paint.images.by_node.lookup(n) is .Some(q) { if p.paint.images.by_node.lookup(m) is .Some(o) {
+            p.paint.raster.set_same(q.id, o.id)
+            p.reels.insert(n, Reel { late: false, ..r })
+            return
+        } }
+    }
+    let .Some(c) = p.films.remove(n) else { return }
+    if c.show(r.start, r.fps, r.k) {
+        if p.paint.images.by_node.lookup(n) is .Some(q) {
+            let px = if c.planes { kilat.gfx.from_i420(c.px, c.w, c.h, c.matrix, c.full) } else if c.alpha { let q = Vec.zeroed_u8(c.px.len()); kilat.gfx.premul_row(mut q, 0, c.px, 0, c.px.len() / 4); q } else { c.px.clone() }
+            p.paint.raster.set_film(q.id, kilat.gfx.Image { w: c.w, h: c.h, px }, r.key(), !c.alpha)
+        }
+    }
+    p.films.insert(n, c)
+    p.reels.insert(n, Reel { late: false, ..r })
+}
+priv fn Page.attr_changed(mut p: Page, n: u32, name: str, old: str) {
+    if name == "id" || name == "data-kilat-id" { p.paint.ids.clear() }
+    if name == "data-kilat-off" { p.cascade.turned.push(n); return }
+    let far = p.asked.lookup("[$name") ?? 0
+    if name == "id" { for x in [old.clone(), p.doc.attr(n, "id")] { far = std.num.max(far, p.asked.lookup("#$x") ?? 0) } }
+    if name == "kilat-off" { p.sheet_old = true }
+    if name == "kilat-host" || name == "frameborder" { far = std.num.max(far, 1) }
+    if name == "class" {
+        let now = p.doc.nodes[n.to_u64()].classes.clone()
+        let was: Vec<str> = []
+        for x in old.split_whitespace() { was.push(x.clone()) }
+        for x in now { if !was.contains(x) { far = std.num.max(far, p.asked.lookup(".$x") ?? 0) } }
+        for x in was { if !now.contains(x) { far = std.num.max(far, p.asked.lookup(".$x") ?? 0) } }
+    }
+    p.spread(n, far)
+    if shows_in_control(name) { p.box_old = true }
+    if name == "src" || name == "width" || name == "height" || name == "viewBox" { p.shifts.push(n); p.pics_old = true }
+}
+priv fn Page.ruler(mut p: Page, n: u32) -> Ruler needs { std.sys.Fs, std.sys.Stdio } {
+    // A path outside the page still has a length.
+    if p.doc.nodes[n.to_u64()].tag == "path" { return measure(parse_path(p.doc.attr(n, "d"))) }
+    p.style()
+    let v = if n.to_u64() < p.lay.of.len() { p.layout(); p.svg_map(n).1 } else { View { w: 0.0, h: 0.0, base: kilat.geom.Mat {} } }
+    if shape_path(p.doc, p.cascade, n, v) is .Some(q) { return measure(q) }
+    Ruler { xs: [], ys: [], at: [] }
+}
+priv fn doubles(raw: Vec<u8>) -> Vec<f64> {
+    let v: Vec<f64> = Vec.with_capacity<f64>(raw.len() / 8)
+    let k: u64 = 0
+    while k + 8 <= raw.len() { v.push(f64_at(raw, k)); k += 8 }
+    v
+}
+priv fn f64_at(b: Vec<u8>, k: u64) -> f64 {
+    let v: u64 = 0
+    for i in 0..8u64 { v = v | (b[k + i].to_u64() << (i * 8)) }
+    std.f64.from_bits(v)
+}
+priv fn cut_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..s.len() { if s.byte(i) == 1 { out.push(s[from..i].clone()); from = i + 1 } }
+    out.push(s[from..].clone())
+    out
+}
+priv fn decl_text(l: Vec<Decl>) -> str {
+    let o: str = ""
+    for x in l { if o != "" { o.push(" ") }; o.push("${x.prop}: ${x.value}${if x.important { " !important" } else { "" }};") }
+    o
+}
+/// `margin-top` goes when `margin` is cleared.
+priv fn is_part_of(part: str, whole: str) -> bool { part.len() > whole.len() && part.starts_with(whole) && part.byte(whole.len()) == '-' && (whole == "margin" || whole == "padding" || whole == "border" || whole == "background" || whole == "font" || whole == "inset" || whole == "flex" || whole == "animation" || whole == "transition" || whole == "overflow" || whole == "grid" || whole == "outline" || whole == "mask") }
+
+/// Names a style object answers to. Unknown names must read as undefined, since pages test for them.
+pub fn is_property(s: str) -> bool {
+    if s.starts_with("--") { return true }
+    let head = std.text.find(s, "-") ?? s.len()
+    match s[0..head].clone() {
+        "margin" | "padding" | "border" | "background" | "font" | "text" | "mask" | "grid" | "flex" | "animation" | "transition" | "overflow" | "outline" | "align" | "justify" | "place" | "stroke" | "fill" | "column" | "columns" | "list" | "object" | "offset" | "inset" | "scroll" | "transform" | "perspective" | "container" | "content" | "break" | "clip" => true
+        "" => match s { "-webkit-text-stroke" | "-webkit-text-stroke-width" | "-webkit-text-stroke-color" | "-webkit-text-fill-color" | "-webkit-background-clip" | "-webkit-mask" | "-webkit-mask-image" | "-webkit-mask-size" | "-webkit-mask-position" | "-webkit-mask-repeat" | "-webkit-mask-composite" | "-webkit-line-clamp" | "-webkit-box-orient" | "-webkit-font-smoothing" | "-webkit-backdrop-filter" | "-webkit-clip-path" | "-webkit-filter" | "-webkit-transform" | "-webkit-box-reflect" | "-webkit-user-select" => true, _ => false }
+        _ => match s {
+            "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" | "top" | "right" | "bottom" | "left" | "color" | "opacity" | "display" | "position" | "visibility" | "z-index" | "float" | "clear" | "filter" | "backdrop-filter" | "backface-visibility" | "translate" | "rotate" | "scale" | "zoom"
+            | "box-shadow" | "box-sizing" | "line-height" | "letter-spacing" | "word-spacing" | "word-break" | "word-wrap" | "white-space" | "white-space-collapse" | "vertical-align" | "direction" | "cursor" | "pointer-events" | "will-change" | "mix-blend-mode" | "isolation" | "image-rendering" | "aspect-ratio" | "gap" | "row-gap" | "order" | "all" | "contain" | "resize" | "quotes" | "counter-reset" | "counter-increment" | "counter-set" | "tab-size" | "hyphens" | "writing-mode" | "user-select" | "accent-color" | "caret-color" | "appearance" | "touch-action" | "table-layout" | "caption-side" | "empty-cells" | "orphans" | "widows"
+            | "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" | "d" | "stop-color" | "stop-opacity" | "flood-color" | "flood-opacity" | "lighting-color" | "paint-order" | "vector-effect" | "dominant-baseline" | "alignment-baseline" | "baseline-shift" | "shape-rendering" | "color-interpolation" | "color-interpolation-filters" | "marker" | "marker-start" | "marker-mid" | "marker-end" | "src" | "color-scheme" | "unicode-bidi" | "inline-size" | "block-size" | "corner-shape" => true
+            _ => false
+        }
+    }
+}

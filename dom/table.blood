@@ -1,0 +1,323 @@
+namespace kilat.dom
+
+/// One cell of a table and the rows and columns it covers.
+@derive(Copy)
+priv struct Td { box: u32, r: u64, c: u64, rn: u64, cn: u64 }
+/// The rows of a table in the order they stand, header first and footer last: the row's box, or NONE for loose cells, and the group around it.
+priv struct Grille { rows: Vec<(u32, u32)>, cells: Vec<Td>, cols: u64 }
+
+/// A line of a collapsed border or a column rule, in the space of the box that paints it. `side` tells which way the 3D kinds are lit.
+@derive(Copy)
+pub struct Rimline { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub line: u8, pub color: kilat.gfx.Color, pub side: u8 }
+
+priv fn Layout.grille(l: Layout, s: Vec<Style>, b: u32) -> Grille {
+    let rows: Vec<(u32, u32)> = []
+    let groups: Vec<(u32, u32, bool)> = []
+    let loose = false
+    for want in 0..3u8 {
+        loose = false
+        for k in l.kids(b) {
+            let part = s[l.boxes[k.to_u64()].style.to_u64()].part
+            let turn: u8 = if part == 5 { 0 } else if part == 6 { 2 } else { 1 }
+            if turn != want { loose = false; continue }
+            if part == 1 || part == 5 || part == 6 {
+                loose = false
+                for r in l.kids(k) { if s[l.boxes[r.to_u64()].style.to_u64()].part == 2 { rows.push((r, k)) } }
+            } else if part == 2 { loose = false; rows.push((k, NONE)) }
+            else if !loose { loose = true; rows.push((NONE, k)) }
+        }
+    }
+    let cells: Vec<Td> = []
+    let used: Vec<Vec<bool>> = []
+    let cols: u64 = 0
+    for r in 0..rows.len() {
+        let list: Vec<u32> = []
+        if rows[r].0 != NONE { list = l.kids(rows[r].0) } else {
+            let k = rows[r].1
+            while k != NONE {
+                let part = s[l.boxes[k.to_u64()].style.to_u64()].part
+                if part == 1 || part == 2 || part == 5 || part == 6 { break }
+                if !l.boxes[k.to_u64()].out { list.push(k) }
+                k = l.boxes[k.to_u64()].next
+            }
+        }
+        let c: u64 = 0
+        for k in list {
+            let st = s[l.boxes[k.to_u64()].style.to_u64()]
+            let (rn, cn) = (std.num.min(std.num.max(1, st.over_rows.to_u64()), rows.len() - r), std.num.max(1, st.over_cols.to_u64()))
+            while !free_at(used, r, c, 1, 1) { c += 1 }
+            take_cells(mut used, r, c, rn, cn)
+            cells.push(Td { box: k, r, c, rn, cn })
+            c += cn
+            cols = std.num.max(cols, c)
+        }
+    }
+    Grille { rows, cells, cols }
+}
+
+pub fn Layout.join_borders(mut l: Layout, s: Vec<Style>, b: u32) { let g = l.grille(s, b); l.collapse(s, b, g) }
+/// The borders that win where cells share them: per cell top, right, bottom, left.
+priv fn Layout.collapse(mut l: Layout, s: Vec<Style>, b: u32, g: Grille) {
+    let rows = g.rows.len()
+    let owner: Vec<Vec<u32>> = []
+    for r in 0..rows { owner.push(Vec.filled<u32>(g.cols, NONE)) }
+    for k in 0..g.cells.len() { let x = g.cells[k]; for r in x.r..x.r + x.rn { for c in x.c..x.c + x.cn { if r < rows && c < g.cols { owner[r][c] = k.to_u32() } } } }
+    let tst = s[l.boxes[b.to_u64()].style.to_u64()]
+    let outer: [f32; 4] = [0.0; 4]
+    for x in g.cells {
+        let n = x.box.to_u64()
+        let st = s[l.boxes[n].style.to_u64()]
+        let held: [f32; 4] = [0.0; 4]
+        let rims: Vec<Rimline> = []
+        for side in 0..4u64 {
+            let best = edge_of(st, side)
+            let edge = match side { 0 => x.r == 0, 1 => x.c + x.cn >= g.cols, 2 => x.r + x.rn >= rows, _ => x.c == 0 }
+            if edge {
+                best = stronger(best, edge_of(tst, side))
+                if x.r < rows && g.rows[x.r].0 != NONE { best = stronger(best, edge_of(s[l.boxes[g.rows[x.r].0.to_u64()].style.to_u64()], side)) }
+            } else {
+                let k = match side { 0 => owner[x.r - 1][x.c], 1 => owner[x.r][x.c + x.cn], 2 => owner[x.r + x.rn][x.c], _ => owner[x.r][x.c - 1] }
+                if k != NONE { let o = edge_of(s[l.boxes[g.cells[k.to_u64()].box.to_u64()].style.to_u64()], (side + 2) % 4); best = if side == 1 || side == 2 { stronger(best, o) } else { stronger(o, best) } }
+                // Rows and their groups draw lines across, above and below their cells.
+                if side % 2 == 0 {
+                    let q = if side == 0 { x.r } else { x.r + x.rn - 1 }
+                    let o = if side == 0 { x.r - 1 } else { x.r + x.rn }
+                    if g.rows[q].0 != NONE { best = stronger(best, edge_of(s[l.boxes[g.rows[q].0.to_u64()].style.to_u64()], side)) }
+                    if g.rows[o].0 != NONE { best = stronger(best, edge_of(s[l.boxes[g.rows[o].0.to_u64()].style.to_u64()], (side + 2) % 4)) }
+                }
+            }
+            held[side] = best.w / 2.0
+            if edge { outer[side] = most(outer[side], best.w / 2.0) }
+            rims.push(Rimline { x: 0.0, y: 0.0, w: best.w, h: 0.0, line: best.line, color: best.color, side: side.to_u8() })
+        }
+        l.boxes[n].held = .Some(held)
+        l.boxes[n].rims = rims
+        l.boxes[n].bare = true
+    }
+    l.boxes[b.to_u64()].held = .Some(outer)
+    l.boxes[b.to_u64()].bare = true
+}
+@derive(Copy)
+priv struct Seam { w: f32, line: u8, color: kilat.gfx.Color }
+priv fn edge_of(st: Style, side: u64) -> Seam { if st.line[side] == 0 { Seam { w: 0.0, line: 0, color: st.edge[side] } } else { Seam { w: st.border[side], line: st.line[side], color: solid(st.edge[side], st.inh.color) } } }
+/// The wider border wins, then the kind that stands out more, then the first.
+priv fn stronger(a: Seam, b: Seam) -> Seam {
+    if b.w > a.w { return b }
+    if b.w < a.w || seam_rank(b.line) <= seam_rank(a.line) { a } else { b }
+}
+priv fn seam_rank(line: u8) -> u8 { match line { 4 => 8, 1 => 7, 2 => 6, 3 => 5, 6 => 4, 8 => 3, 5 => 2, 7 => 1, _ => 0 } }
+
+priv fn between(t: Inh) -> (f32, f32) { if t.joined { (0.0, 0.0) } else { (t.space_x, t.space_y) } }
+
+/// The least and the most width each column asks for, and its share of the table in percent.
+priv fn Layout.table_cols(mut l: Layout, s: Vec<Style>, f: Fonts, g: Grille, gap: f32) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<bool>) {
+    let lo = Vec.filled<f32>(g.cols, 0.0)
+    let hi = Vec.filled<f32>(g.cols, 0.0)
+    let share = Vec.filled<f32>(g.cols, 0.0)
+    let set = Vec.filled<bool>(g.cols, false)
+    for round in 0..2u8 {
+        for x in g.cells {
+            if (x.cn == 1) != (round == 0) { continue }
+            let (a, z) = l.intrinsic(s, f, x.box)
+            let st = s[l.boxes[x.box.to_u64()].style.to_u64()]
+            if x.cn == 1 {
+                // A width on a cell is a wish: the content may need more.
+                if st.w.kind == FIXED && st.w.pct == 0.0 { let (p, _) = l.content_width(s, f, x.box); a = most(a, p + wide(l.boxes[x.box.to_u64()])); z = most(z, a); set[x.c] = true }
+                lo[x.c] = most(lo[x.c], a)
+                hi[x.c] = most(hi[x.c], z)
+                if st.w.kind == FIXED && st.w.pct > 0.0 { share[x.c] = most(share[x.c], st.w.pct) }
+                continue
+            }
+            let (have, top) = (gap * (x.cn - 1).to_f32(), gap * (x.cn - 1).to_f32())
+            for c in x.c..x.c + x.cn { have += lo[c]; top += hi[c] }
+            let old = top - gap * (x.cn - 1).to_f32()
+            for c in x.c..x.c + x.cn {
+                let part = if old > 0.0 { hi[c] / old } else { 1.0 / x.cn.to_f32() }
+                if a > have { lo[c] += (a - have) * part }
+                if z > top { hi[c] += (z - top) * part }
+            }
+        }
+    }
+    for c in 0..g.cols { hi[c] = most(hi[c], lo[c]) }
+    (lo, hi, share, set)
+}
+/// Width of the whole table: the least and the most, without its own edges.
+pub fn Layout.table_width(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32) -> (f32, f32) {
+    let g = l.grille(s, b)
+    let t = s[l.boxes[b.to_u64()].style.to_u64()].inh.clone()
+    if t.joined { l.collapse(s, b, g); l.edge(s, b, OPEN) }
+    let (gap, _) = between(t)
+    let (lo, hi, _, _) = l.table_cols(s, f, g, gap)
+    let (a, z) = (gap * (g.cols + 1).to_f32(), gap * (g.cols + 1).to_f32())
+    for c in 0..g.cols { a += lo[c]; z += hi[c] }
+    (a, z)
+}
+priv fn share_out(lo: Vec<f32>, hi: Vec<f32>, share: Vec<f32>, set: Vec<bool>, room: f32) -> Vec<f32> {
+    let n = lo.len()
+    let out = lo.clone()
+    let want = hi.clone()
+    for c in 0..n { if share[c] > 0.0 { want[c] = most(lo[c], room * share[c] / 100.0) } }
+    let (least_sum, most_sum) = (0.0f32, 0.0f32)
+    for c in 0..n { least_sum += lo[c]; most_sum += want[c] }
+    if room <= least_sum { return out }
+    if room < most_sum {
+        for c in 0..n { out[c] = lo[c] + (want[c] - lo[c]) * (room - least_sum) / (most_sum - least_sum) }
+        return out
+    }
+    // What is left goes to the columns without a width, by the size of their content.
+    let free: f32 = 0.0
+    for c in 0..n { if !set[c] && share[c] == 0.0 { free += want[c] } }
+    for c in 0..n {
+        let takes = if free > 0.0 { !set[c] && share[c] == 0.0 } else { true }
+        let all = if free > 0.0 { free } else { most_sum }
+        out[c] = want[c] + (if takes { if all > 0.0 { (room - most_sum) * want[c] / all } else { (room - most_sum) / n.to_f32() } } else { 0.0 })
+    }
+    out
+}
+
+pub fn Layout.table(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32, w: f32, h: f32) -> f32 {
+    let i = b.to_u64()
+    let st = s[l.boxes[i].style.to_u64()]
+    let g = l.grille(s, b)
+    let rows = g.rows.len()
+    if rows == 0 || g.cols == 0 { return if is_open(h) { 0.0 } else { h } }
+    let (gx, gy) = between(st.inh)
+    let (left, top) = (edges(l.boxes[i], 3), edges(l.boxes[i], 0))
+    let room = w - gx * (g.cols + 1).to_f32()
+    let widths: Vec<f32> = []
+    if st.even && !st.w.is_auto() {
+        // `table-layout: fixed`: the first row says it all.
+        let given = Vec.filled<f32>(g.cols, OPEN)
+        for x in g.cells {
+            if x.r > 0 { continue }
+            let cst = s[l.boxes[x.box.to_u64()].style.to_u64()]
+            l.edge(s, x.box, w)
+            let v = size_of(cst.w, w, wide(l.boxes[x.box.to_u64()]), cst.border_box)
+            if !is_open(v) { for c in x.c..x.c + x.cn { given[c] = (v - gx * (x.cn - 1).to_f32()) / x.cn.to_f32() } }
+        }
+        let (rest, n) = (room, 0.0f32)
+        for v in given { if is_open(v) { n += 1.0 } else { rest -= v } }
+        for v in given { widths.push(if is_open(v) { most(0.0, rest / n) } else if n == 0.0 && rest > 0.0 { v + rest * v / (room - rest) } else { v }) }
+    } else {
+        let (lo, hi, share, set) = l.table_cols(s, f, g, gx)
+        widths = share_out(lo, hi, share, set, room)
+    }
+    // Columns keep their fractions, as layout units.
+    let xs: Vec<f32> = []
+    let pen = gx
+    let real = gx
+    for c in 0..g.cols { xs.push(pen); real += widths[c] + gx; let next = lu(real); widths[c] = next - gx - pen; pen = next }
+    let tall_by = Vec.filled<f32>(rows, 0.0)
+    for r in 0..rows { if g.rows[r].0 != NONE { let rst = s[l.boxes[g.rows[r].0.to_u64()].style.to_u64()]; if rst.h.kind == FIXED && rst.h.pct == 0.0 { tall_by[r] = rst.h.px } } }
+    let bases = Vec.filled<f32>(rows, 0.0)
+    for round in 0..2u8 {
+        for x in g.cells {
+            let n = x.box.to_u64()
+            let span = xs[x.c + x.cn - 1] + widths[x.c + x.cn - 1] - xs[x.c]
+            let cst = s[l.boxes[n].style.to_u64()]
+            if round == 0 {
+                l.put(s, f, x.box, span, OPEN, span, OPEN)
+                l.boxes[n].asks = l.boxes[n].h
+                if cst.valign == 0 && x.rn == 1 && !is_open(l.boxes[n].base) { bases[x.r] = most(bases[x.r], l.boxes[n].base) }
+                continue
+            }
+            let need = l.boxes[n].asks
+            if cst.valign == 0 && x.rn == 1 && !is_open(l.boxes[n].base) { need += bases[x.r] - l.boxes[n].base }
+            if x.rn == 1 { tall_by[x.r] = most(tall_by[x.r], need) }
+        }
+    }
+    for x in g.cells {
+        if x.rn == 1 { continue }
+        let have = gy * (x.rn - 1).to_f32()
+        for r in x.r..x.r + x.rn { have += tall_by[r] }
+        let need = l.boxes[x.box.to_u64()].asks
+        if need > have { let old = have - gy * (x.rn - 1).to_f32(); for r in x.r..x.r + x.rn { tall_by[r] += if old > 0.0 { (need - have) * tall_by[r] / old } else { (need - have) / x.rn.to_f32() } } }
+    }
+    let sum = gy * (rows + 1).to_f32()
+    for v in tall_by { sum += v }
+    if !is_open(h) && h > sum { let old = sum - gy * (rows + 1).to_f32(); for r in 0..rows { tall_by[r] += if old > 0.0 { (h - sum) * tall_by[r] / old } else { (h - sum) / rows.to_f32() } }; sum = h }
+    let ys: Vec<f32> = []
+    let y = gy
+    for r in 0..rows { ys.push(y); y += tall_by[r] + gy }
+    let full = pen - gx - xs[0]
+    // Rows and groups are boxes of their own, with the cells inside them.
+    for r in 0..rows {
+        let (row, group) = g.rows[r]
+        if row == NONE { continue }
+        let q = row.to_u64()
+        let gy0: f32 = 0.0
+        let gx0: f32 = 0.0
+        if group != NONE {
+            let p = group.to_u64()
+            let (a, z) = (r, r)
+            while a > 0 && g.rows[a - 1].1 == group && g.rows[a - 1].0 != NONE { a -= 1 }
+            while z + 1 < rows && g.rows[z + 1].1 == group && g.rows[z + 1].0 != NONE { z += 1 }
+            l.boxes[p].x = left + gx; l.boxes[p].y = top + ys[a]; l.boxes[p].w = full; l.boxes[p].h = ys[z] + tall_by[z] - ys[a]
+            l.boxes[p].margin = [0.0; 4]; l.boxes[p].border = [0.0; 4]; l.boxes[p].padding = [0.0; 4]; l.boxes[p].bare = true
+            gx0 = l.boxes[p].x; gy0 = l.boxes[p].y
+        }
+        l.boxes[q].x = left + gx - gx0; l.boxes[q].y = top + ys[r] - gy0; l.boxes[q].w = full; l.boxes[q].h = tall_by[r]
+        l.boxes[q].margin = [0.0; 4]; l.boxes[q].border = [0.0; 4]; l.boxes[q].padding = [0.0; 4]; l.boxes[q].bare = true
+    }
+    for x in g.cells {
+        let n = x.box.to_u64()
+        let cst = s[l.boxes[n].style.to_u64()]
+        let cw = xs[x.c + x.cn - 1] + widths[x.c + x.cn - 1] - xs[x.c]
+        let ch = ys[x.r + x.rn - 1] + tall_by[x.r + x.rn - 1] - ys[x.r]
+        let used = if cst.h.kind == FIXED && l.boxes[n].full_h > 0.0 { l.boxes[n].full_h } else { l.boxes[n].asks }
+        let base = l.boxes[n].base
+        if cst.h.pct == 0.0 && l.boxes[n].h != ch { l.boxes[n].h = ch }
+        let free = ch - used
+        let down = match cst.valign { 4 => lu(free / 2.0), 3 => free, 2 => 0.0, _ => if x.rn == 1 && !is_open(base) { bases[x.r] - base } else { 0.0 } }
+        if down > 0.0 { l.push_inside(x.box, 0.0, down) }
+        let (row, _) = g.rows[x.r]
+        let (rx, ry) = if row == NONE { (0.0f32, 0.0f32) } else {
+            let up = l.boxes[row.to_u64()].parent
+            if up == b { (l.boxes[row.to_u64()].x, l.boxes[row.to_u64()].y) } else { (l.boxes[row.to_u64()].x + l.boxes[up.to_u64()].x, l.boxes[row.to_u64()].y + l.boxes[up.to_u64()].y) }
+        }
+        let mx = if st.inh.rtl { w - xs[x.c] - cw } else { xs[x.c] }
+        l.boxes[n].x = left + mx - rx
+        l.boxes[n].y = top + ys[x.r] - ry
+        l.boxes[n].done = false
+        if st.inh.joined && l.boxes[n].rims.len() == 4 {
+            // Each line is centred on the edge the cells share and reaches over the corners.
+            let (bw, bh) = (cw, ch)
+            let t = l.boxes[n].rims.clone()
+            let half: [f32; 4] = [t[0].w / 2.0, t[1].w / 2.0, t[2].w / 2.0, t[3].w / 2.0]
+            let (more_x, more_y) = (t[1].w / 2.0, t[2].w / 2.0)
+            for k in 0..4u64 {
+                let v = t[k].w
+                if k % 2 == 0 { t[k] = Rimline { x: -half[3], y: (if k == 0 { 0.0 } else { bh }) - half[k], w: bw + half[3] + more_x, h: v, ..t[k] } }
+                else { t[k] = Rimline { x: (if k == 3 { 0.0 } else { bw }) - half[k], y: -half[0], w: v, h: bh + half[0] + more_y, ..t[k] } }
+            }
+            l.boxes[n].rims = t
+        }
+    }
+    if g.cells.len() > 0 {
+        l.boxes[i].base = top + ys[0] + bases[0]
+        l.boxes[i].last_base = l.boxes[i].base
+    }
+    sum
+}
+
+/// Moves the content of a box, its lines and all that stands in it, without the box itself.
+pub fn Layout.push_inside(mut l: Layout, b: u32, dx: f32, dy: f32) {
+    let i = b.to_u64()
+    for k in 0..l.boxes[i].lines.len() { l.boxes[i].lines[k].y += dy; l.boxes[i].lines[k].base += dy }
+    for k in 0..l.boxes[i].frags.len() { l.boxes[i].frags[k].x += dx; l.boxes[i].frags[k].y += dy; l.boxes[i].frags[k].base += dy }
+    if !is_open(l.boxes[i].base) { l.boxes[i].base += dy }
+    if !is_open(l.boxes[i].last_base) { l.boxes[i].last_base += dy }
+    l.push_kids(b, dx, dy)
+}
+priv fn Layout.push_kids(mut l: Layout, b: u32, dx: f32, dy: f32) {
+    let k = l.boxes[b.to_u64()].first
+    while k != NONE {
+        let n = k.to_u64()
+        l.boxes[n].x += dx
+        l.boxes[n].y += dy
+        l.boxes[n].sx += dx
+        l.boxes[n].sy += dy
+        if l.boxes[n].kind == .Inline { l.push_kids(k, dx, dy) }
+        k = l.boxes[n].next
+    }
+}

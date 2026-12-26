@@ -1,0 +1,2 @@
+/// Writes H.264 (Constrained Baseline, CAVLC) and MP4 files, without any other program.
+Package { name: "kilat.h264", caps: [] }

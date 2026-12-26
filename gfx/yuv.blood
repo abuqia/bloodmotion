@@ -1,0 +1,287 @@
+/// RGBA to BT.709 limited range I420.
+namespace kilat.gfx
+
+/// Rows per task.
+priv const ROWS: u64 = 64
+
+/// The planes of an opaque frame, one after the other. Both sides must be even.
+pub fn to_i420(rgba: [u8], w: u32, h: u32, mut out: Vec<u8>) needs { std.tasks.Tasks } {
+    let wide = w.to_u64()
+    let all = wide * h.to_u64()
+    if out.len() != all * 3 / 2 {
+        out.clear()
+        out.resize_u8(all * 3 / 2, 0)
+    }
+    let to = out.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut to[0..all], wide * ROWS, |i: u64, mut d: [u8]| -> () {
+        for y in 0..d.len() / wide { luma(rgba, (i * ROWS + y) * wide * 4, mut d, y * wide, wide) }
+    })
+    let half = wide / 2
+    let plane = half * (h.to_u64() / 2)
+    // One slab per chunk of rows of the U plane, then the V plane, so that no task crosses from one into the other.
+    chroma_plane(rgba, wide, CB, mut to[all..all + plane])
+    chroma_plane(rgba, wide, CR, mut to[all + plane..all + plane * 2])
+}
+/// The same, but only for the tiles that are not in `kept`. The others are in `out` already.
+pub fn to_i420_new(rgba: [u8], w: u32, h: u32, kept: [bool], mut out: Vec<u8>) needs { std.tasks.Tasks } {
+    let (wide, all) = (w.to_u64(), w.to_u64() * h.to_u64())
+    let across = tiles(wide, TILE)
+    if out.len() != all * 3 / 2 || kept.len() != across * tiles(h.to_u64(), BAND) { to_i420(rgba, w, h, mut out); return }
+    let todo = stretches(wide, kept)
+    let half = wide / 2
+    let plane = all / 4
+    let to = out.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut to[0..all], wide * ROWS, |j: u64, mut d: [u8]| -> () {
+        for t in todo { if t.0 == j { for y in 0..d.len() / wide { luma(rgba, ((j * ROWS + y) * wide + t.1) * 4, mut d, y * wide + t.1, t.2 - t.1) } } }
+    })
+    for k in 0..2u64 {
+        let weights = if k == 0 { CB } else { CR }
+        std.tasks.par_for_chunks_mut(mut to[all + plane * k..all + plane * (k + 1)], half * (ROWS / 2), |j: u64, mut d: [u8]| -> () {
+            for t in todo { if t.0 == j { for y in 0..d.len() / half { chroma(rgba, ((j * ROWS + y * 2) * wide + t.1) * 4, wide * 4, weights, mut d, y * half + t.1 / 2, (t.2 - t.1) / 2) } } }
+        })
+    }
+}
+/// For each row of tiles the stretches that are not kept: the row, and where they begin and end across.
+fn stretches(wide: u64, kept: [bool]) -> Vec<(u64, u64, u64)> {
+    let todo: Vec<(u64, u64, u64)> = []
+    let across = tiles(wide, TILE)
+    for j in 0..kept.len() / across {
+        let i: u64 = 0
+        while i < across {
+            if kept[j * across + i] { i += 1; continue }
+            let from = i
+            while i < across && !kept[j * across + i] { i += 1 }
+            todo.push((j, from * TILE.to_u64(), std.num.min(wide, i * TILE.to_u64())))
+        }
+    }
+    todo
+}
+/// Where the rows of those stretches are in the planes, one after the other, and how long they are.
+fn rows_of(w: u32, h: u32, kept: [bool]) -> Vec<(u64, u64)> {
+    let (wide, high) = (w.to_u64(), h.to_u64())
+    let v: Vec<(u64, u64)> = []
+    for t in stretches(wide, kept) {
+        for y in t.0 * ROWS..std.num.min(high, (t.0 + 1) * ROWS) { v.push((y * wide + t.1, t.2 - t.1)) }
+        for k in 0..2u64 { for y in t.0 * ROWS / 2..std.num.min(high, (t.0 + 1) * ROWS) / 2 { v.push((wide * high + (k * (high / 2) + y) * (wide / 2) + t.1 / 2, (t.2 - t.1) / 2)) } }
+    }
+    v
+}
+/// Adds the tiles that are not kept to `out`, for a process that knows which ones they are.
+pub fn put_new(planes: [u8], w: u32, h: u32, kept: [bool], mut out: Vec<u8>) {
+    let rows = rows_of(w, h, kept)
+    let at = out.len()
+    let n = at
+    for r in rows { n += r.1 }
+    out.resize_u8(n, 0)
+    let to = out.view_of_mut()
+    for r in rows { let _ = std.slice.copy_bytes(mut to[at..at + r.1], planes[r.0..r.0 + r.1]); at += r.1 }
+}
+/// Puts them back where they belong and gives how many bytes that took. The other tiles stay as they are.
+pub fn take_new(from: [u8], w: u32, h: u32, kept: [bool], mut planes: Vec<u8>) -> u64 {
+    let size = w.to_u64() * h.to_u64() * 3 / 2
+    if planes.len() != size { planes.clear(); planes.resize_u8(size, 0) }
+    let to = planes.view_of_mut()
+    let at: u64 = 0
+    for r in rows_of(w, h, kept) { let _ = std.slice.copy_bytes(mut to[r.0..r.0 + r.1], from[at..at + r.1]); at += r.1 }
+    at
+}
+test "planes of the tiles that changed" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (w, h) = (300u32, 150u32)
+        let a: Vec<u8> = []
+        for i in 0..w.to_u64() * h.to_u64() { let v = i * 2654435761; a.push((v >> 9 & 255).to_u8()); a.push((v >> 15 & 255).to_u8()); a.push((v >> 21 & 255).to_u8()); a.push(255) }
+        let b = a.clone()
+        let kept: Vec<bool> = Vec.filled<bool>(9, true)
+        for (x, y) in [(5u64, 3u64), (299, 149), (130, 70)] { b[(y * 300 + x) * 4] = 255 - b[(y * 300 + x) * 4]; kept[y / 64 * 3 + x / 128] = false }
+        let (some, whole): (Vec<u8>, Vec<u8>) = ([], [])
+        to_i420(a, w, h, mut some)
+        to_i420_new(b, w, h, kept, mut some)
+        to_i420(b, w, h, mut whole)
+        assert some == whole
+        let (sent, there): (Vec<u8>, Vec<u8>) = ([], [])
+        to_i420(a, w, h, mut there)
+        put_new(whole, w, h, kept, mut sent)
+        assert take_new(sent, w, h, kept, mut there) == sent.len() && there == whole
+    }
+}
+/// The same pixels with the color no longer multiplied by the alpha, for files that keep an alpha channel.
+pub fn to_straight(rgba: [u8], mut out: Vec<u8>) needs { std.tasks.Tasks } {
+    if out.len() != rgba.len() {
+        out.clear()
+        out.resize_u8(rgba.len(), 0)
+    }
+    let to = out.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut to, 1048576, |k: u64, mut d: [u8]| -> () {
+        let at = k * 1048576
+        let _ = std.slice.copy_bytes(mut d, rgba[at..at + d.len()])
+        let i: u64 = 0
+        while i + 3 < d.len() {
+            let a = d[i + 3].to_u32()
+            if a > 0 && a < 255 { for c in 0..3u64 { d[i + c] = std.num.min(255u32, (d[i + c].to_u32() * 255 + a / 2) / a).to_u8() } }
+            i += 4
+        }
+    })
+}
+test "straight colors" {
+    provide { std.tasks.PoolTasks } {
+        let out: Vec<u8> = []
+        to_straight([64u8, 32u8, 0u8, 128u8, 9u8, 8u8, 7u8, 255u8, 0u8, 0u8, 0u8, 0u8], mut out)
+        assert out == [128u8, 64u8, 0u8, 128u8, 9u8, 8u8, 7u8, 255u8, 0u8, 0u8, 0u8, 0u8]
+    }
+}
+fn chroma_plane(rgba: [u8], wide: u64, k: Weights, mut to: [u8]) needs { std.tasks.Tasks } {
+    let half = wide / 2
+    std.tasks.par_for_chunks_mut(mut to, half * ROWS, |i: u64, mut d: [u8]| -> () {
+        for y in 0..d.len() / half { chroma(rgba, (i * ROWS + y) * 2 * wide * 4, wide * 4, k, mut d, y * half, half) }
+    })
+}
+
+/// How much of red, green and blue goes into a chroma plane, out of 256. Negative weights wrap.
+@derive(Copy)
+struct Weights { rb: u32, g: u32 }
+priv const CB: Weights = Weights { rb: 0x0070ffe6, g: 0xffaa }
+priv const CR: Weights = Weights { rb: 0xfff60070, g: 0xff9a }
+
+/// Red x weight + green x weight + blue x weight + bias, 16 bits, in the low half of each lane.
+@inline(always) @overflow(wrap) fn weigh(p: Px, k: Weights, bias: u32) -> simd<u32, 8> {
+    let t = as32(p.rb * as16(w32(k.rb)))
+    let g = as32(p.ag * as16(w32(k.g)))
+    (t + (t >> w32(16)) + g + w32(bias)) & w32(0xffff)
+}
+priv const LUMA: Weights = Weights { rb: 0x0010002f, g: 157 }
+
+@overflow(wrap) fn luma(s: [u8], at: u64, mut d: [u8], to: u64, n: u64) {
+    let i: u64 = 0
+    while i + 8 <= n {
+        bytes8(weigh(px_load(s, at + i * 4), LUMA, 4224) >> w32(8), mut d, to + i)
+        i += 8
+    }
+    while i < n {
+        let p = at + i * 4
+        d[to + i] = ((s[p].to_u32() * 47 + s[p + 1].to_u32() * 157 + s[p + 2].to_u32() * 16 + 4224) >> 8).to_u8()
+        i += 1
+    }
+}
+/// One row of a chroma plane from two rows of pixels.
+@overflow(wrap) fn chroma(s: [u8], at: u64, stride: u64, k: Weights, mut d: [u8], to: u64, n: u64) {
+    let i: u64 = 0
+    while i + 8 <= n {
+        bytes8(weigh(quarter(s, at + i * 8, stride), k, 32896) >> w32(8), mut d, to + i)
+        i += 8
+    }
+    if i < n {
+        let t: [u8; 128] = [0; 128]
+        let left = (n - i) * 8
+        let _ = std.slice.copy_bytes(mut t[0..left], s[at + i * 8..at + i * 8 + left])
+        let _ = std.slice.copy_bytes(mut t[64..64 + left], s[at + stride + i * 8..at + stride + i * 8 + left])
+        let o: [u8; 8] = [0; 8]
+        bytes8(weigh(quarter(t, 0, 64), k, 32896) >> w32(8), mut o, 0)
+        for j in 0..n - i { d[to + i + j] = o[j] }
+    }
+}
+/// The rounded average of 2 by 2 pixels, eight times.
+@inline(always) @overflow(wrap) fn quarter(s: [u8], at: u64, stride: u64) -> Px {
+    let a = px_load(s, at)
+    let b = px_load(s, at + 32)
+    let c = px_load(s, at + stride)
+    let d = px_load(s, at + stride + 32)
+    let two = w16(2)
+    Px { rb: (pairs(as32(a.rb + c.rb), as32(b.rb + d.rb)) + two) >> two, ag: (pairs(as32(a.ag + c.ag), as32(b.ag + d.ag)) + two) >> two }
+}
+
+/// How the planes of a video become colors, in whole numbers as the vector code of ffmpeg counts.
+@derive(Copy)
+struct Shades { y: i16, vr: i16, ub: i16, ug: i16, vg: i16, black: i16 }
+priv fn sixteenth(v: i64) -> i16 { std.num.max(-32767i64, std.num.min(32767i64, (v * 8192 + 32768) >> 16)).to_i16() }
+fn Shades.of(matrix: str, full: bool) -> Shades {
+    let (r, b, gu, gv): (i64, i64, i64, i64) = match matrix {
+        "bt709" => (117489, 138438, 13975, 34925)
+        "fcc" => (104448, 132798, 24759, 53109)
+        "smpte240m" => (117579, 136230, 16907, 35559)
+        "bt2020nc" => (110013, 140363, 12277, 42626)
+        "bt2020c" => (110013, 140363, 12277, 42626)
+        _ => (104597, 132201, 25675, 53279)
+    }
+    if full { return Shades { y: sixteenth(65536), vr: sixteenth(r * 224 / 255), ub: sixteenth(b * 224 / 255), ug: sixteenth(-(gu * 224 / 255)), vg: sixteenth(-(gv * 224 / 255)), black: 0 } }
+    Shades { y: sixteenth(65536 * 255 / 219), vr: sixteenth(r), ub: sixteenth(b), ug: sixteenth(-gu), vg: sixteenth(-gv), black: 128 }
+}
+@inline(always) fn as_i16(v: simd<u32, 8>) -> simd<i16, 16> { let t: [u8; 32] = [0; 32]; std.simd.u32x8.store(v, mut t, 0); std.simd.i16x16.load(t, 0) }
+@inline(always) fn as_u32(v: simd<i32, 8>) -> simd<u32, 8> { let t: [u8; 32] = [0; 32]; std.simd.i32x8.store(v, mut t, 0); std.simd.u32x8.load(t, 0) }
+/// A factor for the lower number of each two, and for the upper one.
+@inline(always) fn lower(k: i16) -> simd<i16, 16> { std.simd.i16x16.from_array([k, 0, k, 0, k, 0, k, 0, k, 0, k, 0, k, 0, k, 0]) }
+@inline(always) fn upper(k: i16) -> simd<i16, 16> { std.simd.i16x16.from_array([0, k, 0, k, 0, k, 0, k, 0, k, 0, k, 0, k, 0, k]) }
+@inline(always) @overflow(wrap) fn share16(v: simd<i16, 16>, k: simd<i16, 16>) -> simd<i32, 8> { std.simd.i16x16.madd(v, k) >> i8x(16) }
+@inline(always) fn to_byte8(v: simd<i32, 8>) -> simd<u32, 8> { as_u32(std.simd.i32x8.max(i8x(0), std.simd.i32x8.min(i8x(255), v))) }
+@inline(always) @overflow(wrap) fn shaded(y: simd<i32, 8>, r: simd<i32, 8>, g: simd<i32, 8>, b: simd<i32, 8>) -> simd<u32, 8> { to_byte8(y + r) | (to_byte8(y + g) << w32(8)) | (to_byte8(y + b) << w32(16)) | w32(0xff000000) }
+
+/// The pixels of a picture of a video. `s` holds the brightness of every pixel, then the two color planes of half the size.
+pub fn from_i420(s: [u8], w: u32, h: u32, matrix: str, full: bool) -> Vec<u8> needs { std.tasks.Tasks } {
+    let (wide, high) = (w.to_u64(), h.to_u64())
+    let out: Vec<u8> = Vec.zeroed_u8(wide * high * 4)
+    let k = Shades.of(matrix, full)
+    let to = out.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut to, wide * 4 * ROWS, |i: u64, mut o: [u8]| -> () {
+        for j in 0..o.len() / (wide * 4) {
+            let y = i * ROWS + j
+            shade_line(s, y * wide, wide * high + y / 2 * (wide / 2), wide * high * 5 / 4 + y / 2 * (wide / 2), k, mut o, j * wide * 4, wide)
+        }
+    })
+    out
+}
+@overflow(wrap) fn shade_line(s: [u8], y: u64, u: u64, v: u64, k: Shades, mut o: [u8], to: u64, n: u64) {
+    let (low, high, vr, ub, ug, vg) = (lower(k.y), upper(k.y), lower(k.vr), lower(k.ub), lower(k.ug), lower(k.vg))
+    let i: u64 = 0
+    while i + 16 <= n {
+        let cu = as_i16((load2(s, u + i / 2, 4) << w32(3)) - w32(1024))
+        let cv = as_i16((load2(s, v + i / 2, 4) << w32(3)) - w32(1024))
+        let (r, g, b) = (share16(cv, vr), share16(cu, ug) + share16(cv, vg), share16(cu, ub))
+        let light = std.simd.i16x16.widen_u8(std.simd.u8x16.load(s, y + i)) * std.simd.i16x16.splat(8) - std.simd.i16x16.splat(k.black)
+        let a = std.simd.u32x8.to_array(shaded(share16(light, low), r, g, b))
+        let c = std.simd.u32x8.to_array(shaded(share16(light, high), r, g, b))
+        std.simd.u32x8.store(std.simd.u32x8.from_array([a[0], c[0], a[1], c[1], a[2], c[2], a[3], c[3]]), mut o, to + i * 4)
+        std.simd.u32x8.store(std.simd.u32x8.from_array([a[4], c[4], a[5], c[5], a[6], c[6], a[7], c[7]]), mut o, to + i * 4 + 32)
+        i += 16
+    }
+    while i < n {
+        let light = (s[y + i].to_i32() * 8 - k.black.to_i32()) * k.y.to_i32() >> 16
+        let (cu, cv) = (s[u + i / 2].to_i32() * 8 - 1024, s[v + i / 2].to_i32() * 8 - 1024)
+        let c = [light + (cv * k.vr.to_i32() >> 16), light + (cu * k.ug.to_i32() >> 16) + (cv * k.vg.to_i32() >> 16), light + (cu * k.ub.to_i32() >> 16)]
+        for j in 0..3u64 { o[to + i * 4 + j] = std.num.max(0, std.num.min(255, c[j])).to_u8() }
+        o[to + i * 4 + 3] = 255
+        i += 1
+    }
+}
+test "colors of a video, as ffmpeg gives them" {
+    // From ffmpeg 6.1 with `scale=W:H,format=rgb24` for these planes.
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let k = Shades.of("bt709", false)
+        assert k.y == 9539 && k.vr == 14686 && k.ub == 17305 && k.vg == -4366 && k.ug == -1747
+        let f = Shades.of("bt709", true)
+        assert f.y == 8192 && f.vr == 12901 && f.ub == 15201 && f.vg == -3835 && f.ug == -1534
+        // The long way and the end of a row agree.
+        let s: Vec<u8> = []
+        for i in 0u64..276 { s.push((i * 73 % 256).to_u8()) }
+        for m in ["bt709", "smpte170m", "bt2020nc"] {
+            let all = from_i420(s, 46, 4, m, false)
+            let one: Vec<u8> = Vec.zeroed_u8(46 * 4)
+            for y in 0..4u64 {
+                let o = one.view_of_mut()
+                for x in 0..46u64 { shade_line(s, y * 46 + x, 46 * 4 + y / 2 * 23 + x / 2, 46 * 5 + y / 2 * 23 + x / 2, Shades.of(m, false), mut o, x * 4, 1) }
+                assert all[y * 46 * 4..(y + 1) * 46 * 4] == one[0..46 * 4]
+            }
+        }
+    }
+}
+
+test "white, black and pure red land on the limited range" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let px: Vec<u8> = []
+        for i in 0..4 { for v in [255u8, 255, 255, 255, 0, 0, 0, 255] { px.push(v) } }
+        for i in 0..4 { for v in [255u8, 0, 0, 255, 255, 0, 0, 255] { px.push(v) } }
+        let out: Vec<u8> = []
+        to_i420(px, 4, 4, mut out)
+        assert out.len() == 24
+        assert out[0] == 235 && out[1] == 16 && out[8] == 63
+        assert out[16] == 128 && out[18] == 102 && out[20] == 128 && out[22] == 240
+    }
+}

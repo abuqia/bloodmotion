@@ -1,0 +1,10 @@
+<!doctype html><!-- at 0.5 --><!-- css -->
+<!-- an easing out of a variable inside keyframes, on boxes with different easings of their own -->
+<html><head><style>:root{--out:cubic-bezier(.1,.9,.2,1)}
+@keyframes a{from{transform:none;animation-timing-function:var(--out)}to{transform:translateX(300px)}}
+@keyframes b{from{transform:none;animation-timing-function:nonsense}to{transform:translateX(300px)}}
+@keyframes c{from{transform:none}to{transform:translateX(300px)}}
+@keyframes d{0%,10%{transform:none;animation-timing-function:var(--out)}60%{transform:translateX(300px);animation-timing-function:ease-in}100%{transform:none}}
+i{position:absolute;left:40px;width:40px;height:36px;background:#b3372c}</style></head><body style="margin:0"><div data-composition-id="main" data-width="640" data-height="360" data-duration="2" style="position:relative;width:640px;height:360px;background:#f6f1e4;color:#2f6f4f">
+<i style="top:10px;animation:a 2s infinite"></i><i style="top:60px;animation:a 2s ease-in infinite"></i><i style="top:110px;animation:b 2s ease-in infinite"></i><i style="top:160px;animation:c 2s infinite"></i><i style="top:210px;animation:d 2s infinite"></i><i style="top:260px;animation:d 2s linear infinite"></i><i style="top:310px;animation:a 2s steps(3) infinite"></i>
+</div></body></html>

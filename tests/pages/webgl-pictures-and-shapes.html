@@ -1,0 +1,56 @@
+<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0}#main{position:relative;width:640px;height:480px;overflow:hidden;background:repeating-linear-gradient(45deg,#dfe6ee 0 12px,#f6f8fa 12px 24px)}canvas{position:absolute}</style></head>
+<body><!-- at 0.5 --><div id="main" data-composition-id="main" data-start="0" data-duration="2" data-width="640" data-height="480"></div>
+<script>
+// Antialiased canvases where pictures that cover everything take turns with shapes that have edges inside a pixel. An engine may keep one sample per pixel until the first such edge.
+const VS = `#version 300 es
+in vec2 at; uniform mat3 m; uniform float z; out vec2 u; void main() { u = at * .5 + .5; gl_Position = vec4((m * vec3(at, 1.)).xy, z, 1.); }`;
+const FS = `#version 300 es
+precision highp float; in vec2 u; uniform vec4 c; uniform int kind; uniform sampler2D t; out vec4 o;
+void main() { vec4 q = kind == 1 ? vec4(u.x, .5 + .4 * sin(u.x * 25. + u.y * 9.), u.y, 1.) : kind == 2 ? texture(t, u) : vec4(1.); o = q * c; o.rgb *= c.a; }`;
+let n = 0;
+function cell(draw, options = {}) {
+  const e = document.createElement('canvas'), i = n++; e.width = 160; e.height = 120; e.style.cssText = `left:${i % 4 * 160}px;top:${(i >> 2) * 120}px`; document.getElementById('main').append(e);
+  const g = e.getContext('webgl2', { antialias: true, preserveDrawingBuffer: true, ...options }), p = g.createProgram();
+  for (const [k, s] of [[g.VERTEX_SHADER, VS], [g.FRAGMENT_SHADER, FS]]) { const x = g.createShader(k); g.shaderSource(x, s); g.compileShader(x); g.attachShader(p, x); }
+  g.bindAttribLocation(p, 0, 'at'); g.linkProgram(p); g.useProgram(p);
+  const U = k => g.getUniformLocation(p, k), put = (kind, points, c, m, z) => {
+    g.bindBuffer(g.ARRAY_BUFFER, g.createBuffer()); g.bufferData(g.ARRAY_BUFFER, new Float32Array(points), g.STATIC_DRAW); g.enableVertexAttribArray(0); g.vertexAttribPointer(0, 2, g.FLOAT, false, 0, 0);
+    g.uniform1i(U('kind'), kind); g.uniform4fv(U('c'), c); g.uniformMatrix3fv(U('m'), false, m); g.uniform1f(U('z'), z); g.drawArrays(points.length === 8 ? g.TRIANGLE_STRIP : g.TRIANGLES, 0, points.length / 2);
+  };
+  const flat = [1, 0, 0, 0, 1, 0, 0, 0, 1], turned = (a, x, y, s) => [Math.cos(a) * s * .75, Math.sin(a) * s, 0, -Math.sin(a) * s * .75, Math.cos(a) * s, 0, x, y, 1];
+  const all = (kind, c = [1, 1, 1, 1], z = 0) => put(kind, [-1, -1, 1, -1, -1, 1, 1, 1], c, flat, z), large = (kind, c = [1, 1, 1, 1]) => put(kind, [-1, -1, 3, -1, -1, 3], c, flat, 0);
+  const box = (x, y, s, a, c, kind = 0, z = 0) => put(kind, [-1, -1, 1, -1, -1, 1, 1, 1], c, turned(a, x, y, s), z);
+  const wipe = (r, gg, b, a, planes = g.COLOR_BUFFER_BIT | g.DEPTH_BUFFER_BIT | g.STENCIL_BUFFER_BIT) => { g.clearColor(r, gg, b, a); g.clear(planes); };
+  g.blendFunc(g.ONE, g.ONE_MINUS_SRC_ALPHA); draw(g, { all, large, box, wipe }, e);
+}
+const red = [.85, .2, .15, 1], blue = [.1, .3, .8, 1], glass = [.1, .7, .4, .5], ink = [.1, .1, .15, 1];
+// A picture, then a shape on it.
+cell((g, { all, box }) => { all(1); box(0, 0, .55, .4, red); });
+// Glass over everything, over a clear that lets the page through, a shape, and glass again.
+cell((g, { large, box, wipe }) => { wipe(.1, .1, .05, .2); g.enable(g.BLEND); large(0, glass); box(-.2, .1, .5, .3, blue); large(0, [.9, .6, .1, .3]); box(.35, -.3, .35, 1.1, glass); });
+// The canvas is copied while it holds one picture, and the copy comes back turned.
+cell((g, { all, box, wipe }) => { wipe(1, 1, 1, 1); all(1); const t = g.createTexture(); g.bindTexture(g.TEXTURE_2D, t); g.copyTexImage2D(g.TEXTURE_2D, 0, g.RGBA, 0, 0, 160, 120, 0); g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, g.LINEAR); wipe(.95, .95, .9, 1); box(0, 0, .7, -.35, [1, 1, 1, 1], 2); });
+// The same after a shape, so the copy has soft edges.
+cell((g, { all, box, wipe }) => { wipe(1, 1, 1, 1); box(0, 0, .8, .2, ink); const t = g.createTexture(); g.bindTexture(g.TEXTURE_2D, t); g.copyTexImage2D(g.TEXTURE_2D, 0, g.RGBA, 0, 0, 160, 120, 0); g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, g.NEAREST); wipe(0, 0, 0, 1); all(2, [1, .8, .4, 1]); });
+// Parts are cleared, then a shape crosses them.
+cell((g, { box, wipe }) => { wipe(.2, .2, .3, 1); g.enable(g.SCISSOR_TEST); g.scissor(20, 15, 60, 50); wipe(.9, .7, .2, 1); g.scissor(70, 50, 75, 60); wipe(.3, .8, .7, .6); g.disable(g.SCISSOR_TEST); box(0, 0, .5, .8, red); });
+// Depth: cleared beside a picture, kept, and asked for by the shapes.
+cell((g, { all, box, wipe }) => { wipe(1, 1, 1, 1); all(1, [.8, .8, .9, 1]); g.enable(g.DEPTH_TEST); box(-.15, 0, .6, .5, red, 0, .2); box(.15, 0, .6, -.5, blue, 0, .4); box(.1, .2, .3, .1, ink, 0, -.3); g.disable(g.DEPTH_TEST); all(0, [.2, .2, 0, .2].map(v => v)); });
+// Only some colours are written.
+cell((g, { all, large, box, wipe }) => { wipe(.5, .5, .5, 1); g.colorMask(true, false, false, true); large(1); g.colorMask(false, true, true, true); wipe(0, .3, .6, 1, g.COLOR_BUFFER_BIT); box(0, 0, .6, .6, [1, 1, 1, 1]); g.colorMask(true, true, true, true); });
+// A picture in a part of the canvas: once on whole pixels, once with edges between them.
+cell((g, { all, large, wipe }) => { wipe(1, 1, 1, 1); g.viewport(10, 10, 60, 100); all(1); g.viewport(85, 10, 60, 100); large(1, [1, .6, .6, 1]); g.viewport(0, 0, 160, 120); });
+cell((g, { box, wipe }) => { wipe(1, 1, 1, 1); box(-.503, .003, .4, 0, blue); box(.503, .013, .4, Math.PI / 2, red); });
+// A stencil from a shape holds back a picture that covers everything.
+cell((g, { all, box, wipe }) => { wipe(1, .95, .9, 1); g.enable(g.STENCIL_TEST); g.stencilFunc(g.ALWAYS, 1, 255); g.stencilOp(g.KEEP, g.KEEP, g.REPLACE); box(0, 0, .6, .7, ink); g.stencilFunc(g.EQUAL, 1, 255); g.stencilOp(g.KEEP, g.KEEP, g.KEEP); all(1); g.disable(g.STENCIL_TEST); }, { stencil: true });
+// A frame of its own holds the picture, and the canvas gets it by a copy between frames.
+cell((g, { all, box, wipe }) => { const t = g.createTexture(), f = g.createFramebuffer(); g.bindTexture(g.TEXTURE_2D, t); g.texStorage2D(g.TEXTURE_2D, 1, g.RGBA8, 160, 120); g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, g.LINEAR); g.bindFramebuffer(g.FRAMEBUFFER, f); g.framebufferTexture2D(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, g.TEXTURE_2D, t, 0); g.bindTexture(g.TEXTURE_2D, null); wipe(1, 1, 1, 1); all(1); box(.3, .2, .3, .4, ink); g.bindFramebuffer(g.FRAMEBUFFER, null); wipe(1, 1, 1, 1); box(0, 0, .8, .15, blue); g.bindTexture(g.TEXTURE_2D, t); box(-.1, 0, .55, -.2, [1, 1, 1, 1], 2); });
+// Drawn while it does not show: pictures that get cleared, one that stays, and more on top once it shows.
+cell((g, { all, box, wipe }, e) => { e.style.display = 'none'; for (let i = 0; i < 5; i++) { wipe(1, 1, 1, 1); all(1, [1, i / 5, 1, 1]); box(0, 0, .2 * i, .2, ink); } wipe(.9, 1, .9, 1); box(-.4, 0, .4, .3, red); addEventListener('hf-seek', () => { e.style.display = ''; box(.4, 0, .4, -.3, blue); }, { once: true }); });
+// Without edges smoothed, without alpha, and with a size set again, which empties the canvas.
+cell((g, { all, box }) => { all(1); box(0, 0, .55, .4, red); }, { antialias: false });
+cell((g, { all, box, wipe }) => { g.enable(g.BLEND); all(0, [.5, .1, .1, .5]); box(0, 0, .5, .5, glass); }, { alpha: false });
+cell((g, { all, box, wipe }, e) => { all(1); box(0, 0, .5, .4, red); e.width = 160; g.enable(g.BLEND); all(0, [.2, .4, .9, .4]); box(.2, .1, .5, -.4, red); });
+// Colours that are not yet multiplied with their alpha.
+cell((g, { all, box, wipe }) => { wipe(.9, .3, .1, .5); box(0, 0, .5, .4, [.1, .4, .9, .7]); }, { premultipliedAlpha: false });
+</script></body></html>

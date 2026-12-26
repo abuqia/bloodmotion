@@ -1,0 +1,11 @@
+<!doctype html><!-- at 1 --><!-- css --><!-- keyframes whose 3D transforms do not match, and perspective in them --><html><head><style>
+@font-face{font-family:Mono;src:url(jetbrains-mono.woff2)}
+.c{position:absolute;width:120px;height:80px;font:20px/80px Mono;text-align:center;background:#1d4e89;color:#fff;animation:2s infinite linear}
+.v{position:absolute;inset:0;perspective:400px}
+.a{left:20px;top:20px;animation-name:a}@keyframes a{0%{transform:translateY(0) rotateY(0)}100%{transform:translateY(-8px) translateZ(60px) rotateY(196deg)}}
+.b{left:220px;top:20px;animation-name:b}@keyframes b{0%{transform:translate3d(0,-8px,60px) rotateX(-40deg)}100%{transform:translate3d(0,0,0) scale(.8)}}
+.d{left:420px;top:20px;animation-name:d}@keyframes d{0%{transform:perspective(300px) rotateY(60deg)}100%{transform:perspective(900px) rotateY(0)}}
+.e{left:20px;top:220px;animation-name:e}@keyframes e{0%{transform:none}100%{transform:perspective(300px) rotateX(50deg)}}
+.f{left:220px;top:220px;animation-name:f}@keyframes f{0%{transform:rotateX(50deg) translate(10%,10px)}100%{transform:rotateZ(90deg) translateX(40px)}}
+.g{left:420px;top:220px;animation-name:g}@keyframes g{0%{transform:rotate3d(1,1,0,60deg)}100%{transform:rotate3d(0,1,1,-50deg) skewX(20deg)}}
+</style></head><body style="margin:0"><div data-composition-id="main" data-width="640" data-height="360" data-duration="2" style="position:relative;width:640px;height:360px;background:#f6f1e4"><div class="v"><div class="c a">one</div><div class="c b">two</div><div class="c d">three</div><div class="c e">four</div><div class="c f">five</div><div class="c g">six</div></div></div></body></html>

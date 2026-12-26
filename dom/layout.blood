@@ -1,0 +1,816 @@
+namespace kilat.dom
+
+priv fn most(a: f32, b: f32) -> f32 { std.f32.max(a, b) }
+priv fn least(a: f32, b: f32) -> f32 { std.f32.min(a, b) }
+priv fn edges(x: Bx, side: u64) -> f32 { x.border[side] + x.padding[side] }
+/// Border and padding across, and down.
+priv fn wide(x: Bx) -> f32 { edges(x, 1) + edges(x, 3) }
+priv fn tall(x: Bx) -> f32 { edges(x, 0) + edges(x, 2) }
+
+pub fn holds_absolute(st: Style) -> bool { st.place != .Static || holds_fixed(st) }
+pub fn holds_fixed(st: Style) -> bool {
+    st.way.kind != 0 || st.tf.len() > 0 || st.move_.len() > 0 || st.turn.len() > 0 || st.scale.len() > 0 || st.depth > 0.0 || st.filter.len() > 0 || st.backdrop.len() > 0 || st.keep_3d || st.will || st.container > 0 || st.tight != 0
+}
+
+pub fn Layout.run(mut l: Layout, s: Vec<Style>, f: Fonts) {
+    if l.root == NONE { return }
+    let r = l.root
+    l.put(s, f, r, l.vw, l.vh, OPEN, OPEN)
+    l.place_out(s, f, r)
+}
+
+/// Fills in the used margins, borders and padding against the width of the containing block.
+pub fn Layout.edge(mut l: Layout, s: Vec<Style>, b: u32, cw: f32) {
+    let i = b.to_u64()
+    let st = s[l.boxes[i].style.to_u64()]
+    let basis = if is_open(cw) { 0.0 } else { cw }
+    for k in 0..4u64 {
+        l.boxes[i].border[k] = if l.boxes[i].held is .Some(v) { v[k] } else if st.line[k] == 0 { 0.0 } else { st.border[k] }
+        l.boxes[i].padding[k] = most(0.0, lu(st.padding[k].of(basis)))
+        l.boxes[i].margin[k] = if st.margin[k].is_auto() { 0.0 } else { lu(st.margin[k].of(basis)) }
+    }
+    l.boxes[i].border[0] += l.boxes[i].over
+}
+/// Sizes and places the legend of a fieldset `w` wide: in the middle of the upper border, or with the border in its middle when it is higher.
+priv fn Layout.put_legend(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32, w: f32) {
+    let i = b.to_u64()
+    let k = l.boxes[i].legend
+    let n = k.to_u64()
+    let kst = s[l.boxes[n].style.to_u64()]
+    let line = l.boxes[i].border[0]
+    let room = most(0.0, w - wide(l.boxes[i]))
+    let _ = l.size_float(s, f, k, room)
+    let x = l.boxes[n].clone()
+    let up = s[l.boxes[i].style.to_u64()]
+    l.boxes[n].x = edges(l.boxes[i], 3) + l.block_x(kst, k, room, up.inh.rtl)
+    let y = most(0.0, (line - x.h) / 2.0)
+    l.boxes[n].y = lu(y)
+    l.boxes[i].sunk = lu(most(0.0, (x.h - line) / 2.0 + l.boxes[n].y))
+    l.boxes[i].over = most(0.0, l.boxes[n].y + x.h + x.margin[2] - line)
+}
+
+/// A CSS size as a border box size, or OPEN when it says nothing definite.
+priv fn size_of(v: Len, basis: f32, edges: f32, border_box: bool) -> f32 {
+    if v.kind != FIXED { return OPEN }
+    if is_open(basis) && (v.pct != 0.0 || v.pct2 != 0.0) { return OPEN }
+    let x = lu(v.of(if is_open(basis) { 0.0 } else { basis }))
+    if border_box { most(x, edges) } else { most(0.0, x) + edges }
+}
+pub fn Layout.size_word(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32, v: Len, avail: f32) -> f32 {
+    let (lo, hi) = l.intrinsic(s, f, b)
+    if v.kind == MIN_CONTENT { lo } else if v.kind == MAX_CONTENT { hi } else if v.kind == FIT_CONTENT { least(most(lo, avail), hi) } else { OPEN }
+}
+pub fn Layout.clamp_w(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32, w: f32, cw: f32) -> f32 {
+    let st = s[l.boxes[b.to_u64()].style.to_u64()]
+    let e = wide(l.boxes[b.to_u64()])
+    let hi = size_of(st.max_w, cw, e, st.border_box)
+    let lo = size_of(st.min_w, cw, e, st.border_box)
+    if is_open(hi) && st.max_w.kind >= MIN_CONTENT { hi = l.size_word(s, f, b, st.max_w, cw) }
+    if is_open(lo) && st.min_w.kind >= MIN_CONTENT { lo = l.size_word(s, f, b, st.min_w, cw) }
+    let v = if is_open(hi) { w } else { least(w, hi) }
+    if is_open(lo) { v } else { most(v, lo) }
+}
+priv fn clamp_h(st: Style, x: Bx, h: f32, ch: f32) -> f32 {
+    let hi = size_of(st.max_h, ch, tall(x), st.border_box)
+    let lo = size_of(st.min_h, ch, tall(x), st.border_box)
+    let v = if is_open(hi) { h } else { least(h, hi) }
+    if is_open(lo) { v } else { most(v, lo) }
+}
+
+/// The smallest and the largest width the content asks for, as border boxes.
+pub fn Layout.intrinsic(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32) -> (f32, f32) {
+    let i = b.to_u64()
+    if l.boxes[i].min_c >= 0.0 { return (l.boxes[i].min_c, l.boxes[i].max_c) }
+    l.edge(s, b, OPEN)
+    let st = s[l.boxes[i].style.to_u64()]
+    let e = wide(l.boxes[i])
+    let fixed = if st.w.pct != 0.0 { OPEN } else { size_of(st.w, OPEN, e, st.border_box) }
+    let (lo, hi) = if !is_open(fixed) { (fixed, fixed) } else if l.boxes[i].kind == .Picture { l.picture_width(st, b, e) } else {
+        let (a, z) = l.content_width(s, f, b)
+        if l.boxes[i].legend != NONE {
+            let k = l.boxes[i].legend
+            let (p, q) = l.intrinsic(s, f, k)
+            let m = l.boxes[k.to_u64()].margin
+            a = most(a, p + m[1] + m[3])
+            z = most(z, q + m[1] + m[3])
+        }
+        (a + e, z + e)
+    }
+    if is_open(fixed) && st.aspect > 0.0 && l.boxes[i].kind != .Picture {
+        let h = size_of(st.h, OPEN, tall(l.boxes[i]), st.border_box)
+        if !is_open(h) { let w = from_height(st, l.boxes[i], h); lo = w; hi = w }
+    }
+    let max = size_of(st.max_w, OPEN, e, st.border_box)
+    let min = size_of(st.min_w, OPEN, e, st.border_box)
+    if !is_open(max) && st.max_w.pct == 0.0 { lo = least(lo, max); hi = least(hi, max) }
+    if !is_open(min) && st.min_w.pct == 0.0 { lo = most(lo, min); hi = most(hi, min) }
+    l.boxes[i].min_c = lo
+    l.boxes[i].max_c = most(lo, hi)
+    (lo, most(lo, hi))
+}
+priv fn from_height(st: Style, x: Bx, h: f32) -> f32 { if st.border_box { lu(h * st.aspect) } else { lu((h - tall(x)) * st.aspect) + wide(x) } }
+priv fn from_width(st: Style, x: Bx, w: f32) -> f32 { if st.border_box { lu(w / st.aspect) } else { lu((w - wide(x)) / st.aspect) + tall(x) } }
+
+pub fn Layout.picture_width(l: Layout, st: Style, b: u32, e: f32) -> (f32, f32) {
+    let x = l.boxes[b.to_u64()]
+    let h = size_of(st.h, OPEN, tall(x), st.border_box)
+    let ratio = if st.aspect > 0.0 { st.aspect } else { x.ratio }
+    let w = if !is_open(h) && ratio > 0.0 { (h - tall(x)) * ratio } else if x.nat_w > 0.0 { x.nat_w } else if x.ratio > 0.0 && x.nat_h > 0.0 { x.nat_h * x.ratio } else { 300.0 }
+    let lo = if st.w.pct != 0.0 || st.max_w.pct != 0.0 { 0.0 } else { w }
+    (lo + e, w + e)
+}
+
+pub fn Layout.kids(l: Layout, b: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let k = l.boxes[b.to_u64()].first
+    while k != NONE { if !l.boxes[k.to_u64()].out { out.push(k) }; k = l.boxes[k.to_u64()].next }
+    out
+}
+
+pub fn Layout.content_width(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32) -> (f32, f32) {
+    let i = b.to_u64()
+    let st = s[l.boxes[i].style.to_u64()]
+    if st.container > 0 && l.boxes[i].kind == .Block { return (0.0, 0.0) }
+    if l.boxes[i].nat_w > 0.0 { return (l.boxes[i].nat_w, l.boxes[i].nat_w) }
+    if l.boxes[i].inline_ctx {
+        let hi = l.line_run(s, f, b, 1000000.0, OPEN, true)
+        let lo = if st.inh.wrap { l.line_run(s, f, b, 0.0, OPEN, true) } else { hi }
+        return (lo.0, hi.0)
+    }
+    let turned = l.turned_in(b)
+    if turned != NONE {
+        let high = size_of(st.h, OPEN, tall(l.boxes[i]), st.border_box)
+        let (w, _) = l.fill_turned(s, f, b, turned, OPEN, if is_open(high) { OPEN } else { most(0.0, high - tall(l.boxes[i])) })
+        return (w, w)
+    }
+    let kids = l.kids(b)
+    let lo: f32 = 0.0
+    let hi: f32 = 0.0
+    if st.inner == .Grid { return l.grid_width(s, f, b, kids) }
+    if st.inner == .Table { return l.table_width(s, f, b) }
+    let across = st.inner == .Flex && st.row
+    let beside: f32 = 0.0
+    for k in kids {
+        let (a, z) = l.intrinsic(s, f, k)
+        let kst = s[l.boxes[k.to_u64()].style.to_u64()]
+        let m = (if kst.margin[1].pct == 0.0 { l.boxes[k.to_u64()].margin[1] } else { 0.0 }) + (if kst.margin[3].pct == 0.0 { l.boxes[k.to_u64()].margin[3] } else { 0.0 })
+        if across {
+            hi += z + m
+            if st.flex_wrap > 0 { lo = most(lo, a + m) } else { lo += (if kst.shrink == 0.0 { z } else { a }) + m }
+        } else if kst.float != 0 && st.inner != .Flex { lo = most(lo, a + m); beside += z + m; hi = most(hi, beside) }
+        else { lo = most(lo, a + m); hi = most(hi, z + m); beside = 0.0 }
+    }
+    if l.boxes[i].nat_w < 0.0 { hi = std.f32.ceil(hi); lo = hi }
+    if across && kids.len() > 1 {
+        let gap = st.gap_x.px * (kids.len() - 1).to_f32()
+        hi += gap
+        if st.flex_wrap == 0 { lo += gap }
+    }
+    (lo, hi)
+}
+
+/// Lays out one box. `cw` and `ch` are the containing block's content size, `fw` and `fh` force the border box; any of them may be OPEN.
+pub fn Layout.put(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32, cw: f32, ch: f32, fw: f32, fh: f32) {
+    let i = b.to_u64()
+    let key: [f32; 4] = [cw, ch, fw, fh]
+    if l.boxes[i].done && l.boxes[i].key == key && l.floats.len() == 0 { return }
+    l.boxes[i].over = 0.0
+    l.edge(s, b, cw)
+    let st = s[l.boxes[i].style.to_u64()]
+    l.boxes[i].key = key
+    l.boxes[i].done = true
+    if st.inner == .Table && st.inh.joined && l.boxes[i].held is .None { l.join_borders(s, b); l.edge(s, b, cw) }
+    if l.boxes[i].kind == .Picture { l.put_picture(s, f, b, cw, ch, fw, fh); return }
+    let e = wide(l.boxes[i])
+    let known_h = if !is_open(fh) { fh } else { size_of(st.h, ch, tall(l.boxes[i]), st.border_box) }
+    let w = fw
+    if is_open(w) { w = size_of(st.w, cw, e, st.border_box) }
+    if is_open(w) && st.w.kind >= MIN_CONTENT { w = l.size_word(s, f, b, st.w, cw - l.boxes[i].margin[1] - l.boxes[i].margin[3]) }
+    if is_open(w) && st.aspect > 0.0 && !is_open(known_h) { w = from_height(st, l.boxes[i], known_h) }
+    if is_open(w) && st.inner == .Table {
+        // A table is as wide as its columns ask for, up to the room there is.
+        let (lo, hi) = l.intrinsic(s, f, b)
+        l.edge(s, b, cw)
+        e = wide(l.boxes[i])
+        w = least(most(lo, cw - l.boxes[i].margin[1] - l.boxes[i].margin[3]), hi)
+    }
+    // A text field is no wider than it asks, whatever the room.
+    if is_open(w) && l.boxes[i].nat_w != 0.0 { w = if l.boxes[i].nat_w > 0.0 { l.boxes[i].nat_w + e } else { l.intrinsic(s, f, b).1 } }
+    if is_open(w) { w = most(e, cw - l.boxes[i].margin[1] - l.boxes[i].margin[3]) }
+    if is_open(fw) { w = l.clamp_w(s, f, b, w, cw) }
+    w = most(w, e)
+    l.boxes[i].w = w
+    let h = known_h
+    if l.boxes[i].legend != NONE { l.put_legend(s, f, b, w); l.edge(s, b, cw) }
+    let from_ratio = is_open(h) && st.aspect > 0.0
+    if from_ratio { h = from_width(st, l.boxes[i], w) }
+    if !is_open(h) && is_open(fh) { h = clamp_h(st, l.boxes[i], h, ch) }
+    let inner_h = if is_open(h) { OPEN } else { most(0.0, h - tall(l.boxes[i])) }
+    let used = l.fill(s, f, b, w - e, inner_h)
+    if l.boxes[i].nat_h > 0.0 { used = l.boxes[i].nat_h }
+    if is_open(h) { h = clamp_h(st, l.boxes[i], used + tall(l.boxes[i]), ch) }
+    else if from_ratio && st.min_h.is_auto() && !st.clip_y { h = most(h, used + tall(l.boxes[i])) }
+    h = most(h, tall(l.boxes[i]))
+    l.boxes[i].h = h
+    l.boxes[i].full_h = used + tall(l.boxes[i])
+    // Content that is centered or stretched against the height needs the final one.
+    if (st.inner == .Flow || st.inner == .Root) && st.align_content != .Normal { l.sink(st, b, h - tall(l.boxes[i]) - used) }
+    if is_open(inner_h) && (st.inner == .Flex || st.inner == .Grid) && h != used + tall(l.boxes[i]) { let _ = l.fill(s, f, b, w - e, h - tall(l.boxes[i])) }
+}
+
+/// `align-content` in a block: the content goes down by a share of the room that is left.
+priv fn Layout.sink(mut l: Layout, st: Style, b: u32, room: f32) {
+    let i = b.to_u64()
+    let by = lu(match st.align_content { .Center | .SafeCenter | .Around | .Evenly => most(0.0, room) / 2.0, .End | .Far => room, .SafeEnd | .SafeFar => most(0.0, room), _ => 0.0 })
+    if by != 0.0 { l.lower(b, by) }
+}
+/// Moves all that is in a block down.
+priv fn Layout.lower(mut l: Layout, b: u32, by: f32) {
+    let i = b.to_u64()
+    if l.boxes[i].inline_ctx {
+        for k in 0..l.boxes[i].lines.len() { l.boxes[i].lines[k].y += by; l.boxes[i].lines[k].base += by }
+        for k in 0..l.boxes[i].frags.len() { l.boxes[i].frags[k].y += by; l.boxes[i].frags[k].base += by }
+    }
+    let k = l.boxes[i].first
+    while k != NONE { l.boxes[k.to_u64()].y += by; l.boxes[k.to_u64()].sy += by; k = l.boxes[k.to_u64()].next }
+    if !is_open(l.boxes[i].base) { l.boxes[i].base += by; l.boxes[i].last_base += by }
+}
+/// `text-box-trim`: takes away what the first line has over its letters and the last one under them. Returns the height that is left.
+priv fn Layout.trimmed(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32, how: u8, used: f32) -> f32 {
+    let over = if how & 1 != 0 { l.spare(s, f, b, true) } else { 0.0 }
+    let under = if how & 2 != 0 { l.spare(s, f, b, false) } else { 0.0 }
+    if over != 0.0 { l.lower(b, -over) }
+    most(0.0, used - over - under)
+}
+priv fn Layout.spare(l: Layout, s: Vec<Style>, f: Fonts, b: u32, top: bool) -> f32 {
+    let bx = l.boxes[b.to_u64()]
+    let t = s[bx.style.to_u64()].inh
+    if bx.inline_ctx {
+        let n = bx.lines.len()
+        if n == 0 || bx.list == NONE { return 0.0 }
+        let q = bx.lines[if top { 0u64 } else { n - 1 }]
+        let (asc, desc, _) = f.height(bx.list, t.size)
+        if !top { return q.y + q.h - q.base - (if t.edge_down == 1 { 0.0 } else { desc }) }
+        let faces = f.lists[bx.list.to_u64()]
+        let up = if t.edge_up == 0 || faces.len() == 0 { asc } else { let m = f.faces[faces[0].to_u64()].metrics; std.f32.round((if t.edge_up == 1 { m.cap_height } else { m.x_height }) * t.size) }
+        return q.base - q.y - up
+    }
+    let hit = NONE
+    let k = bx.first
+    while k != NONE { let x = l.boxes[k.to_u64()]; if !x.out && s[x.style.to_u64()].float == 0 { hit = k; if top { break } }; k = x.next }
+    if hit == NONE || l.boxes[hit.to_u64()].kind != .Block { 0.0 } else { l.spare(s, f, hit, top) }
+}
+/// Lays out the content and returns its height.
+pub fn Layout.fill(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32, w: f32, h: f32) -> f32 {
+    let i = b.to_u64()
+    l.boxes[i].base = OPEN
+    l.boxes[i].last_base = OPEN
+    let inner = s[l.boxes[i].style.to_u64()].inner
+    let wall = l.is_wall(s, b)
+    let (x0, y0) = (l.fx, l.fy)
+    let kept: Vec<Afloat> = []
+    if wall { l.fx = 0.0; l.fy = 0.0; if l.floats.len() > 0 { kept = std.mem.replace(mut l.floats, []) } }
+    let turned = l.turned_in(b)
+    let used = if turned != NONE { l.fill_turned(s, f, b, turned, w, h).1 } else if l.has_columns(s, b) { let r = l.columns(s, f, b, w, h); l.floats.clear(); r } else if l.boxes[i].inline_ctx { let r = l.line_run(s, f, b, w, h, false); r.1 } else { match inner {
+        .Flex => l.flex(s, f, b, w, h)
+        .Grid => l.grid(s, f, b, w, h)
+        .Table => l.table(s, f, b, w, h)
+        _ => l.stack(s, f, b, w, h)
+    } }
+    let trim = s[l.boxes[i].style.to_u64()].trim
+    if trim != 0 && (l.boxes[i].inline_ctx || inner == .Flow || inner == .Root) { used = l.trimmed(s, f, b, trim, used) }
+    if wall {
+        let top = edges(l.boxes[i], 0)
+        for q in l.floats { used = most(used, q.b - top) }
+        l.floats.clear()
+        if kept.len() > 0 { l.floats = kept }
+        l.fx = x0
+        l.fy = y0
+    } else if l.floats.len() > 0 { l.boxes[i].done = false }
+    used
+}
+
+/// Whether a box sets its text in columns.
+pub fn Layout.has_columns(l: Layout, s: Vec<Style>, b: u32) -> bool {
+    let st = s[l.boxes[b.to_u64()].style.to_u64()]
+    (st.columns > 0 || st.column_w > 0.0) && l.boxes[b.to_u64()].kind == .Block && (st.inner == .Flow || st.inner == .Root)
+}
+
+pub fn Layout.put_picture(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32, cw: f32, ch: f32, fw: f32, fh: f32) {
+    let i = b.to_u64()
+    let st = s[l.boxes[i].style.to_u64()]
+    let x = l.boxes[i]
+    let (ew, eh) = (wide(x), tall(x))
+    let (nw, nh, nr, ml, mr) = (x.nat_w, x.nat_h, x.ratio, x.margin[3], x.margin[1])
+    let ratio = if st.aspect > 0.0 { st.aspect } else { nr }
+    let w = if is_open(fw) { size_of(st.w, cw, ew, st.border_box) } else { fw }
+    let h = if is_open(fh) { size_of(st.h, ch, eh, st.border_box) } else { fh }
+    let (auto_w, auto_h) = (is_open(w), is_open(h))
+    if auto_w && auto_h {
+        let cwide = if nw > 0.0 { nw } else if nh > 0.0 && ratio > 0.0 { nh * ratio } else if ratio > 0.0 && !is_open(cw) { most(0.0, cw - ml - mr - ew) } else { 300.0 }
+        w = cwide + ew
+        h = (if ratio > 0.0 { cwide / ratio } else if nh > 0.0 { nh } else { 150.0 }) + eh
+    } else if auto_w { w = (if ratio > 0.0 { (h - eh) * ratio } else if nw > 0.0 { nw } else { 300.0 }) + ew }
+    else if auto_h { h = (if ratio > 0.0 { (w - ew) / ratio } else if nh > 0.0 { nh } else { 150.0 }) + eh }
+    if is_open(fw) {
+        let v = l.clamp_w(s, f, b, w, cw)
+        if v != w && auto_h && ratio > 0.0 && is_open(fh) { h = (v - ew) / ratio + eh }
+        w = v
+    }
+    if is_open(fh) {
+        let v = clamp_h(st, l.boxes[i], h, ch)
+        if v != h && auto_w && ratio > 0.0 && is_open(fw) { w = l.clamp_w(s, f, b, (v - eh) * ratio + ew, cw) }
+        h = v
+    }
+    l.boxes[i].w = lu(w)
+    l.boxes[i].h = lu(h)
+}
+
+// Block flow
+
+/// The items of flex and grid containers keep the margins of their content inside.
+priv fn Layout.is_item(l: Layout, s: Vec<Style>, b: u32) -> bool {
+    let up = l.boxes[b.to_u64()].parent
+    if up == NONE { return false }
+    let k = s[l.boxes[up.to_u64()].style.to_u64()].inner
+    k == .Flex || k == .Grid
+}
+pub fn Layout.joins_top(l: Layout, s: Vec<Style>, b: u32) -> bool {
+    let x = l.boxes[b.to_u64()]
+    let st = s[x.style.to_u64()]
+    x.kind == .Block && st.inner == .Flow && st.columns == 0 && st.column_w == 0.0 && !st.clip_x && !st.clip_y && !x.out && st.float == 0 && st.container == 0 && st.tight == 0 && st.trim == 0 && !st.inline && edges(x, 0) == 0.0 && !x.inline_ctx && !l.is_item(s, b) && b != l.root
+}
+pub fn Layout.joins_bottom(l: Layout, s: Vec<Style>, b: u32) -> bool {
+    let x = l.boxes[b.to_u64()]
+    let st = s[x.style.to_u64()]
+    x.kind == .Block && st.inner == .Flow && st.columns == 0 && st.column_w == 0.0 && !st.clip_x && !st.clip_y && !x.out && st.float == 0 && st.container == 0 && st.tight == 0 && st.trim == 0 && !st.inline && edges(x, 2) == 0.0 && !x.inline_ctx && st.h.is_auto() && !l.is_item(s, b) && b != l.root
+}
+priv fn join(a: f32, b: f32) -> f32 { if a >= 0.0 && b >= 0.0 { most(a, b) } else if a < 0.0 && b < 0.0 { least(a, b) } else { a + b } }
+
+/// The margin above a box, joined with that of its first child when nothing stands between them.
+pub fn Layout.top_margin(mut l: Layout, s: Vec<Style>, b: u32, cw: f32) -> f32 {
+    l.edge(s, b, cw)
+    let own = l.boxes[b.to_u64()].margin[0]
+    if !l.joins_top(s, b) { return own }
+    let kids = l.flow_kids(s, b)
+    if kids.len() == 0 { return own }
+    let m = l.top_margin(s, kids[0], cw)
+    join(own, m)
+}
+pub fn Layout.bottom_margin(mut l: Layout, s: Vec<Style>, b: u32, cw: f32) -> f32 {
+    let own = l.boxes[b.to_u64()].margin[2]
+    if !l.joins_bottom(s, b) { return own }
+    let kids = l.flow_kids(s, b)
+    if kids.len() == 0 { return own }
+    let last = kids[kids.len() - 1]
+    l.edge(s, last, cw)
+    let m = l.bottom_margin(s, last, cw)
+    join(own, m)
+}
+
+/// Whether a box keeps floats, its own and those around it, on their side of its edge.
+pub fn Layout.is_wall(l: Layout, s: Vec<Style>, b: u32) -> bool {
+    let x = l.boxes[b.to_u64()]
+    let st = s[x.style.to_u64()]
+    x.kind != .Block || st.inner != .Flow || st.columns > 0 || st.column_w > 0.0 || st.clip_x || st.clip_y || x.out || st.float != 0 || st.inline || st.container > 0 || st.tight != 0 || b == l.root || l.is_item(s, b)
+}
+/// The room between the floats from `y0` to `y1`. Lines follow a float's shape, boxes its margins.
+pub fn Layout.band(l: Layout, y0: f32, y1: f32, cl: f32, cr: f32, line: bool) -> (f32, f32) {
+    let (a, z) = (cl, cr)
+    for q in l.floats {
+        if q.t >= y1 || q.b <= y0 { continue }
+        let (lo, hi) = (q.l, q.r)
+        if line { if q.shape is .Some(r) {
+            let (near, far) = (1e9f32, -1e9f32)
+            for k in 0..=8u64 {
+                // One height of the brush after the other.
+                let up = q.gap * k.to_f32() / 8.0
+                let side = std.f32.sqrt(q.gap * q.gap - up * up)
+                if reach_between(r, y0 - up, y1 + up) is .Some(e) { near = least(near, e.0 - side); far = most(far, e.1 + side) }
+                if q.gap == 0.0 { break }
+            }
+            if near > far { continue }
+            lo = most(lo, near)
+            hi = least(hi, far)
+        } }
+        if q.right { z = least(z, lo) } else { a = most(a, hi) }
+    }
+    (a, most(a, z))
+}
+/// The nearest end of a float below `y`, or `y` when there is none.
+pub fn Layout.next_edge(l: Layout, y: f32) -> f32 {
+    let out = y
+    for q in l.floats { if q.b > y && (out == y || q.b < out) { out = q.b } }
+    out
+}
+/// Lays out a float and returns its width with margins.
+pub fn Layout.size_float(mut l: Layout, s: Vec<Style>, f: Fonts, k: u32, w: f32) -> f32 {
+    let n = k.to_u64()
+    let kst = s[l.boxes[n].style.to_u64()]
+    l.edge(s, k, w)
+    let fw = size_of(kst.w, w, wide(l.boxes[n]), kst.border_box)
+    if is_open(fw) && l.boxes[n].kind != .Picture {
+        let (lo, hi) = l.intrinsic(s, f, k)
+        l.edge(s, k, w)
+        let room = w - l.boxes[n].margin[1] - l.boxes[n].margin[3]
+        fw = if kst.w.kind >= MIN_CONTENT { l.size_word(s, f, k, kst.w, room) } else { least(most(lo, room), hi) }
+    }
+    if !is_open(fw) { fw = l.clamp_w(s, f, k, fw, w) }
+    l.put(s, f, k, w, OPEN, fw, OPEN)
+    l.boxes[n].w + l.boxes[n].margin[1] + l.boxes[n].margin[3]
+}
+/// Finds the place of a float at `y` or below, between `cl` and `cr`, and keeps it. Answers the corner of its border box.
+pub fn Layout.set_float(mut l: Layout, s: Vec<Style>, f: Fonts, k: u32, w: f32, cl: f32, cr: f32, y0: f32) -> (f32, f32) {
+    let n = k.to_u64()
+    let full = l.size_float(s, f, k, w)
+    let bx = l.boxes[n]
+    let kst = s[bx.style.to_u64()]
+    let high = bx.h + bx.margin[0] + bx.margin[2]
+    let y = y0
+    // A float never starts above an earlier one.
+    for q in l.floats { y = most(y, q.t) }
+    y = l.below(kst.clear, y)
+    let (a, z) = l.band(y, y + 0.02, cl, cr, false)
+    while full > z - a + 0.001 && (a > cl || z < cr) {
+        let next = l.next_edge(y)
+        if next <= y { break }
+        y = next
+        let e = l.band(y, y + 0.02, cl, cr, false)
+        a = e.0
+        z = e.1
+    }
+    let right = kst.float == 2
+    let x = if right { z - full } else { a }
+    let shape: Option<Ruler> = .None
+    let gap = kst.outside_gap
+    if kst.outside_on {
+        let (hx, hy, hw, hh) = match kst.outside_box {
+            0 => (x, y, full, high)
+            1 => (x + bx.margin[3], y + bx.margin[0], bx.w, bx.h)
+            2 => (x + bx.margin[3] + bx.border[3], y + bx.margin[0] + bx.border[0], bx.w - bx.border[1] - bx.border[3], bx.h - bx.border[0] - bx.border[2])
+            _ => (x + bx.margin[3] + edges(bx, 3), y + bx.margin[0] + edges(bx, 0), bx.w - wide(bx), bx.h - tall(bx))
+        }
+        let round: Vec<Len> = []
+        if kst.outside_box > 0 && kst.radius.len() == 8 {
+            let in_by: [f32; 4] = if kst.outside_box == 1 { [0.0; 4] } else if kst.outside_box == 2 { bx.border } else { [edges(bx, 0), edges(bx, 1), edges(bx, 2), edges(bx, 3)] }
+            let r = shrink(corners(kst, 0.0, 0.0, bx.w, bx.h, bx.w, bx.h), in_by[0], in_by[1], in_by[2], in_by[3])
+            round = [px(r.tlx), px(r.tly), px(r.trx), px(r.try_), px(r.brx), px(r.bry), px(r.blx), px(r.bly)]
+        }
+        let form = if kst.outside == .None { Shape.Inset { t: Len {}, r: Len {}, b: Len {}, l: Len {}, round } } else { kst.outside.clone() }
+        if outline_of(form, hx, hy, hw, hh) is .Some(p) { shape = .Some(measure(p.0)) }
+        // Chrome makes a circle or an ellipse larger by the margin. Other shapes grow by a round brush.
+        if gap > 0.0 && (form is .Circle { .. } || form is .Ellipse { .. }) {
+            if outline_of(form, hx, hy, hw, hh) is .Some(p) {
+                let (l0, t0, r0, b0) = (1e9f32, 1e9f32, -1e9f32, -1e9f32)
+                let k: u64 = 0
+                while k + 1 < p.0.pts.len() { l0 = least(l0, p.0.pts[k]); r0 = most(r0, p.0.pts[k]); t0 = least(t0, p.0.pts[k + 1]); b0 = most(b0, p.0.pts[k + 1]); k += 2 }
+                shape = .Some(measure(ellipse_path((l0 + r0) / 2.0, (t0 + b0) / 2.0, (r0 - l0) / 2.0 + gap, (b0 - t0) / 2.0 + gap)))
+                gap = 0.0
+            }
+        }
+    }
+    l.floats.push(Afloat { right, l: x, t: y, r: x + full, b: y + high, shape, gap })
+    (x + bx.margin[3], y + bx.margin[0])
+}
+/// `y` moved below the floats that `clear` names.
+pub fn Layout.below(l: Layout, clear: u8, y: f32) -> f32 {
+    let out = y
+    for q in l.floats { if (q.right && clear & 2 != 0) || (!q.right && clear & 1 != 0) { out = most(out, q.b) } }
+    out
+}
+
+/// Where an empty line starts in a block `w` wide.
+priv fn line_start(t: Inh, w: f32) -> f32 {
+    match t.align { .Center => lu(w / 2.0), .Left => 0.0, .Right => w, .End => if t.rtl { 0.0 } else { w }, _ => if t.rtl { w } else { 0.0 } }
+}
+pub fn Layout.stack(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32, w: f32, h: f32) -> f32 {
+    let i = b.to_u64()
+    let (left, top) = (edges(l.boxes[i], 3), edges(l.boxes[i], 0))
+    let y: f32 = 0.0
+    let held: f32 = 0.0
+    let at_top = true
+    let open_top = l.joins_top(s, b)
+    let up_rtl = s[l.boxes[i].style.to_u64()].inh.rtl
+    let (bx0, by0) = (l.fx, l.fy)
+    let (cl, ct) = (bx0 + left, by0 + top)
+    let k = l.boxes[i].first
+    while k != NONE {
+        let n = k.to_u64()
+        let kst = s[l.boxes[n].style.to_u64()]
+        if l.boxes[n].out {
+            l.boxes[n].sx = left + (if kst.in_line { line_start(s[l.boxes[i].style.to_u64()].inh, w) } else if up_rtl { w } else { 0.0 })
+            l.boxes[n].from_right = up_rtl
+            l.boxes[n].sy = top + y + (if at_top && open_top { 0.0 } else { held })
+            k = l.boxes[n].next
+            continue
+        }
+        if kst.float != 0 {
+            let at = l.set_float(s, f, k, w, cl, cl + w, ct + y + (if at_top && open_top { 0.0 } else { held }))
+            l.boxes[n].x = at.0 - bx0
+            l.boxes[n].y = at.1 - by0
+            k = l.boxes[n].next
+            continue
+        }
+        let m = l.top_margin(s, k, w)
+        let gap = if at_top && open_top { 0.0 } else { join(held, m) }
+        if at_top && !open_top { gap = m }
+        y += gap
+        if kst.clear != 0 { let low = l.below(kst.clear, ct + y) - ct; if low > y { y = low; at_top = false } }
+        at_top = false
+        let beside = l.floats.len() > 0
+        if beside && l.is_wall(s, k) {
+            // A box that keeps floats out stands beside them, or below when it does not fit.
+            l.edge(s, k, w)
+            let sides = l.boxes[n].margin[1] + l.boxes[n].margin[3]
+            let given = if l.boxes[n].kind == .Picture { l.put(s, f, k, w, h, OPEN, OPEN); l.boxes[n].w } else { size_of(kst.w, w, wide(l.boxes[n]), kst.border_box) }
+            let need = if is_open(given) { let (lo, _) = l.intrinsic(s, f, k); l.edge(s, k, w); lo } else { given }
+            let (a, z) = l.band(ct + y, ct + y + 0.02, cl, cl + w, false)
+            while need > z - a + 0.001 && (a > cl || z < cl + w) {
+                let next = l.next_edge(ct + y)
+                if next <= ct + y { break }
+                y = next - ct
+                let e = l.band(ct + y, ct + y + 0.02, cl, cl + w, false)
+                a = e.0
+                z = e.1
+            }
+            let from = most(a - cl, l.boxes[n].margin[3])
+            let to = least(z - cl, w - l.boxes[n].margin[1])
+            l.put(s, f, k, w, h, if is_open(given) { l.clamp_w(s, f, k, most(0.0, to - from), w) } else { OPEN }, OPEN)
+            l.boxes[n].x = left + (if is_open(given) || a > cl || z < cl + w { from } else { l.block_x(kst, k, w, up_rtl) })
+            let _ = sides
+        } else {
+            // The children count floats from the same corner, so they must know where they stand.
+            l.edge(s, k, w)
+            let own = size_of(kst.w, w, wide(l.boxes[n]), kst.border_box)
+            if !is_open(own) { l.boxes[n].w = l.clamp_w(s, f, k, own, w) }
+            l.fx = cl + (if is_open(own) { l.boxes[n].margin[3] } else { l.block_x(kst, k, w, up_rtl) })
+            l.fy = ct + y
+            l.put(s, f, k, w, h, OPEN, OPEN)
+            l.fx = bx0
+            l.fy = by0
+            l.boxes[n].x = left + l.block_x(kst, k, w, up_rtl)
+        }
+        l.boxes[n].y = top + y
+        y += l.boxes[n].h
+        held = l.bottom_margin(s, k, w)
+        if l.boxes[n].h == 0.0 && l.flow_kids(s, k).len() == 0 { held = join(gap, held); y -= gap; if y == 0.0 && gap != 0.0 { at_top = open_top } }
+        if !is_open(l.boxes[n].base) {
+            if is_open(l.boxes[i].base) { l.boxes[i].base = l.boxes[n].y + l.boxes[n].base }
+            l.boxes[i].last_base = l.boxes[n].y + l.boxes[n].last_base
+        }
+        k = l.boxes[n].next
+    }
+    if !l.joins_bottom(s, b) { y += held }
+    y
+}
+/// The children that make up the height of a block: no floats, nothing out of the flow.
+pub fn Layout.flow_kids(l: Layout, s: Vec<Style>, b: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for k in l.kids(b) { let x = l.boxes[k.to_u64()]; if x.kind == .Text || s[x.style.to_u64()].float == 0 { out.push(k) } }
+    out
+}
+/// A place counted from the left, turned round for a container that runs from right to left. `w` is the room inside.
+pub fn Layout.flip_x(mut l: Layout, b: u32, left: f32, w: f32) {
+    let x = l.boxes[b.to_u64()]
+    let from = x.x - x.margin[3] - left
+    l.boxes[b.to_u64()].x = left + w - from - x.w - x.margin[1]
+}
+pub fn Layout.block_x(l: Layout, st: Style, b: u32, w: f32, rtl: bool) -> f32 {
+    let x = l.boxes[b.to_u64()]
+    let free = w - x.w - x.margin[1] - x.margin[3]
+    if free > 0.0 && st.margin[3].is_auto() && st.margin[1].is_auto() { return lu(free / 2.0) }
+    if free > 0.0 && st.margin[3].is_auto() { return free }
+    if rtl && !(free > 0.0 && st.margin[1].is_auto()) { return w - x.w - x.margin[1] }
+    x.margin[3]
+}
+
+// Boxes out of the flow
+
+pub fn Layout.place_out(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32) {
+    let up = l.boxes[b.to_u64()].parent
+    if l.boxes[b.to_u64()].out && (up == NONE || l.boxes[up.to_u64()].legend != b) { l.put_out(s, f, b) }
+    let k = l.boxes[b.to_u64()].first
+    while k != NONE { l.place_out(s, f, k); k = l.boxes[k.to_u64()].next }
+}
+
+/// The nearest ancestor that is not inline: the box places are relative to.
+pub fn Layout.holder(l: Layout, b: u32) -> u32 {
+    let p = l.boxes[b.to_u64()].parent
+    while p != NONE && l.boxes[p.to_u64()].kind == .Inline { p = l.boxes[p.to_u64()].parent }
+    p
+}
+
+/// Width and height of the containing block, and where it starts as seen from the box that holds `b`.
+pub fn Layout.around(l: Layout, s: Vec<Style>, b: u32) -> (f32, f32, f32, f32) {
+    let st = s[l.boxes[b.to_u64()].style.to_u64()]
+    let cb = l.holder(b)
+    if st.place != .Absolute && st.place != .Fixed {
+        if cb == NONE { return (l.vw, l.vh, 0.0, 0.0) }
+        let c = l.boxes[cb.to_u64()]
+        return (c.w - c.border[1] - c.border[3] - c.padding[1] - c.padding[3], c.h - c.border[0] - c.border[2] - c.padding[0] - c.padding[2], c.border[3] + c.padding[3], c.border[0] + c.padding[0])
+    }
+    l.frame(s, b)
+}
+
+/// The padding box that absolute places are relative to: its size, and its corner as seen from the box that holds `b`.
+/// An inline element with a place of its own counts too, from the start of its first line box to the end of its last one.
+pub fn Layout.frame(l: Layout, s: Vec<Style>, b: u32) -> (f32, f32, f32, f32) {
+    let fixed = s[l.boxes[b.to_u64()].style.to_u64()].place == .Fixed
+    let (dx, dy) = (0.0f32, 0.0f32)
+    let cb = l.boxes[b.to_u64()].parent
+    while cb != NONE {
+        let c: view Bx = l.boxes[cb.to_u64()]
+        let cst: view Style = s[c.style.to_u64()]
+        if c.kind == .Inline {
+            if !fixed && cst.place != .Static && l.inline_frame(cb) is .Some(q) { return (q.2, q.3, q.0 - dx, q.1 - dy) }
+        } else {
+            if (fixed && holds_fixed(cst)) || (!fixed && holds_absolute(cst)) { return (c.w - c.border[1] - c.border[3], c.h - c.border[0] - c.border[2], c.border[3] - dx, c.border[0] - dy) }
+            // Page content in a drawing measures itself against the drawing.
+            if c.kind == .Picture { return (c.w - wide(c), c.h - tall(c), 0.0, 0.0) }
+            // Nothing in a turned box is placed by what is outside of the box around it. The padding there counts as room.
+            if c.turned != 0 {
+                let p = lay_down(c.turned, l.boxes[c.parent.to_u64()].padding)
+                return (c.w + p[1] + p[3], c.h + p[0] + p[2], -p[3] - dx, -p[0] - dy)
+            }
+            dx += c.x
+            dy += c.y
+        }
+        cb = c.parent
+    }
+    (l.vw, l.vh, -dx, -dy)
+}
+/// Corner and size of an inline box's padding box within the block around it.
+priv fn Layout.inline_frame(l: Layout, b: u32) -> Option<(f32, f32, f32, f32)> {
+    let p = l.holder(b)
+    if p == NONE { return .None }
+    let c: view Bx = l.boxes[b.to_u64()]
+    let (x0, y0, x1, y1) = (OPEN, OPEN, OPEN, OPEN)
+    for fr in l.boxes[p.to_u64()].frags {
+        if fr.kind != 2 || fr.box != b { continue }
+        if is_open(x0) { x0 = fr.x + (if fr.starts { c.border[3] } else { 0.0 }); y0 = fr.y + c.border[0] }
+        x1 = fr.x + fr.w - (if fr.ends { c.border[1] } else { 0.0 })
+        y1 = fr.y + fr.h - c.border[2]
+    }
+    if is_open(x0) { return .None }
+    .Some((x0, y0, most(0.0, x1 - x0), most(0.0, y1 - y0)))
+}
+
+pub fn Layout.put_out(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32) {
+    if s[l.boxes[b.to_u64()].style.to_u64()].tied.len() > 0 { l.put_hanging(s, f, b); return }
+    let (cw, ch, px, py) = l.frame(s, b)
+    let st = s[l.boxes[b.to_u64()].style.to_u64()]
+    if st.lines.len() == 4 && st.place == .Absolute {
+        let cb = l.boxes[b.to_u64()].parent
+        while cb != NONE && l.boxes[cb.to_u64()].kind == .Block && !holds_absolute(s[l.boxes[cb.to_u64()].style.to_u64()]) { cb = l.boxes[cb.to_u64()].parent }
+        if cb != NONE && l.boxes[cb.to_u64()].kind == .Block && s[l.boxes[cb.to_u64()].style.to_u64()].inner == .Grid {
+            if l.grid_room(s, st, cb) is .Some(q) { let _ = l.put_as(s, f, b, st, Berth { w: q.2, h: q.3, x: px + q.0, y: py + q.1, cell: cb == l.holder(b) }); return }
+        }
+    }
+    let _ = l.put_as(s, f, b, st, Berth { w: cw, h: ch, x: px, y: py })
+}
+/// Sizes and places a box out of the flow by the style `st`. False when it reaches out of its room.
+pub fn Layout.put_as(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32, st: Style, room: Berth) -> bool {
+    let i = b.to_u64()
+    let hold = l.holder(b)
+    let (cw, ch, px, py) = (room.w, room.h, room.x, room.y)
+    l.edge_as(s, b, st, cw)
+    let at: [f32; 4] = [OPEN; 4]
+    for k in 0..4u64 { if !st.inset[k].is_auto() { at[k] = lu(st.inset[k].of(if k % 2 == 0 { ch } else { cw })) } else if room.bound { at[k] = 0.0 } }
+    let (mx, my) = (l.boxes[i].margin[1] + l.boxes[i].margin[3], l.boxes[i].margin[0] + l.boxes[i].margin[2])
+    let picture = l.boxes[i].kind == .Picture
+    let w = size_of(st.w, cw, wide(l.boxes[i]), st.border_box)
+    let h = size_of(st.h, ch, tall(l.boxes[i]), st.border_box)
+    // Between two edges `align-self` and `justify-self` place it, at its own size.
+    let (down, across) = (!is_open(at[0]) && !is_open(at[2]) && self_set(st.align_self), !is_open(at[3]) && !is_open(at[1]) && self_set(st.justify_self))
+    if is_open(h) && !is_open(at[0]) && !is_open(at[2]) && !picture && st.h.is_auto() && !down { h = most(0.0, ch - at[0] - at[2] - my) }
+    if is_open(w) && !picture {
+        if !is_open(at[3]) && !is_open(at[1]) && st.w.is_auto() && !across && !(st.aspect > 0.0 && !is_open(h)) { w = most(0.0, cw - at[3] - at[1] - mx) }
+        else if st.aspect > 0.0 && !is_open(h) { w = from_height(st, l.boxes[i], h) }
+        else {
+            let (lo, hi) = l.intrinsic(s, f, b)
+            l.edge_as(s, b, st, cw)
+            let left = if is_open(at[3]) { 0.0 } else { at[3] }
+            let right = if is_open(at[1]) { 0.0 } else { at[1] }
+            let across_room = cw - left - right - mx
+            w = if st.w.kind >= MIN_CONTENT { l.size_word(s, f, b, st.w, across_room) } else { least(most(lo, across_room), hi) }
+        }
+    }
+    if !is_open(w) { w = l.clamp_w(s, f, b, w, cw) }
+    if !is_open(h) { h = clamp_h(st, l.boxes[i], h, ch) }
+    l.boxes[i].done = false
+    l.put(s, f, b, cw, ch, w, h)
+    if st.tied.len() > 0 { l.edge_as(s, b, st, cw) }
+    let (bw, bh) = (l.boxes[i].w, l.boxes[i].h)
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    if st.bullet > 0 {
+        // A marker stands before the item's first line, on the same baseline.
+        let p = l.boxes[hold.to_u64()].clone()
+        let rtl = s[p.style.to_u64()].inh.rtl
+        let gap: f32 = 0.0
+        if st.bullet > 1 {
+            // The dot sits where Blink puts it: two thirds of the ascent and eight pixels before the text.
+            let (asc, _, _) = f.height(l.boxes[i].list, st.inh.size)
+            let two = std.f32.floor(asc * 2.0 / 3.0)
+            gap = two + 8.0 - (if rtl { std.f32.floor((two + 1.0) / 2.0) + 2.0 } else { bw })
+        }
+        l.boxes[i].x = if rtl { p.w - edges(p, 1) + gap } else { edges(p, 3) - bw - gap }
+        l.boxes[i].y = if is_open(p.base) || is_open(l.boxes[i].base) { edges(p, 0) } else { p.base - l.boxes[i].base }
+        return true
+    }
+    if is_open(at[3]) && is_open(at[1]) { x = if room.cell { px + l.boxes[i].margin[3] + offset(own(st.justify_self, s[l.boxes[hold.to_u64()].style.to_u64()].justify_items), cw - bw - mx, false) } else { l.static_x(s, b, bw) } }
+    else {
+        let free = cw - bw - mx - (if is_open(at[3]) { 0.0 } else { at[3] }) - (if is_open(at[1]) { 0.0 } else { at[1] })
+        let left = l.boxes[i].margin[3]
+        if !is_open(at[3]) && !is_open(at[1]) && st.margin[3].is_auto() { left = if st.margin[1].is_auto() { most(0.0, lu(free / 2.0)) } else { free } }
+        else if across && !st.margin[1].is_auto() { left += if st.justify_self == .AnchorCenter { most(0.0, least(lu(room.mid_x - at[3] - l.boxes[i].margin[3] - bw / 2.0), free)) } else { self_offset(st.justify_self, free, st.inh.rtl, at[3], at[1]) } }
+        x = px + (if is_open(at[3]) { cw - at[1] - bw - l.boxes[i].margin[1] } else { at[3] + left })
+    }
+    if is_open(at[0]) && is_open(at[2]) { y = if room.cell { py + l.boxes[i].margin[0] + offset(own(st.align_self, s[l.boxes[hold.to_u64()].style.to_u64()].align_items), ch - bh - my, false) } else { l.static_y(s, b, bh) } }
+    else {
+        let free = ch - bh - my - (if is_open(at[0]) { 0.0 } else { at[0] }) - (if is_open(at[2]) { 0.0 } else { at[2] })
+        let top = l.boxes[i].margin[0]
+        if !is_open(at[0]) && !is_open(at[2]) && st.margin[0].is_auto() { top = if st.margin[2].is_auto() { lu(free / 2.0) } else { free } }
+        else if down && !st.margin[2].is_auto() { top += if st.align_self == .AnchorCenter { most(0.0, least(lu(room.mid_y - at[0] - l.boxes[i].margin[0] - bh / 2.0), free)) } else { self_offset(st.align_self, free, false, at[0], at[2]) } }
+        y = py + (if is_open(at[0]) { ch - at[2] - bh - l.boxes[i].margin[2] } else { at[0] + top })
+    }
+    l.boxes[i].x = x
+    l.boxes[i].y = y
+    let m = l.boxes[i].margin
+    let side = at; for k in 0..4u64 { if is_open(side[k]) { side[k] = 0.0 } }
+    x - m[3] >= px + side[3] - 0.5 && x + bw + m[1] <= px + cw - side[1] + 0.5 && y - m[0] >= py + side[0] - 0.5 && y + bh + m[2] <= py + ch - side[2] + 0.5
+}
+/// The edges of a box, with margins that another way to hang on its anchor may have turned over.
+priv fn Layout.edge_as(mut l: Layout, s: Vec<Style>, b: u32, st: Style, cw: f32) {
+    l.edge(s, b, cw)
+    if st.tied.len() > 0 { for k in 0..4u64 { l.boxes[b.to_u64()].margin[k] = if st.margin[k].is_auto() { 0.0 } else { lu(st.margin[k].of(cw)) } } }
+}
+
+priv fn self_set(p: Pos) -> bool { p != .Auto && p != .Normal && p != .Stretch }
+/// How far `free` room moves a box between two edges. One too large for them is kept within the box around it where that is possible.
+priv fn self_offset(how: Pos, free: f32, rtl: bool, before: f32, after: f32) -> f32 {
+    let by = match how { .Center | .SafeCenter => lu(free / 2.0), .End | .Far | .SafeEnd | .SafeFar => if rtl { 0.0 } else { free }, .Right => free, .Left => 0.0, _ => if rtl { free } else { 0.0 } }
+    if free >= 0.0 { return by }
+    if how == .SafeCenter || how == .SafeEnd || how == .SafeFar { return 0.0 }
+    if free + before + after < 0.0 { return -before }
+    most(-before, least(by, free + after))
+}
+
+/// Where the box would have been in the flow. Flex and grid containers align it as if it were their only item.
+pub fn Layout.static_x(l: Layout, s: Vec<Style>, b: u32, w: f32) -> f32 {
+    let x = l.boxes[b.to_u64()]
+    let p = l.boxes[x.parent.to_u64()]
+    let pst = s[p.style.to_u64()]
+    let st = s[x.style.to_u64()]
+    if p.kind != .Block || (pst.inner != .Flex && pst.inner != .Grid) { return if x.from_right { x.sx - w - x.margin[1] } else { x.sx + x.margin[3] } }
+    let free = p.w - wide(p) - w - x.margin[1] - x.margin[3]
+    let how = if pst.inner == .Flex && pst.row { pst.justify_content } else if pst.inner == .Flex { own(st.align_self, pst.align_items) } else { own(st.justify_self, pst.justify_items) }
+    edges(p, 3) + x.margin[3] + offset(how, free, pst.inner == .Flex && pst.row && pst.backward)
+}
+pub fn Layout.static_y(l: Layout, s: Vec<Style>, b: u32, h: f32) -> f32 {
+    let x = l.boxes[b.to_u64()]
+    let p = l.boxes[x.parent.to_u64()]
+    let pst = s[p.style.to_u64()]
+    let st = s[x.style.to_u64()]
+    if p.kind != .Block || (pst.inner != .Flex && pst.inner != .Grid) { return x.sy + x.margin[0] }
+    let free = p.h - tall(p) - h - x.margin[0] - x.margin[2]
+    let how = if pst.inner == .Flex && !pst.row { pst.justify_content } else { own(st.align_self, pst.align_items) }
+    edges(p, 0) + x.margin[0] + offset(how, free, pst.inner == .Flex && !pst.row && pst.backward)
+}
+priv fn own(me: Pos, up: Pos) -> Pos { if me == .Auto { up } else { me } }
+priv fn offset(how: Pos, free: f32, backward: bool) -> f32 {
+    match how {
+        .Center | .Around | .Evenly => lu(free / 2.0)
+        .SafeCenter => lu(most(0.0, free) / 2.0)
+        .SafeEnd | .SafeFar => most(0.0, free)
+        .End | .Right | .Far => if backward && how == .End { 0.0 } else { free }
+        .Near => 0.0
+        _ => if backward { free } else { 0.0 }
+    }
+}
+
+/// Relative offsets, applied once every size is final.
+pub fn Layout.nudge(mut l: Layout, s: Vec<Style>) {
+    l.nudge_from(s, 0)
+}
+pub fn Layout.nudge_from(mut l: Layout, s: Vec<Style>, from: u64) {
+    for i in from..l.boxes.len() {
+        let st = s[l.boxes[i].style.to_u64()]
+        if st.place != .Relative || l.boxes[i].kind == .Text { continue }
+        let (dx, dy) = l.push_of(st, i.to_u32())
+        l.boxes[i].x += dx
+        l.boxes[i].y += dy
+    }
+}
+/// How far `position: relative` moves an inline box.
+pub fn Layout.pushed(l: Layout, c: Cascade, b: u32) -> (f32, f32) {
+    let st = c.pool[l.boxes[b.to_u64()].style.to_u64()]
+    if st.place == .Relative { l.push_of(st, b) } else { (0.0, 0.0) }
+}
+priv fn Layout.push_of(l: Layout, st: Style, b: u32) -> (f32, f32) {
+        let p = l.holder(b)
+        let (cw, ch) = if p == NONE { (l.vw, l.vh) } else { (l.boxes[p.to_u64()].w - wide(l.boxes[p.to_u64()]), l.boxes[p.to_u64()].h - tall(l.boxes[p.to_u64()])) }
+        let dx = if !st.inset[3].is_auto() { st.inset[3].of(cw) } else if !st.inset[1].is_auto() { -st.inset[1].of(cw) } else { 0.0 }
+        let dy = if !st.inset[0].is_auto() { st.inset[0].of(ch) } else if !st.inset[2].is_auto() { -st.inset[2].of(ch) } else { 0.0 }
+        (lu(dx), lu(dy))
+}

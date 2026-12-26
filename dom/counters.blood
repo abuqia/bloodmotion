@@ -1,0 +1,200 @@
+namespace kilat.dom
+
+pub const MARKER: u8 = 3
+pub const FIRST_LETTER: u8 = 4
+pub const PLACEHOLDER: u8 = 5
+pub const FIRST_LINE: u8 = 6
+
+/// A counter in force: the element whose children see it, and its value.
+@derive(Copy)
+priv struct Tally { up: u32, n: i32 }
+
+/// The values of a counter at an element or at its `::before` (`which`), outermost first.
+pub fn counter_values(d: Doc, c: Cascade, n: u32, which: u8, name: str) -> Vec<i32> {
+    let list: Vec<Tally> = []
+    let _ = count_to(d, c, d.html, n, which, name, mut list)
+    let out: Vec<i32> = []
+    for x in list { out.push(x.n) }
+    if out.len() == 0 { out.push(0) }
+    out
+}
+/// Walks the page in order up to the element asked for. True once it is there.
+priv fn count_to(d: Doc, c: Cascade, at: u32, n: u32, which: u8, name: str, mut list: Vec<Tally>) -> bool {
+    let i = at.to_u64()
+    let sid = c.of[i]
+    if sid == NONE || !c.pool[sid.to_u64()].shown { return at == n }
+    let up = d.nodes[i].parent
+    count_one(c.pool[sid.to_u64()], up, name, mut list)
+    if name == "list-item" { count_item(d, c, at, up, mut list) }
+    if at == n && which == REAL { return true }
+    if c.before[i] != NONE { count_one(c.pool[c.before[i].to_u64()], at, name, mut list) }
+    if at == n && which == BEFORE { return true }
+    let k = d.nodes[i].first
+    while k != NONE {
+        if d.nodes[k.to_u64()].kind == .Element { if count_to(d, c, k, n, which, name, mut list) { return true } }
+        k = d.nodes[k.to_u64()].next
+    }
+    if c.after[i] != NONE { count_one(c.pool[c.after[i].to_u64()], at, name, mut list) }
+    if at == n { return true }
+    while list.len() > 0 && list[list.len() - 1].up == at { list.truncate(list.len() - 1) }
+    false
+}
+priv fn count_one(st: Style, up: u32, name: str, mut list: Vec<Tally>) {
+    for kind in 0..3u8 { for x in st.counts { if x.kind == kind && x.name == name { tally(kind, x.n, up, mut list) } } }
+}
+priv fn tally(kind: u8, n: i32, up: u32, mut list: Vec<Tally>) {
+    let last = list.len()
+    if last == 0 || (kind == 0 && list[last - 1].up != up) { list.push(Tally { up, n }); return }
+    if kind == 1 { list[last - 1].n += n } else { list[last - 1].n = n }
+}
+/// What lists do to `list-item` by themselves.
+priv fn count_item(d: Doc, c: Cascade, at: u32, up: u32, mut list: Vec<Tally>) {
+    let tag = d.nodes[at.to_u64()].tag
+    if tag == "ol" || tag == "ul" || tag == "menu" {
+        let first: i32 = 1
+        if d.has(at, "reversed") { first = 0; let k = d.nodes[at.to_u64()].first; while k != NONE { if d.nodes[k.to_u64()].tag == "li" { first += 1 }; k = d.nodes[k.to_u64()].next } }
+        if d.has(at, "start") { first = number(d.attr(at, "start")).to_i32() }
+        tally(0, if d.has(at, "reversed") { first + 1 } else { first - 1 }, up, mut list)
+        return
+    }
+    let st = c.pool[c.of[at.to_u64()].to_u64()]
+    if !st.marker { return }
+    for x in st.counts { if x.name == "list-item" { return } }
+    tally(1, if up != NONE && d.has(up, "reversed") { -1 } else { 1 }, up, mut list)
+    if tag == "li" && d.has(at, "value") { tally(2, number(d.attr(at, "value")).to_i32(), up, mut list) }
+}
+
+pub fn read_counter_style(name: str, list: Vec<Decl>) -> Counting {
+    let out = Counting { name: name.clone() }
+    for d in list {
+        match d.prop {
+            "system" => { let w = words(d.value); out.how = match w[0] { "cyclic" => 1, "numeric" => 2, "alphabetic" => 3, "additive" => 4, "fixed" => 5, "extends" => 6, _ => 0 }; if w.len() > 1 { out.of = w[1].clone() } }
+            "symbols" => for w in pieces(d.value) { out.signs.push(css_escapes(unquote(w))) }
+            "additive-symbols" => for p in split(d.value, ',') { let w = pieces(p); if w.len() > 1 { let k: u64 = if is_digit(w[0].byte(0)) { 0 } else { 1 }; out.worth.push(number(w[k]).to_i32()); out.signs.push(css_escapes(unquote(w[1 - k]))) } }
+            "prefix" => out.before = css_escapes(unquote(d.value))
+            "suffix" => out.after = css_escapes(unquote(d.value))
+            "pad" => { let w = pieces(d.value); if w.len() > 1 { let k: u64 = if is_digit(w[0].byte(0)) { 0 } else { 1 }; out.pad = number(w[k]).to_i32(); out.fill = css_escapes(unquote(w[1 - k])) } }
+            _ => ()
+        }
+    }
+    out
+}
+priv fn sign_at(sh: Sheet, how: str) -> Option<u64> { let k = sh.signs.len(); while k > 0 { k -= 1; if sh.signs[k].name == how { return .Some(k) } }; .None }
+/// A number in a style of the page or of the browser.
+pub fn count_in(sh: Sheet, n: i32, how: str) -> str {
+    let .Some(k) = sign_at(sh, how) else { return count_text(n, how) }
+    let g = sh.signs[k].clone()
+    let size = g.signs.len().to_i32()
+    if g.how != 6 && size == 0 { return "$n" }
+    let out: str = ""
+    match g.how {
+        6 => out = if g.of == how { "$n" } else { count_in(sh, n, g.of) }
+        1 => out = g.signs[(((n - 1) % size + size) % size).to_u64()].clone()
+        2 => { let v = if n < 0 { -n } else { n }; loop { out = "${g.signs[(v % size).to_u64()]}$out"; v /= size; if v == 0 { break } }; if n < 0 { out = "-$out" } }
+        3 => { if n < 1 { return "$n" }; let v = n; while v > 0 { v -= 1; out = "${g.signs[(v % size).to_u64()]}$out"; v /= size } }
+        4 => { let v = n; for i in 0..g.signs.len() { while g.worth[i] > 0 && v >= g.worth[i] { out.push(g.signs[i]); v -= g.worth[i] }; if n == 0 && g.worth[i] == 0 { out.push(g.signs[i]) } }; if v != 0 { return "$n" } }
+        5 => { let first: i32 = if g.of == "" { 1 } else { number(g.of).to_i32() }; if n < first || n - first >= size { return "$n" }; out = g.signs[(n - first).to_u64()].clone() }
+        _ => { if n < 1 { return "$n" }; for _ in 0..(n - 1) / size + 1 { out.push(g.signs[((n - 1) % size).to_u64()]) } }
+    }
+    let have: i32 = 0
+    let i: u64 = 0
+    while i < out.len() { let _ = next_char(out, mut i); have += 1 }
+    while have < g.pad { out = "${g.fill}$out"; have += 1 }
+    out
+}
+pub fn marker_in(sh: Sheet, n: i32, how: str) -> str { if sign_at(sh, how) is .Some(k) { "${sh.signs[k].before}${count_in(sh, n, how)}${sh.signs[k].after}" } else { marker_text(n, how) } }
+
+/// A number the way a `list-style-type` writes it.
+pub fn count_text(n: i32, how: str) -> str {
+    match how {
+        "disc" => "•", "circle" => "◦", "square" => "▪", "none" => "", "disclosure-closed" => "▸", "disclosure-open" => "▾"
+        "decimal-leading-zero" => if n >= 0 && n < 10 { "0$n" } else { "$n" }
+        "lower-alpha" | "lower-latin" => letters(n, 97, 26), "upper-alpha" | "upper-latin" => letters(n, 65, 26)
+        "lower-greek" => if n < 1 { "$n" } else { greek(n) }
+        "lower-roman" => lower(roman(n)), "upper-roman" => roman(n)
+        "arabic-indic" => digits_from(n, 0x660), "persian" | "urdu" => digits_from(n, 0x6f0), "devanagari" | "hindi" => digits_from(n, 0x966), "bengali" => digits_from(n, 0x9e6)
+        "thai" => digits_from(n, 0xe50), "khmer" | "cambodian" => digits_from(n, 0x17e0), "lao" => digits_from(n, 0xed0), "myanmar" => digits_from(n, 0x1040), "tibetan" => digits_from(n, 0xf20)
+        "cjk-decimal" => han_digits(n), "hiragana" => kana(n, 0), "katakana" => kana(n, 0x60)
+        _ => "$n"
+    }
+}
+priv fn letters(n: i32, first: u32, size: i32) -> str {
+    if n < 1 { return "$n" }
+    let out: str = ""
+    let v = n
+    while v > 0 { v -= 1; out = "${std.text.from_scalar(first + (v % size).to_u32())}$out"; v /= size }
+    out
+}
+/// The Greek alphabet, without the sigma that ends words.
+priv fn greek(n: i32) -> str {
+    let out: str = ""
+    let v = n
+    while v > 0 { v -= 1; let k = (v % 24).to_u32(); out = "${std.text.from_scalar(0x3b1 + k + (if k > 16 { 1u32 } else { 0 }))}$out"; v /= 24 }
+    out
+}
+priv fn roman(n: i32) -> str {
+    if n < 1 || n > 3999 { return "$n" }
+    let out: str = ""
+    let v = n
+    for x in [(1000i32, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")] { while v >= x.0 { out.push(x.1); v -= x.0 } }
+    out
+}
+priv fn digits_from(n: i32, zero: u32) -> str {
+    let out: str = ""
+    let s: str = "$n"
+    for i in 0..s.len() { let b = s.byte(i).to_u32(); out.push(std.text.from_scalar(if b >= 48 && b <= 57 { zero + b - 48 } else { b })) }
+    out
+}
+priv fn han_digits(n: i32) -> str {
+    let all: [u32; 10] = [0x3007, 0x4e00, 0x4e8c, 0x4e09, 0x56db, 0x4e94, 0x516d, 0x4e03, 0x516b, 0x4e5d]
+    let out: str = ""
+    let s: str = "$n"
+    for i in 0..s.len() { let b = s.byte(i).to_u32(); out.push(std.text.from_scalar(if b >= 48 && b <= 57 { all[(b - 48).to_u64()] } else { b })) }
+    out
+}
+priv fn kana(n: i32, by: u32) -> str {
+    let all = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわゐゑをん"
+    if n < 1 || n > 48 { return "$n" }
+    let i = (n - 1).to_u64() * 3
+    std.text.from_scalar(next_char(all, mut i) + by)
+}
+/// The marker of a list item: the number and what follows it.
+pub fn marker_text(n: i32, how: str) -> str {
+    if how.byte(0) == '"' || how.byte(0) == '\'' { return css_escapes(unquote(how)) }
+    let v = count_text(n, how)
+    match how { "disclosure-closed" | "disclosure-open" => "$v ", "cjk-decimal" | "hiragana" | "katakana" => "$v、", _ => "$v. " }
+}
+
+/// The style of a pseudo element that only the box tree knows about, or none when no rule names it.
+pub fn Cascade.part_style(mut c: Cascade, d: Doc, n: u32, which: u8, up: u32) -> Option<Style> {
+    if !c.sheet.parts { return .None }
+    let rules = c.sheet.hits(d, n, which)
+    if rules.len() == 0 { return .None }
+    let list: Vec<Decl> = []
+    let late: Vec<Decl> = []
+    for r in rules { put_rule(c.sheet.blocks[c.sheet.rules[r.to_u64()].decls.to_u64()], mut list, mut late) }
+    list.append_move(move late)
+    let vars = c.pool[up.to_u64()].vars
+    c.fill_vars(mut list, vars)
+    let st = Style { inh: c.pool[up.to_u64()].inh.clone(), vars }
+    let u = c.units_at(d, n)
+    c.set_all(mut st, list, up, u)
+    .Some(st)
+}
+
+test "counters nest, and numbers are written many ways" {
+    assert count_text(28, "lower-alpha") == "ab" && count_text(1994, "upper-roman") == "MCMXCIV" && count_text(18, "lower-greek") == "σ" && count_text(7, "decimal-leading-zero") == "07"
+    assert marker_text(3, "decimal") == "3. " && marker_text(3, "'- '") == "- " && count_text(12, "arabic-indic") == "١٢"
+    let d = Doc.new()
+    let html = d.html
+    d.parse(html, "<style>div{counter-reset:s}p{counter-increment:s 2}</style><ol start=4><li>a<li>b<ol><li id=x>c</ol></ol><div><p>a<p id=y>b<div><p id=z>c</div></div>")
+    let c = Cascade.new(100.0, 100.0)
+    for s in d.select(html, parse_selectors("style"), false) { c.sheet.parse(d.text_of(s)) }
+    c.run(d)
+    let x = d.select(html, parse_selectors("#x"), true)[0]
+    let y = d.select(html, parse_selectors("#y"), true)[0]
+    let z = d.select(html, parse_selectors("#z"), true)[0]
+    assert counter_values(d, c, x, REAL, "list-item") == [5, 1]
+    assert counter_values(d, c, y, REAL, "s") == [4]
+    assert counter_values(d, c, z, REAL, "s").len() == 2
+}

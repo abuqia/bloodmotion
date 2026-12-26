@@ -1,0 +1,405 @@
+namespace kilat.font
+
+// The tables GSUB, GPOS and GDEF share: coverage, glyph classes, lookups and the plan that orders them.
+
+priv const NOT_COVERED: u64 = 0xFFFFFFFF
+
+/// A glyph's index in a Coverage table.
+priv fn coverage(d: [u8], at: u64, glyph: u64) -> u64 {
+    if at == 0 { return NOT_COVERED }
+    let ranged = be16(d, at) == 2
+    let size: u64 = if ranged { 6 } else { 2 }
+    let lo: u64 = 0
+    let hi = fit(d, at + 4, be16(d, at + 2), size)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let row = at + 4 + mid * size
+        let first = be16(d, row)
+        if glyph < first {
+            hi = mid
+        } else if glyph > if ranged { be16(d, row + 2) } else { first } {
+            lo = mid + 1
+        } else {
+            return if ranged { be16(d, row + 4) + glyph - first } else { mid }
+        }
+    }
+    NOT_COVERED
+}
+
+/// A glyph's class in a ClassDef table, 0 when it is not listed.
+priv fn class_of(d: [u8], at: u64, glyph: u64) -> u64 {
+    if at == 0 { return 0 }
+    if be16(d, at) == 1 {
+        let first = be16(d, at + 2)
+        if glyph < first || glyph - first >= be16(d, at + 4) { return 0 }
+        return be16(d, at + 6 + (glyph - first) * 2)
+    }
+    let lo: u64 = 0
+    let hi = fit(d, at + 4, be16(d, at + 2), 6)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let row = at + 4 + mid * 6
+        if glyph < be16(d, row) {
+            hi = mid
+        } else if glyph > be16(d, row + 2) {
+            lo = mid + 1
+        } else {
+            return be16(d, row + 4)
+        }
+    }
+    0
+}
+
+/// GDEF classes as the bits a lookup flag uses to skip them.
+priv const BASE: u8 = 2
+priv const LIGATURE: u8 = 4
+priv const MARK: u8 = 8
+
+/// Every glyph's GDEF class, spread out so that looking one up costs one read.
+priv fn spread_classes(d: [u8], at: u64, glyphs: u64) -> Vec<u8> {
+    if at == 0 { return [] }
+    let out = Vec.filled<u8>(glyphs, 0)
+    if be16(d, at) == 1 {
+        let first = be16(d, at + 2)
+        for k in 0..fit(d, at + 6, be16(d, at + 4), 2) {
+            if first + k < glyphs { out[first + k] = class_bit(be16(d, at + 6 + k * 2)) }
+        }
+        return out
+    }
+    let next: u64 = 0
+    for k in 0..fit(d, at + 4, be16(d, at + 2), 6) {
+        let row = at + 4 + k * 6
+        let first = be16(d, row)
+        if first < next { break }
+        next = be16(d, row + 2) + 1
+        for g in first..std.num.min(std.num.max(next, first), glyphs) { out[g] = class_bit(be16(d, row + 4)) }
+    }
+    out
+}
+priv fn class_bit(class: u64) -> u8 {
+    match class {
+        1 => BASE
+        2 => LIGATURE
+        3 => MARK
+        _ => 0
+    }
+}
+
+fn Font.gdef_store(f: Font) -> u64 {
+    let at = f.t.gdef.at
+    if f.t.gdef.has() && be32(f.data, at) >= 0x00010003 { link32(f.data, at, at + 14) } else { 0 }
+}
+fn Font.mark_class(f: Font, glyph: u64) -> u64 {
+    let at = f.t.gdef.at
+    if f.t.gdef.has() { class_of(f.data, link16(f.data, at, at + 10), glyph) } else { 0 }
+}
+fn Font.in_mark_set(f: Font, set: u64, glyph: u64) -> bool {
+    let d: [u8] = f.data
+    let at = f.t.gdef.at
+    if !f.t.gdef.has() || be32(d, at) < 0x00010002 { return false }
+    let sets = link16(d, at, at + 12)
+    if sets == 0 || set >= be16(d, sets + 2) { return false }
+    coverage(d, link32(d, sets, sets + 4 + set * 4), glyph) != NOT_COVERED
+}
+
+/// A small filter over glyph ids. It may say yes wrongly but never no.
+@derive(Copy)
+struct Digest {
+    a: u64 = 0
+    b: u64 = 0
+    c: u64 = 0
+}
+fn Digest.add(mut s: Digest, first: u64, last: u64) {
+    s.a |= digest_bits(first, last, 0)
+    s.b |= digest_bits(first, last, 4)
+    s.c |= digest_bits(first, last, 9)
+}
+priv fn digest_bits(first: u64, last: u64, shift: u64) -> u64 {
+    let lo = first >> shift
+    let hi = last >> shift
+    if hi < lo { return 0 }
+    if hi - lo >= 63 { return std.u64.MAX }
+    let run = (1u64 << (hi - lo + 1)) - 1
+    std.u64.rotate_left(run, lo & 63)
+}
+@inline
+fn Digest.may(s: Digest, g: u64) -> bool {
+    (s.a >> (g & 63)) & (s.b >> ((g >> 4) & 63)) & (s.c >> ((g >> 9) & 63)) & 1 != 0
+}
+fn Digest.of_coverage(d: [u8], at: u64) -> Digest {
+    let s = Digest {}
+    if at == 0 { return s }
+    let ranged = be16(d, at) == 2
+    let size: u64 = if ranged { 6 } else { 2 }
+    for k in 0..fit(d, at + 4, be16(d, at + 2), size) {
+        let first = be16(d, at + 4 + k * size)
+        s.add(first, if ranged { be16(d, at + 6 + k * size) } else { first })
+    }
+    s
+}
+
+/// One subtable, its extension wrapper removed.
+@derive(Copy)
+struct Sub {
+    at: u64
+    starts: Digest
+}
+
+/// `kind` is a GSUB or GPOS lookup type.
+struct Lookup {
+    kind: u64
+    flag: u64
+    mark_set: u64
+    subs: Vec<Sub>
+    starts: Digest
+}
+
+/// Which of the two layout tables is at work.
+@derive(Copy, Eq)
+enum Side { Sub, Pos }
+
+/// Every lookup of a table, ready to run. Contextual lookups call the others by index.
+priv fn read_lookups(d: [u8], t: Span, side: Side) -> Vec<Lookup> {
+    let out: Vec<Lookup> = []
+    let list = link16(d, t.at, t.at + 8)
+    if !t.has() || list == 0 { return out }
+    let budget: u64 = 4_000_000
+    for k in 0..fit(d, list + 2, be16(d, list), 2) {
+        out.push(read_lookup(d, link16(d, list, list + 2 + k * 2), side, mut budget))
+    }
+    out
+}
+
+priv fn read_lookup(d: [u8], at: u64, side: Side, mut budget: u64) -> Lookup {
+    let k = Lookup { kind: 0, flag: 0, mark_set: 0, subs: [], starts: Digest {} }
+    if at == 0 { return k }
+    let wrapped = be16(d, at) == if side == .Sub { 7 } else { 9 }
+    let count = fit(d, at + 6, be16(d, at + 4), 2)
+    k.kind = be16(d, at)
+    k.flag = be16(d, at + 2)
+    k.mark_set = be16(d, at + 6 + count * 2)
+    for s in 0..count {
+        let sub = at + be16(d, at + 6 + s * 2)
+        if wrapped {
+            k.kind = be16(d, sub + 2)
+            sub += be32(d, sub + 4)
+        }
+        let cover = first_coverage(d, sub, k.kind + if side == .Sub { 2 } else { 0 })
+        let cost = be16(d, cover + 2) + 1
+        if cost > budget { break }
+        budget -= cost
+        let starts = Digest.of_coverage(d, cover)
+        k.starts.a |= starts.a
+        k.starts.b |= starts.b
+        k.starts.c |= starts.c
+        k.subs.push(Sub { at: sub, starts })
+    }
+    k
+}
+
+/// The coverage of a subtable's first glyph. `context` numbers types the GPOS way: 7 context, 8 chained.
+priv fn first_coverage(d: [u8], sub: u64, context: u64) -> u64 {
+    if be16(d, sub) == 3 && context == 7 { return link16(d, sub, sub + 6) }
+    if be16(d, sub) == 3 && context == 8 { return link16(d, sub, sub + 6 + be16(d, sub + 2) * 2) }
+    link16(d, sub, sub + 2)
+}
+
+/// A feature to apply, or with `value` 0 one to leave out.
+pub struct Feature {
+    pub tag: str
+    pub value: u32
+}
+@derive(Copy, Eq)
+struct Want {
+    tag: u64
+    value: u64
+    mask: u32 = ALL
+}
+
+/// Glyphs carry these bits so that the parts of a fraction can take different features.
+priv const ALL: u32 = 1
+priv const NUMERATOR: u32 = 2
+priv const DENOMINATOR: u32 = 4
+priv const FRACTION: u32 = 8
+/// And the four forms of an Arabic letter.
+priv const ISOL: u32 = 16
+priv const FINA: u32 = 32
+priv const MEDI: u32 = 64
+priv const INIT: u32 = 128
+
+/// One lookup's turn. `order` is the stage, then the lookup index. `value` picks among alternates.
+@derive(Copy)
+struct Pick {
+    order: u64
+    value: u64
+    mask: u32
+}
+fn Pick.lookup(p: Pick) -> u64 { p.order & 0xFFFF }
+
+/// Everything about shaping one script with one set of features, worked out once.
+struct Plan {
+    script: u64
+    /// The caller's changes to the default features, which name the plan together with `script`.
+    changes: Vec<Want>
+    gsub: Vec<Pick>
+    gpos: Vec<Pick>
+    /// Use the `kern` table, because GPOS has no kerning for this script.
+    kern: bool
+    fractions: bool
+}
+
+priv const DEFAULTS: str = "rvrnltraltrmabvmblwmccmploclmarkmkmkrligcaltcligcursdistkernligarclt"
+
+/// The features in force: Chrome's defaults, the masked ones of automatic fractions, then the caller's changes.
+priv fn wanted(changes: [Want]) -> Vec<Want> {
+    let out: Vec<Want> = []
+    for k in 0..DEFAULTS.len() / 4 { out.push(Want { tag: tag(DEFAULTS[k * 4..k * 4 + 4]), value: 1 }) }
+    out.push(Want { tag: tag("numr"), value: 1, mask: NUMERATOR })
+    out.push(Want { tag: tag("dnom"), value: 1, mask: DENOMINATOR })
+    out.push(Want { tag: tag("frac"), value: 1, mask: FRACTION })
+    out.push(Want { tag: tag("isol"), value: 1, mask: ISOL })
+    out.push(Want { tag: tag("fina"), value: 1, mask: FINA })
+    out.push(Want { tag: tag("medi"), value: 1, mask: MEDI })
+    out.push(Want { tag: tag("init"), value: 1, mask: INIT })
+    for c in changes {
+        out.retain { w => w.tag != c.tag }
+        out.push(c)
+    }
+    out
+}
+
+fn Font.plan(f: Font, coords: [i32], script: u64, move changes: Vec<Want>) -> Plan {
+    let wants = wanted(changes)
+    let (gsub, subs) = f.picks(.Sub, coords, script, wants)
+    let (gpos, places) = f.picks(.Pos, coords, script, wants)
+    let kern = tag("kern")
+    let kerning = false
+    for w in wants {
+        if w.tag == kern && w.value > 0 { kerning = true }
+    }
+    Plan {
+        script
+        changes
+        gsub
+        gpos
+        kern: kerning && !places.contains(kern) && f.t.kern.has()
+        fractions: subs.contains(tag("frac")) || (subs.contains(tag("numr")) && subs.contains(tag("dnom")))
+    }
+}
+
+/// Whether the font has small capitals of its own for Latin letters.
+pub fn Font.has_small_caps(f: Font) -> bool {
+    let (_, found) = f.picks(.Sub, [], tag("latn"), [])
+    found.contains(tag("smcp"))
+}
+/// The lookups that `wants` turns on, in the order they apply, and the features the font has.
+fn Font.picks(f: Font, side: Side, coords: [i32], script: u64, wants: [Want]) -> (Vec<Pick>, Vec<u64>) {
+    let d: [u8] = f.data
+    let picks: Vec<Pick> = []
+    let found: Vec<u64> = []
+    let t = if side == .Sub { f.t.gsub } else { f.t.gpos }
+    let lang = language_system(d, t, script)
+    let list = link16(d, t.at, t.at + 6)
+    if lang == 0 || list == 0 { return (picks, found) }
+    let swaps = feature_swaps(d, t, coords)
+    let forced = be16(d, lang + 2)
+    for k in 0..fit(d, lang + 6, be16(d, lang + 4), 2) + 1 {
+        let index = if k == 0 { forced } else { be16(d, lang + 4 + k * 2) }
+        if index >= be16(d, list) { continue }
+        let row = list + 2 + index * 6
+        let name = be32(d, row)
+        let want = Want { tag: name, value: if k == 0 { 1 } else { 0 } }
+        for w in wants {
+            if w.tag == name { want = w }
+        }
+        if !found.contains(name) { found.push(name) }
+        if want.value == 0 { continue }
+        let feature = swapped(d, swaps, index, link16(d, list, row + 4))
+        // Variation alternates apply before anything else sees the glyphs.
+        // The forms of Arabic letters come before what joins them, one after the other.
+        let stage: u64 = if name == tag("rvrn") { 0 } else if script != 0x61726162 || side == .Pos { 1 }
+            else if name == tag("ccmp") || name == tag("locl") { 1 } else if name == tag("isol") { 2 } else if name == tag("fina") { 3 } else if name == tag("medi") { 4 } else if name == tag("init") { 5 } else if name == tag("rlig") { 6 } else { 7 }
+        for q in 0..fit(d, feature + 4, be16(d, feature + 2), 2) {
+            let order = (stage << 16) | be16(d, feature + 4 + q * 2)
+            merge_pick(mut picks, Pick { order, value: want.value, mask: want.mask })
+        }
+    }
+    let known = if side == .Sub { f.subs.len() } else { f.places.len() }
+    picks.retain { p => p.lookup() < known }
+    picks.sort_by { a, b => a.order.cmp(b.order) }
+    (picks, found)
+}
+
+priv fn merge_pick(mut picks: Vec<Pick>, p: Pick) {
+    for q in mut picks {
+        if q.order == p.order {
+            q.value = std.num.max(q.value, p.value)
+            q.mask |= p.mask
+            return
+        }
+    }
+    picks.push(p)
+}
+
+/// The default language system of a script, falling back the way HarfBuzz does.
+priv fn language_system(d: [u8], t: Span, script: u64) -> u64 {
+    let list = link16(d, t.at, t.at + 4)
+    if !t.has() || list == 0 { return 0 }
+    for want in [script, tag("DFLT"), tag("dflt"), tag("latn")] {
+        for k in 0..fit(d, list + 2, be16(d, list), 6) {
+            let row = list + 2 + k * 6
+            if be32(d, row) == want {
+                let at = link16(d, list, row + 4)
+                return link16(d, at, at)
+            }
+        }
+    }
+    0
+}
+
+/// The feature table swaps that hold at this variation position, 0 when none do.
+priv fn feature_swaps(d: [u8], t: Span, coords: [i32]) -> u64 {
+    if be32(d, t.at) < 0x00010001 || coords.len() == 0 { return 0 }
+    let at = link32(d, t.at, t.at + 10)
+    if at == 0 { return 0 }
+    for k in 0..fit(d, at + 8, be32(d, at + 4), 8) {
+        let row = at + 8 + k * 8
+        if conditions_hold(d, link32(d, at, row), coords) { return link32(d, at, row + 4) }
+    }
+    0
+}
+priv fn conditions_hold(d: [u8], set: u64, coords: [i32]) -> bool {
+    if set == 0 { return true }
+    for k in 0..fit(d, set + 2, be16(d, set), 4) {
+        let c = link32(d, set, set + 2 + k * 4)
+        let axis = be16(d, c + 2)
+        if be16(d, c) != 1 || axis >= coords.len() { return false }
+        if coords[axis] < si16(d, c + 4) || coords[axis] > si16(d, c + 6) { return false }
+    }
+    true
+}
+priv fn swapped(d: [u8], swaps: u64, index: u64, plain: u64) -> u64 {
+    if swaps == 0 { return plain }
+    for k in 0..fit(d, swaps + 6, be16(d, swaps + 4), 6) {
+        let row = swaps + 6 + k * 6
+        if be16(d, row) == index { return link32(d, swaps, row + 2) }
+    }
+    plain
+}
+
+test "a digest never misses what was added" {
+    let s = Digest {}
+    s.add(60, 70)
+    s.add(5000, 5000)
+    assert s.may(60) && s.may(64) && s.may(70) && s.may(5000)
+    assert !s.may(300)
+}
+
+test "coverage and classes read both formats" {
+    let list: Vec<u8> = b"\x00\x01\x00\x02\x00\x05\x00\x09"
+    let ranges: Vec<u8> = b"\x00\x00\x00\x02\x00\x01\x00\x05\x00\x09\x00\x03"
+    // The leading pad keeps the table off offset 0, which means null.
+    let padded: Vec<u8> = b"\x00\x00\x00\x01\x00\x02\x00\x05\x00\x09"
+    assert coverage(padded, 2, 9) == 1 && coverage(padded, 2, 6) == NOT_COVERED && coverage(list, 0, 5) == NOT_COVERED
+    assert coverage(ranges, 2, 7) == 5 && class_of(ranges, 2, 7) == 3 && class_of(ranges, 2, 10) == 0
+}

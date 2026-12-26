@@ -1,0 +1,13 @@
+<!-- at 1.2 -->
+<html><head><style>.b{position:absolute;left:0;width:40px;height:30px;background:#e4572e}</style></head><body style="margin:0"><div id="root" data-composition-id="main" data-start="0" data-duration="3" data-width="400" data-height="200" style="position:relative;width:400px;height:200px;overflow:hidden;background:#fff">
+<div class="b" id="a" style="top:5px"></div><div class="b" id="b" style="top:45px;background:#2e86ab"></div>
+<canvas id="c" width="400" height="60" style="position:absolute;left:0;top:85px"></canvas>
+<div id="clip" class="clip" data-start="1" data-duration="1" style="position:absolute;left:0;top:155px;width:60px;height:30px;background:#7fb069"></div>
+</div><script>
+const $ = id => document.getElementById(id), x = $('c').getContext('2d');
+addEventListener('hf-seek', e => { $('a').style.left = e.detail.time * 100 + 'px'; });
+// Drawing that takes a while: the picture waits for it.
+addEventListener('hf-seek', e => { const t = e.detail.time; e.detail.waitUntil((async () => { await null; await new Promise(r => queueMicrotask(r)); $('b').style.left = t * 150 + 'px'; x.clearRect(0, 0, 400, 60); x.fillStyle = '#9b5de5'; x.beginPath(); x.arc(30 + t * 120, 30, 25, 0, 7); x.fill(); })()); });
+addEventListener('hf-seek', () => { $('clip').textContent = window.__hfThreeTime.toFixed(1); });
+window.__timelines = {};
+</script></body></html>

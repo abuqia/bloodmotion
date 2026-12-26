@@ -1,0 +1,42 @@
+<html><head><style>
+.c{position:absolute;width:200px;height:150px;background:#e8ecf4;overflow:hidden}
+.p{position:absolute;inset:0;perspective:500px}
+.s{position:absolute;inset:0;transform-style:preserve-3d}
+.a,.b,.d{position:absolute;width:90px;height:80px;left:30px;top:20px;background:#e4572e}
+.b{left:70px;top:45px;background:#2e86ab}
+.d{left:50px;top:32px;background:#f2c14e}
+.t{position:absolute;left:4px;top:4px;width:30px;height:20px;background:#111}
+</style></head><body style="margin:0"><div id="root" data-composition-id="main" data-start="0" data-duration="2" data-width="800" data-height="600" style="position:relative;width:800px;height:600px;overflow:hidden;background:#fff">
+<!-- 1 perspective without a 3D scene: painting order, whatever the depth -->
+<div class="c" style="left:0;top:0"><div class="p"><div class="a" style="transform:translateZ(80px)"></div><div class="b" style="transform:translateZ(-80px)"></div></div></div>
+<!-- 2 the same in a scene: by depth -->
+<div class="c" style="left:200px;top:0"><div class="p"><div class="s"><div class="a" style="transform:translateZ(80px)"></div><div class="b" style="transform:translateZ(-80px)"></div></div></div></div>
+<!-- 3 in one plane: painting order -->
+<div class="c" style="left:400px;top:0"><div class="p"><div class="s" style="transform:rotateY(30deg)"><div class="a"></div><div class="b"></div><div class="d"></div></div></div></div>
+<!-- 4 in one plane, seen from behind -->
+<div class="c" style="left:600px;top:0"><div class="p"><div class="s" style="transform:rotateY(150deg)"><div class="a"></div><div class="b"></div><div class="d"></div></div></div></div>
+<!-- 5 scenes in a scene share their depth -->
+<div class="c" style="left:0;top:150px"><div class="p"><div class="s"><div class="s" style="transform:translateZ(10px)"><div class="a" style="transform:translateZ(-60px)"></div><div class="d" style="transform:translateZ(60px)"></div></div><div class="s"><div class="b" style="transform:translateZ(20px)"></div></div></div></div></div>
+<!-- 6 a flat child keeps what is turned inside it -->
+<div class="c" style="left:200px;top:150px"><div class="p"><div class="s"><div style="position:absolute;inset:0"><div class="a" style="transform:translateZ(90px) rotateY(40deg)"></div></div><div class="b" style="transform:translateZ(20px)"></div></div></div></div>
+<!-- 7 a child in the flow -->
+<div class="c" style="left:400px;top:150px"><div class="p"><div class="s" style="transform:rotateX(35deg)"><div style="width:120px;height:70px;background:#7fb069"><div class="t" style="transform:translateZ(50px)"></div></div><div class="b" style="transform:translateZ(-30px)"></div></div></div></div>
+<!-- 8 a hidden back on the scene itself -->
+<div class="c" style="left:600px;top:150px"><div class="p"><div class="s" style="transform:rotateY(180deg);backface-visibility:hidden;background:#b8a1d9"><div class="a" style="transform:translateZ(20px)"></div><div class="b" style="transform:rotateY(180deg)"></div></div></div></div>
+<!-- 9 see-through scene: its children are flat -->
+<div class="c" style="left:0;top:300px"><div class="p"><div class="s" style="opacity:.7;transform:rotateY(35deg)"><div class="a" style="transform:translateZ(80px)"></div><div class="b" style="transform:translateZ(-80px)"></div></div></div></div>
+<!-- 10 a clipping scene is flat too -->
+<div class="c" style="left:200px;top:300px"><div class="p"><div class="s" style="overflow:hidden;transform:rotateY(35deg);background:#cfd8dc"><div class="a" style="transform:translateZ(80px)"></div><div class="b" style="transform:translateZ(-80px)"></div></div></div></div>
+<!-- 11 z-index against depth -->
+<div class="c" style="left:400px;top:300px"><div class="p"><div class="s"><div class="a" style="transform:translateZ(-40px);z-index:5"></div><div class="b" style="transform:translateZ(40px);z-index:1"></div><div class="d" style="z-index:9"></div></div></div></div>
+<!-- 12 the scene's own ground lies between its children -->
+<div class="c" style="left:600px;top:300px"><div class="p"><div class="s" style="background:#7fb069;inset:30px"><div class="a" style="transform:translateZ(-60px);left:-20px;top:-20px"></div><div class="b" style="transform:translateZ(60px)"></div></div></div></div>
+<!-- 13 big tilted planes, whose middles mislead -->
+<div class="c" style="left:0;top:450px"><div class="p" style="perspective:400px"><div class="s"><div class="a" style="left:10px;top:60px;width:180px;height:120px;transform-origin:50% 0;transform:rotateX(75deg)"></div><div class="b" style="left:80px;top:30px;width:40px;height:60px;transform:translateZ(30px)"></div></div></div></div>
+<!-- 14 a group between scene and child -->
+<div class="c" style="left:200px;top:450px"><div class="p"><div class="s"><div style="position:absolute;inset:0;opacity:.8"><div class="a" style="transform:translateZ(90px)"></div></div><div class="b" style="transform:translateZ(20px)"></div></div></div></div>
+<!-- 15 no perspective -->
+<div class="c" style="left:400px;top:450px"><div class="s" style="transform:rotateX(-30deg) rotateY(35deg)"><div class="a" style="transform:translateZ(40px)"></div><div class="b" style="transform:rotateY(90deg) translateZ(40px)"></div><div class="d" style="transform:translateZ(-40px)"></div></div></div>
+<!-- 16 text in the scene's own plane -->
+<div class="c" style="left:600px;top:450px"><div class="p"><div class="s" style="transform:rotateY(-30deg);font:700 34px sans-serif;color:#222">Halo dunia<div class="b" style="transform:translateZ(-20px)"></div><div class="d" style="transform:translateZ(40px);top:60px"></div></div></div></div>
+</div><script>window.__timelines={}</script></body></html>

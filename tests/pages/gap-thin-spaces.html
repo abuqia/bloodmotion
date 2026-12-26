@@ -1,0 +1,10 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Spaces the font does not have: Chrome gives them their own widths</title><style>
+@font-face{font-family:Mono;src:url(jetbrains-mono.woff2)}@font-face{font-family:Gar;src:url(eb-garamond-italic.woff2)}
+body{margin:0;background:#fff}div p{margin:0;height:30px;white-space:pre;font:22px/30px Mono}canvas{position:absolute;left:300px;top:0}</style></head><body>
+<div data-composition-id="main" data-width="600" data-height="240" data-duration="1"><div id="a"></div><canvas id="c" width="300" height="240"></canvas></div><script>
+const g = document.getElementById('c').getContext('2d'), a = document.getElementById('a');
+document.fonts.load('22px Mono').then(() => document.fonts.load('22px Gar')).then(() => ['\u2002', '\u2009', '\u200a', '\u2003', '\u202f', '\u2007'].forEach((s, i) => {
+  const t = 'ab' + s + 'cd' + s + 'ef' + s + 'g'; const p = document.createElement('p'); p.textContent = t; if (i % 2) p.style.fontFamily = 'Gar'; a.append(p);
+  g.font = '22px ' + (i % 2 ? 'Gar' : 'Mono'); g.fillStyle = '#000'; g.fillText(t, 10, 22 + i * 30);
+}));
+</script></body></html>

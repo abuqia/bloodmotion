@@ -1,0 +1,486 @@
+namespace kilat.dom
+
+/// An item and the tracks it covers.
+@derive(Copy)
+priv struct Cell { box: u32, r: u64, c: u64, rn: u64, cn: u64 }
+
+priv fn grid_tracks(t: Tracks, room: f32, gap: f32) -> Vec<Track> {
+    let out = t.list.clone()
+    if t.fill_at < 0 || t.fill.len() == 0 { return out }
+    let one: f32 = 0.0
+    for x in t.fill { one += most(1.0, if x.hi.kind == FIXED && x.fr == 0.0 { most(x.hi.of(room), if x.lo.kind == FIXED { x.lo.of(room) } else { 0.0 }) } else { x.lo.of(room) }) + gap }
+    let rest = room + gap
+    for x in t.list { rest -= (if x.hi.kind == FIXED { x.hi.of(room) } else { x.lo.of(room) }) + gap }
+    let n = if is_open(room) { 1u64 } else { std.num.max(1, std.f32.floor(rest / one).to_u64()) }
+    let at = t.fill_at.to_u64()
+    for k in 0..n { for q in 0..t.fill.len() { let _ = try out.insert(at + k * t.fill.len() + q, t.fill[q]) } }
+    out
+}
+
+priv fn area_span(areas: Vec<Vec<str>>, name: str) -> Option<(u64, u64, u64, u64)> {
+    let hit = false
+    let (r0, c0, r1, c1) = (0u64, 0u64, 0u64, 0u64)
+    for r in 0..areas.len() { for c in 0..areas[r].len() { if areas[r][c] == name { if !hit { r0 = r; c0 = c; hit = true }; r1 = r + 1; c1 = std.num.max(c1, c + 1) } } }
+    if hit { .Some((r0, c0, r1, c1)) } else { .None }
+}
+
+/// Start track (or none) and span along one axis.
+priv fn axis_span(st: Style, axis: u64, count: u64, up: Style) -> (Option<u64>, u64) {
+    if st.lines.len() < 4 { return (.None, 1) }
+    let a: view GridLine = st.lines[axis]
+    let z: view GridLine = st.lines[axis + 2]
+    let start = line_at(a, axis, false, count, up)
+    let end = line_at(z, axis, true, count, up)
+    // `span name` reaches the next line of that name.
+    if start is .Some(p) && z.kind == 2 && z.name != "" { let n = z.n; for x in names_of(up, axis) { if x.0 == z.name && x.1 > p { n -= 1; if n == 0 { return (.Some(p), x.1 - p) } } } }
+    let span = if a.kind == 2 { a.n.to_u64() } else if z.kind == 2 { z.n.to_u64() } else { 1 }
+    if start is .Some(p) && end is .Some(q) { return if q > p { (.Some(p), q - p) } else if q < p { (.Some(q), p - q) } else { (.Some(p), 1) } }
+    if start is .Some(p) { return (.Some(p), span) }
+    if end is .Some(q) { return (.Some(if q >= span { q - span } else { 0 }), span) }
+    (.None, span)
+}
+priv fn names_of(up: Style, axis: u64) -> Vec<(str, u64)> { if axis == 0 { up.rows.names.clone() } else { up.cols.names.clone() } }
+/// The line a value names: by number, by a named area, or by the names in the template. A name that is nowhere stands for the first line after them.
+priv fn line_at(v: GridLine, axis: u64, end: bool, count: u64, up: Style) -> Option<u64> {
+    if v.kind == 1 { return grid_line_at(v.n, count) }
+    if v.kind != 3 { return .None }
+    let base = if v.name.ends_with("-start") { v.name[0..v.name.len() - 6].clone() } else if v.name.ends_with("-end") { v.name[0..v.name.len() - 4].clone() } else { v.name.clone() }
+    if area_span(up.areas, base) is .Some(q) { let last = if base == v.name { end } else { v.name.ends_with("-end") }; return .Some(if axis == 0 { if last { q.2 } else { q.0 } } else { if last { q.3 } else { q.1 } }) }
+    let names = names_of(up, axis)
+    let side: str = if end { "${v.name}-end" } else { "${v.name}-start" }
+    for x in names { if x.0 == side { return .Some(x.1) } }
+    let hits: Vec<u64> = []
+    for x in names { if x.0 == v.name { hits.push(x.1) } }
+    if v.n > 0 && v.n.to_u64() <= hits.len() { return .Some(hits[v.n.to_u64() - 1]) }
+    if v.n < 0 && (-v.n).to_u64() <= hits.len() { return .Some(hits[hits.len() - (-v.n).to_u64()]) }
+    .Some(count + 1)
+}
+priv fn grid_line_at(n: i32, count: u64) -> Option<u64> {
+    if n > 0 { return .Some((n - 1).to_u64()) }
+    let v = count.to_i32() + 1 + n
+    if v >= 0 { .Some(v.to_u64()) } else { .Some(0) }
+}
+
+priv fn free_at(used: Vec<Vec<bool>>, r: u64, c: u64, rn: u64, cn: u64) -> bool {
+    for y in r..r + rn { if y < used.len() { for x in c..c + cn { if x < used[y].len() && used[y][x] { return false } } } }
+    true
+}
+priv fn take_cells(mut used: Vec<Vec<bool>>, r: u64, c: u64, rn: u64, cn: u64) {
+    while used.len() < r + rn { used.push([]) }
+    for y in r..r + rn { while used[y].len() < c + cn { used[y].push(false) }; for x in c..c + cn { used[y][x] = true } }
+}
+
+pub fn Layout.grid_cells(l: Layout, s: Vec<Style>, st: Style, kids: Vec<u32>, cols: u64, rows: u64) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    let used: Vec<Vec<bool>> = []
+    let order = kids.clone()
+    order.sort_by { x, y => s[l.boxes[x.to_u64()].style.to_u64()].order.cmp(s[l.boxes[y.to_u64()].style.to_u64()].order) }
+    let wide_n = std.num.max(1, cols)
+    let tall_n = std.num.max(1, rows)
+    for k in order {
+        let kst = s[l.boxes[k.to_u64()].style.to_u64()]
+        let (r, rn) = axis_span(kst, 0, rows, st)
+        let (c, cn) = axis_span(kst, 1, cols, st)
+        if r is .Some(y) && c is .Some(x) { out.push(Cell { box: k, r: y, c: x, rn, cn }); take_cells(mut used, y, x, rn, cn) }
+        else { out.push(Cell { box: k, r: r ?? 9999, c: c ?? 9999, rn, cn }) }
+        if c is .Some(x) { wide_n = std.num.max(wide_n, x + cn) } else { wide_n = std.num.max(wide_n, cn) }
+        if r is .Some(y) { tall_n = std.num.max(tall_n, y + rn) } else { tall_n = std.num.max(tall_n, rn) }
+    }
+    let (cr, cc) = (0u64, 0u64)
+    // Items bound to a row (or to a column where they flow down) come first, and the others go on from where the last one went.
+    for turn in 0..2u8 { for q in 0..out.len() {
+        let x = out[q]
+        if x.r != 9999 && x.c != 9999 { continue }
+        if (if st.flow_col { x.c != 9999 } else { x.r != 9999 }) != (turn == 0) { continue }
+        if st.dense { cr = 0; cc = 0 }
+        if st.flow_col {
+            if x.c != 9999 { let r: u64 = 0; while !free_at(used, r, x.c, x.rn, x.cn) { r += 1 }; out[q].r = r }
+            else if x.r != 9999 { if x.r < cr { cc += 1 }; cr = x.r; while !free_at(used, x.r, cc, x.rn, x.cn) { cc += 1 }; out[q].c = cc }
+            else { while cr + x.rn > tall_n || !free_at(used, cr, cc, x.rn, x.cn) { cr += 1; if cr + x.rn > tall_n { cr = 0; cc += 1 } }; out[q].r = cr; out[q].c = cc }
+        } else {
+            if x.r != 9999 { let c: u64 = 0; while !free_at(used, x.r, c, x.rn, x.cn) { c += 1 }; out[q].c = c }
+            else if x.c != 9999 { if x.c < cc { cr += 1 }; cc = x.c; while !free_at(used, cr, x.c, x.rn, x.cn) { cr += 1 }; out[q].r = cr }
+            else { while cc + x.cn > wide_n || !free_at(used, cr, cc, x.rn, x.cn) { cc += 1; if cc + x.cn > wide_n { cc = 0; cr += 1 } }; out[q].r = cr; out[q].c = cc }
+        }
+        take_cells(mut used, out[q].r, out[q].c, x.rn, x.cn)
+    } }
+    out
+}
+
+/// What one item asks of the tracks it covers.
+@derive(Copy)
+priv struct Ask {
+    at: u64, n: u64, lo: f32, hi: f32
+    /// How much more it needs to show all of it, for one that cuts off what sticks out and asks for nothing by itself.
+    cut: f32 = 0.0
+}
+
+/// Sizes the tracks of one axis. `stretch` lets auto tracks take up what is left.
+priv fn size_tracks(tracks: Vec<Track>, asks: Vec<Ask>, room: f32, gap: f32, stretch: bool) -> Vec<f32> {
+    let n = tracks.len()
+    let base: Vec<f32> = []
+    let top: Vec<f32> = []
+    for t in tracks {
+        let lo = if t.lo.kind == FIXED && !(is_open(room) && t.lo.pct != 0.0) { t.lo.of(if is_open(room) { 0.0 } else { room }) } else { 0.0 }
+        let hi = if t.fr > 0.0 { 1e9 } else if t.hi.kind == FIXED && !(is_open(room) && t.hi.pct != 0.0) { t.hi.of(if is_open(room) { 0.0 } else { room }) } else { -1.0 }
+        base.push(lo)
+        top.push(if hi >= 0.0 { most(lo, hi) } else { hi })
+    }
+    for span in 1..n + 1 {
+        for a in asks {
+            if a.n != span || a.at + a.n > n { continue }
+            let flexible = false
+            for k in a.at..a.at + a.n { if tracks[k].fr > 0.0 { flexible = true } }
+            if span > 1 && flexible { continue }
+            let have = gap * (span - 1).to_f32()
+            let grow_n: f32 = 0.0
+            for k in a.at..a.at + a.n { have += base[k]; if tracks[k].lo.kind != FIXED || (is_open(room) && tracks[k].lo.pct != 0.0) { grow_n += 1.0 } }
+            if grow_n > 0.0 {
+                for k in a.at..a.at + a.n {
+                    let t = tracks[k]
+                    if t.lo.kind == FIXED && !(is_open(room) && t.lo.pct != 0.0) { continue }
+                    let want = if t.lo.kind == MAX_CONTENT { a.hi } else if t.lo.kind == MIN_CONTENT { a.lo + a.cut } else { a.lo }
+                    if want > have { base[k] += (want - have) / grow_n }
+                }
+            }
+            let have_top = gap * (span - 1).to_f32()
+            let top_n: f32 = 0.0
+            for k in a.at..a.at + a.n { have_top += if top[k] < 0.0 { base[k] } else { most(base[k], least(top[k], 1e8)) }; if is_loose(tracks[k], room) { top_n += 1.0 } }
+            for k in a.at..a.at + a.n {
+                let t = tracks[k]
+                if !is_loose(t, room) { continue }
+                let want = if t.hi.kind == MIN_CONTENT { a.lo + a.cut } else { a.hi }
+                let now = most(top[k], base[k])
+                let add = if want > have_top { (want - have_top) / top_n } else { 0.0 }
+                let v = now + add
+                if t.hi.kind == FIT_CONTENT { v = most(base[k], least(v, t.hi.of(if is_open(room) { 0.0 } else { room }))) }
+                top[k] = most(top[k], v)
+            }
+        }
+    }
+    for k in 0..n { if top[k] < base[k] { top[k] = base[k] } }
+    // Hand out free space up to each track's limit.
+    let gaps = gap * (if n > 0 { n - 1 } else { 0u64 }).to_f32()
+    if is_open(room) { for k in 0..n { if tracks[k].fr == 0.0 { base[k] = most(base[k], top[k]) } } }
+    else {
+        for round in 0..n + 1 {
+            let free = room - gaps
+            let open: f32 = 0.0
+            for k in 0..n { free -= base[k]; if tracks[k].fr == 0.0 && base[k] < top[k] - 0.001 { open += 1.0 } }
+            if free <= 0.001 || open == 0.0 { break }
+            for k in 0..n { if tracks[k].fr == 0.0 && base[k] < top[k] - 0.001 { base[k] = least(top[k], base[k] + free / open) } }
+        }
+    }
+    let fr_sum: f32 = 0.0
+    for t in tracks { fr_sum += t.fr }
+    if fr_sum > 0.0 {
+        let unit: f32 = 0.0
+        if is_open(room) {
+            for k in 0..n { if tracks[k].fr > 0.0 { unit = most(unit, base[k] / most(1.0, tracks[k].fr)) } }
+            for a in asks {
+                let sum: f32 = 0.0
+                let rest = a.hi
+                if a.at + a.n > n { continue }
+                for k in a.at..a.at + a.n { if tracks[k].fr > 0.0 { sum += tracks[k].fr } else { rest -= base[k] } }
+                if sum > 0.0 { unit = most(unit, rest / most(1.0, sum)) }
+            }
+        } else {
+            let held = Vec.filled<bool>(n, false)
+            for round in 0..n + 1 {
+                let free = room - gaps
+                let sum: f32 = 0.0
+                for k in 0..n { if tracks[k].fr > 0.0 && !held[k] { sum += tracks[k].fr } else { free -= base[k] } }
+                unit = most(0.0, free / most(1.0, sum))
+                let again = false
+                for k in 0..n { if tracks[k].fr > 0.0 && !held[k] && unit * tracks[k].fr < base[k] { held[k] = true; again = true } }
+                if !again { break }
+            }
+        }
+        for k in 0..n { if tracks[k].fr > 0.0 { base[k] = most(base[k], unit * tracks[k].fr) } }
+    } else if stretch && !is_open(room) {
+        let free = room - gaps
+        let autos_n: f32 = 0.0
+        for k in 0..n { free -= base[k]; if tracks[k].hi.is_auto() { autos_n += 1.0 } }
+        if free > 0.0 && autos_n > 0.0 { for k in 0..n { if tracks[k].hi.is_auto() { base[k] += free / autos_n } } }
+    }
+    base
+}
+priv fn is_loose(t: Track, room: f32) -> bool { t.fr == 0.0 && (t.hi.kind != FIXED || (is_open(room) && t.hi.pct != 0.0)) }
+
+priv fn pad_tracks(mut t: Vec<Track>, n: u64, more: Vec<Track>) {
+    let from = t.len()
+    while t.len() < n { t.push(if more.len() > 0 { more[(t.len() - from) % more.len()] } else { Track { lo: auto(), hi: auto(), fr: 0.0 } }) }
+}
+
+pub fn Layout.grid_setup(l: Layout, s: Vec<Style>, st: Style, kids: Vec<u32>, w: f32, h: f32) -> (Vec<Cell>, Vec<Track>, Vec<Track>) {
+    let cols = grid_tracks(st.cols, w, st.gap_x.of(if is_open(w) { 0.0 } else { w }))
+    let rows = grid_tracks(st.rows, h, st.gap_y.of(if is_open(h) { 0.0 } else { h }))
+    for r in st.areas { pad_tracks(mut cols, r.len(), st.auto_cols) }
+    pad_tracks(mut rows, st.areas.len(), st.auto_rows)
+    let cells = l.grid_cells(s, st, kids, cols.len(), rows.len())
+    let (cn, rn) = (cols.len(), rows.len())
+    for c in cells { cn = std.num.max(cn, c.c + c.cn); rn = std.num.max(rn, c.r + c.rn) }
+    pad_tracks(mut cols, cn, st.auto_cols)
+    pad_tracks(mut rows, rn, st.auto_rows)
+    if st.cols.fit && !is_open(w) { drop_empty(st.cols, mut cols, mut cells, true) }
+    if st.rows.fit && !is_open(h) { drop_empty(st.rows, mut rows, mut cells, false) }
+    (cells, cols, rows)
+}
+/// `auto-fit` closes the tracks it made that hold nothing, and the gaps beside them.
+priv fn drop_empty(t: Tracks, mut list: Vec<Track>, mut cells: Vec<Cell>, across: bool) {
+    if t.fill_at < 0 || cells.len() == 0 { return }
+    let first = t.fill_at.to_u64()
+    // Tracks after the repeated ones stay, and so do those past the template.
+    let after = t.list.len() - first
+    let k = if list.len() > after { list.len() - after } else { 0u64 }
+    while k > first {
+        k -= 1
+        let used = false
+        for c in cells { let (a, n) = if across { (c.c, c.cn) } else { (c.r, c.rn) }; if a <= k && k < a + n { used = true } }
+        if used { continue }
+        let _ = try list.remove(k)
+        for i in 0..cells.len() { if across { if cells[i].c > k { cells[i].c -= 1 } } else if cells[i].r > k { cells[i].r -= 1 } }
+    }
+}
+/// The style of a subgrid with as many plain tracks as it covers from column `c` and row `r` of the grid `up`, whose line names it takes over.
+priv fn sub_style(st: Style, up: Style, c: u64, r: u64, cols: u64, rows: u64) -> Style {
+    let out = st.clone()
+    let one = Track { lo: auto(), hi: auto(), fr: 0.0 }
+    if st.cols.sub { out.cols = Tracks { list: Vec.filled<Track>(cols, one), names: names_within(up.cols, st.cols, c, cols, st.inh.rtl != up.inh.rtl) } }
+    if st.rows.sub { out.rows = Tracks { list: Vec.filled<Track>(rows, one), names: names_within(up.rows, st.rows, r, rows, false) } }
+    out
+}
+priv fn names_within(up: Tracks, own: Tracks, from: u64, n: u64, turned: bool) -> Vec<(str, u64)> {
+    let out = own.names.clone()
+    for x in up.names { if x.1 >= from && x.1 <= from + n { out.push((x.0.clone(), if turned { from + n - x.1 } else { x.1 - from })) } }
+    out
+}
+/// Half of what a subgrid's own gap has over the gap around it. The tracks beside each gap give it up.
+priv fn gap_more(own: Len, around: f32) -> f32 { if own == (Len {}) { 0.0 } else { (lu(own.of(0.0)) - around) / 2.0 } }
+/// Gives a subgrid the tracks it covers, less its own edges at both ends.
+priv fn Layout.hand_down(mut l: Layout, s: Vec<Style>, c: Cell, cw: f32, widths: Vec<f32>, heights: Vec<f32>, gx: f32, gy: f32, rtl: bool) {
+    let n = c.box.to_u64()
+    let st = s[l.boxes[n].style.to_u64()]
+    if st.inner != .Grid || !(st.cols.sub || st.rows.sub) { return }
+    l.edge(s, c.box, cw)
+    let bx = l.boxes[n].clone()
+    if st.cols.sub {
+        let list = widths.slice(c.c, c.c + c.cn)
+        let last = list.len() - 1
+        let (near, far) = if rtl { (1u64, 3u64) } else { (3u64, 1u64) }
+        list[0] -= bx.margin[near] + edges(bx, near)
+        list[last] -= bx.margin[far] + edges(bx, far)
+        let more = gap_more(st.gap_x, gx)
+        for i in 0..=last { list[i] -= more * ((if i > 0 { 1.0f32 } else { 0.0 }) + (if i < last { 1.0f32 } else { 0.0 })) }
+        if st.inh.rtl != rtl { list.reverse() }
+        l.boxes[n].given_x = list
+    }
+    if st.rows.sub && heights.len() > 0 {
+        let list = heights.slice(c.r, c.r + c.rn)
+        let last = list.len() - 1
+        list[0] -= bx.margin[0] + edges(bx, 0)
+        list[last] -= bx.margin[2] + edges(bx, 2)
+        let more = gap_more(st.gap_y, gy)
+        for i in 0..=last { list[i] -= more * ((if i > 0 { 1.0f32 } else { 0.0 }) + (if i < last { 1.0f32 } else { 0.0 })) }
+        l.boxes[n].given_y = list
+    }
+    l.boxes[n].given_gx = gx
+    l.boxes[n].given_gy = gy
+    l.boxes[n].given_rows = c.rn
+    l.boxes[n].given_c = c.c
+    l.boxes[n].given_r = c.r
+    l.boxes[n].done = false
+}
+pub fn Layout.col_asks(mut l: Layout, s: Vec<Style>, f: Fonts, st: Style, gap: f32, cells: Vec<Cell>) -> Vec<Ask> {
+    let asks: Vec<Ask> = []
+    for c in cells {
+        let cst = s[l.boxes[c.box.to_u64()].style.to_u64()]
+        if cst.inner == .Grid && cst.cols.sub {
+            // The items of a subgrid size the tracks of the grid around it.
+            l.edge(s, c.box, OPEN)
+            let bx = l.boxes[c.box.to_u64()]
+            let (near, far) = if st.inh.rtl { (bx.margin[1] + edges(bx, 1), bx.margin[3] + edges(bx, 3)) } else { (bx.margin[3] + edges(bx, 3), bx.margin[1] + edges(bx, 1)) }
+            let sub = sub_style(cst, st, c.c, 0, c.cn, 0)
+            let half = gap_more(cst.gap_x, gap)
+            let kids = l.kids(c.box)
+            let (inner, _, _) = l.grid_setup(s, sub, kids, OPEN, OPEN)
+            for q0 in l.col_asks(s, f, sub, if cst.gap_x == (Len {}) { gap } else { lu(cst.gap_x.of(0.0)) }, inner) {
+                let q = q0
+                if q.at + q.n > c.cn { continue }
+                if st.inh.rtl != cst.inh.rtl { q.at = c.cn - q.at - q.n }
+                let more = (if q.at == 0 { near } else { 0.0 }) + (if q.at + q.n == c.cn { far } else { half }) + (if q.at == 0 { 0.0 } else { half })
+                asks.push(Ask { at: c.c + q.at, n: q.n, lo: q.lo + more, hi: q.hi + more })
+            }
+            continue
+        }
+        let (lo, hi) = l.intrinsic(s, f, c.box)
+        let x = l.boxes[c.box.to_u64()]
+        let m = x.margin[1] + x.margin[3]
+        let clips = s[x.style.to_u64()].clip_x && s[x.style.to_u64()].w.is_auto()
+        asks.push(Ask { at: c.c, n: c.cn, lo: if clips { m + wide(x) } else { lo + m }, hi: hi + m, cut: if clips { lo - wide(x) } else { 0.0 } })
+    }
+    asks
+}
+pub fn Layout.grid_width(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32, kids: Vec<u32>) -> (f32, f32) {
+    let st = s[l.boxes[b.to_u64()].style.to_u64()]
+    let (cells, cols, _) = l.grid_setup(s, st, kids, OPEN, OPEN)
+    if cols.len() == 0 { return (0.0, 0.0) }
+    let asks = l.col_asks(s, f, st, st.gap_x.px, cells)
+    let gap = st.gap_x.px
+    let small_asks: Vec<Ask> = []
+    for a in asks { small_asks.push(Ask { hi: a.lo, ..a }) }
+    let (lo, hi) = (gap * (cols.len() - 1).to_f32(), gap * (cols.len() - 1).to_f32())
+    for v in size_tracks(cols, small_asks, OPEN, gap, false) { lo += v }
+    for v in size_tracks(cols, asks, OPEN, gap, false) { hi += v }
+    (lo, hi)
+}
+
+priv fn starts_of(sizes: Vec<f32>, gap: f32, first: f32, between: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let x = first
+    for v in sizes { out.push(x); x += v + gap + between }
+    out
+}
+
+pub fn Layout.grid(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32, w: f32, h: f32) -> f32 {
+    let i = b.to_u64()
+    let st = s[l.boxes[i].style.to_u64()].clone()
+    let (sub_x, sub_y) = (st.cols.sub && l.boxes[i].given_x.len() > 0, st.rows.sub && l.boxes[i].given_rows > 0)
+    let (given_x, given_y, given_gap) = (l.boxes[i].given_x.clone(), l.boxes[i].given_y.clone(), (l.boxes[i].given_gx, l.boxes[i].given_gy))
+    if st.cols.sub || st.rows.sub { st = sub_style(st, s[l.boxes[l.boxes[i].parent.to_u64()].style.to_u64()], l.boxes[i].given_c, l.boxes[i].given_r, given_x.len(), l.boxes[i].given_rows) }
+    let (left, top) = (edges(l.boxes[i], 3), edges(l.boxes[i], 0))
+    let k = l.boxes[i].first
+    while k != NONE { if l.boxes[k.to_u64()].out { l.boxes[k.to_u64()].sx = left; l.boxes[k.to_u64()].sy = top }; k = l.boxes[k.to_u64()].next }
+    let kids = l.kids(b)
+    let (cells, cols, rows) = l.grid_setup(s, st, kids, w, h)
+    let gx = lu(st.gap_x.of(w))
+    let gy = lu(st.gap_y.of(if is_open(h) { 0.0 } else { h }))
+    if sub_x && st.gap_x == (Len {}) { gx = given_gap.0 }
+    if sub_y && st.gap_y == (Len {}) { gy = given_gap.1 }
+    let col_asks = l.col_asks(s, f, st, gx, cells)
+    let widths = if sub_x { given_x } else { size_tracks(cols, col_asks, w, gx, st.justify_content == .Normal || st.justify_content == .Stretch) }
+    let sum_w = gx * (if cols.len() > 0 { cols.len() - 1 } else { 0u64 }).to_f32()
+    for v in widths { sum_w += v }
+    let (fx, bx) = spread(st.justify_content, w - sum_w, cols.len(), false)
+    let xs = starts_of(widths, gx, fx, bx)
+    let asks: Vec<Ask> = []
+    for c in cells {
+        let n = c.box.to_u64()
+        let cw = xs[c.c + c.cn - 1] + widths[c.c + c.cn - 1] - xs[c.c]
+        l.boxes[n].given_y.clear()
+        l.hand_down(s, c, cw, widths, [], gx, gy, st.inh.rtl)
+        l.put_cell(s, f, c.box, st, cw, OPEN)
+        let cst = s[l.boxes[n].style.to_u64()]
+        if cst.inner == .Grid && cst.rows.sub {
+            let bx = l.boxes[n].clone()
+            let kids = l.kids(c.box)
+            let (inner, _, _) = l.grid_setup(s, sub_style(cst, st, c.c, c.r, c.cn, c.rn), kids, OPEN, OPEN)
+            for q in inner {
+                if q.r + q.rn > c.rn { continue }
+                let kx = l.boxes[q.box.to_u64()]
+                let v = kx.asks + kx.margin[0] + kx.margin[2] + (if q.r == 0 { bx.margin[0] + edges(bx, 0) } else { 0.0 }) + (if q.r + q.rn == c.rn { bx.margin[2] + edges(bx, 2) } else { 0.0 }) + gap_more(cst.gap_y, gy) * ((if q.r > 0 { 1.0f32 } else { 0.0 }) + (if q.r + q.rn < c.rn { 1.0f32 } else { 0.0 }))
+                asks.push(Ask { at: c.r + q.r, n: q.rn, lo: v, hi: v })
+            }
+            continue
+        }
+        l.boxes[n].asks = l.boxes[n].h
+        let v = l.boxes[n].h + l.boxes[n].margin[0] + l.boxes[n].margin[2]
+        // A box that cuts off what sticks out does not hold its row open.
+        let clips = cst.clip_y && cst.h.is_auto()
+        let least_h = if clips { tall(l.boxes[n]) + l.boxes[n].margin[0] + l.boxes[n].margin[2] } else { v }
+        asks.push(Ask { at: c.r, n: c.rn, lo: least_h, hi: v, cut: v - least_h })
+    }
+    let heights = if sub_y && given_y.len() == rows.len() { given_y } else { size_tracks(rows, asks, h, gy, st.align_content == .Normal || st.align_content == .Stretch) }
+    let sum_h = gy * (if rows.len() > 0 { rows.len() - 1 } else { 0u64 }).to_f32()
+    for v in heights { sum_h += v }
+    let (fy, by) = spread(st.align_content, (if is_open(h) { sum_h } else { h }) - sum_h, rows.len(), false)
+    let ys = starts_of(heights, gy, fy, by)
+    for c in cells {
+        let n = c.box.to_u64()
+        let kst = s[l.boxes[n].style.to_u64()]
+        let cw = xs[c.c + c.cn - 1] + widths[c.c + c.cn - 1] - xs[c.c]
+        let ch = ys[c.r + c.rn - 1] + heights[c.r + c.rn - 1] - ys[c.r]
+        l.hand_down(s, c, cw, widths, heights, gx, gy, st.inh.rtl)
+        l.put_cell(s, f, c.box, st, cw, ch)
+        let x = l.boxes[n].clone()
+        let a = autos(kst)
+        if st.inh.rtl { a = [a[0], a[3], a[2], a[1]] }
+        let free_x = cw - x.w - x.margin[1] - x.margin[3]
+        let free_y = ch - x.h - x.margin[0] - x.margin[2]
+        let dx = if a[1] && a[3] { free_x / 2.0 } else if a[3] { free_x } else if a[1] { 0.0 } else { offset(own(kst.justify_self, st.justify_items), free_x, false) }
+        let dy = if a[0] && a[2] { free_y / 2.0 } else if a[0] { free_y } else if a[2] { 0.0 } else { offset(own(kst.align_self, st.align_items), free_y, false) }
+        l.boxes[n].x = left + lu(xs[c.c] + dx) + x.margin[3]
+        l.boxes[n].y = top + lu(ys[c.r] + dy) + x.margin[0]
+        if st.inh.rtl { l.flip_x(c.box, left, w) }
+    }
+    {
+        let (pl, pt) = (left - l.boxes[i].border[3], top - l.boxes[i].border[0])
+        let (across, down): (Vec<(f32, f32)>, Vec<(f32, f32)>) = ([], [])
+        for k in 0..xs.len() { let a = if st.inh.rtl { w - xs[k] - widths[k] } else { xs[k] }; across.push((pl + lu(a), pl + lu(a) + widths[k])) }
+        for k in 0..ys.len() { down.push((pt + lu(ys[k]), pt + lu(ys[k]) + heights[k])) }
+        l.boxes[i].rule_x = across
+        l.boxes[i].rule_y = down
+        l.boxes[i].named_n = [std.num.max(st.rows.list.len(), st.areas.len()), std.num.max(st.cols.list.len(), if st.areas.len() > 0 { st.areas[0].len() } else { 0u64 })]
+        if st.cols.fill_at >= 0 { l.boxes[i].named_n[1] = cols.len() }
+        if st.rows.fill_at >= 0 { l.boxes[i].named_n[0] = rows.len() }
+    }
+    // Items on a shared baseline go down to the lowest of their row.
+    let level = Vec.filled<f32>(rows.len(), -1e9)
+    for c in cells { let n = c.box.to_u64(); if own(s[l.boxes[n].style.to_u64()].align_self, st.align_items) == .Baseline { level[c.r] = most(level[c.r], l.boxes[n].margin[0] + l.item_base(c.box)) } }
+    for c in cells { let n = c.box.to_u64(); if own(s[l.boxes[n].style.to_u64()].align_self, st.align_items) == .Baseline { l.boxes[n].y += level[c.r] - l.boxes[n].margin[0] - l.item_base(c.box) } }
+    if cells.len() > 0 {
+        let one = cells[0].box
+        let v = l.item_base(one)
+        l.boxes[i].base = l.boxes[one.to_u64()].y + v
+        l.boxes[i].last_base = l.boxes[i].base
+    }
+    sum_h
+}
+
+/// The room of a box out of the flow in the grid `cb` around it, within that one's padding box: from line to line as it says, and to the edge where it says nothing.
+pub fn Layout.grid_room(l: Layout, s: Vec<Style>, st: Style, cb: u32) -> Option<(f32, f32, f32, f32)> {
+    if st.lines.len() < 4 { return .None }
+    let c: view Bx = l.boxes[cb.to_u64()]
+    let up: view Style = s[c.style.to_u64()]
+    let (x0, x1) = reach_of_lines(st, 1, c.named_n[1], up, c.rule_x, c.w - c.border[1] - c.border[3], up.inh.rtl)
+    let (y0, y1) = reach_of_lines(st, 0, c.named_n[0], up, c.rule_y, c.h - c.border[0] - c.border[2], false)
+    .Some((x0, y0, x1 - x0, y1 - y0))
+}
+priv fn reach_of_lines(st: Style, axis: u64, count: u64, up: Style, rule: Vec<(f32, f32)>, room: f32, rtl: bool) -> (f32, f32) {
+    let (a, z) = (st.lines[axis].clone(), st.lines[axis + 2].clone())
+    let from = line_at(a, axis, false, count, up)
+    let to = line_at(z, axis, true, count, up)
+    if from is .Some(p) && z.kind == 2 { to = .Some(p + z.n.to_u64()) }
+    if to is .Some(q) && a.kind == 2 { from = if q >= a.n.to_u64() { .Some(q - a.n.to_u64()) } else { .None } }
+    if from is .Some(p) && to is .Some(q) { if q < p { from = .Some(q); to = .Some(p) } else if p == q { to = .None } }
+    let n = rule.len()
+    let (lo, hi) = (0.0f32, room)
+    // Seen from right to left the first line is on the right.
+    if from is .Some(p) && p <= n && n > 0 { let v = if p < n { if rtl { rule[p].1 } else { rule[p].0 } } else { if rtl { rule[n - 1].0 } else { rule[n - 1].1 } }; if rtl { hi = v } else { lo = v } }
+    if to is .Some(q) && q <= n && n > 0 { let v = if q > 0 { if rtl { rule[q - 1].0 } else { rule[q - 1].1 } } else { if rtl { rule[0].1 } else { rule[0].0 } }; if rtl { lo = v } else { hi = v } }
+    (lo, most(lo, hi))
+}
+
+/// Lays out an item in its area: stretched unless it is aligned, sized or a picture.
+pub fn Layout.put_cell(mut l: Layout, s: Vec<Style>, f: Fonts, b: u32, up: Style, cw: f32, ch: f32) {
+    let n = b.to_u64()
+    l.edge(s, b, cw)
+    let st = s[l.boxes[n].style.to_u64()]
+    let a = autos(st)
+    let jh = own(st.justify_self, up.justify_items)
+    let av = own(st.align_self, up.align_items)
+    let m = l.boxes[n].margin
+    let picture = l.boxes[n].kind == .Picture
+    let fills_x = (jh == .Normal || jh == .Stretch) && !a[1] && !a[3] && st.w.is_auto() && !(picture && jh == .Normal)
+    let fills_y = (av == .Normal || av == .Stretch) && !a[0] && !a[2] && st.h.is_auto() && !(picture && av == .Normal) && !is_open(ch)
+    let fw = OPEN
+    let fh = if fills_y && !(st.aspect > 0.0 && av == .Normal) { clamp_h(st, l.boxes[n], ch - m[0] - m[2], ch) } else { OPEN }
+    if fills_x && !(st.aspect > 0.0 && (jh == .Normal && !is_open(size_of(st.h, ch, tall(l.boxes[n]), st.border_box)))) { fw = l.clamp_w(s, f, b, most(cw - m[1] - m[3], wide(l.boxes[n])), cw) }
+    else if !picture && is_open(size_of(st.w, cw, wide(l.boxes[n]), st.border_box)) && !(st.aspect > 0.0 && !is_open(size_of(st.h, ch, tall(l.boxes[n]), st.border_box))) {
+        let (lo, hi) = l.intrinsic(s, f, b)
+        l.edge(s, b, cw)
+        let room = cw - m[1] - m[3]
+        fw = l.clamp_w(s, f, b, if st.w.kind >= MIN_CONTENT { l.size_word(s, f, b, st.w, room) } else { least(most(lo, room), hi) }, cw)
+    }
+    l.put(s, f, b, cw, ch, fw, fh)
+}

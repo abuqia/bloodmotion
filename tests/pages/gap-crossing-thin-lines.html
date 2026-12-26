@@ -1,0 +1,9 @@
+<!doctype html><!-- at 0 -->
+<!-- one stroke of thin lines that cross themselves many times, on a canvas and in svg, and the same as many strokes -->
+<html><body style="margin:0"><div data-composition-id="main" data-width="640" data-height="360" data-duration="1" style="position:relative;width:640px;height:360px;background:#f6f1e4"><canvas id="c" width="640" height="180" style="position:absolute;left:0;top:0"></canvas><svg width="640" height="180" style="position:absolute;left:0;top:180px" fill="none" stroke="#1f4d3f"><path id="a" stroke-width=".6"/><path id="b" stroke-width=".9"/><path id="d" stroke-width="1.6"/></svg></div>
+<script>const g=document.getElementById('c').getContext('2d');g.strokeStyle='#1f4d3f';
+const pts=(cx,cy,n)=>{const p=[];for(let i=0;i<=n;i++){const t=i/n*Math.PI*2*31,r=52+16*Math.sin(t*(1+7/31));p.push([cx+r*Math.cos(t),cy+r*Math.sin(t)])}return p};
+const one=(p,w)=>{g.lineWidth=w;g.beginPath();p.forEach((q,i)=>i?g.lineTo(...q):g.moveTo(...q));g.stroke()};
+one(pts(90,90,2400),.6);one(pts(240,90,2400),.9);one(pts(390,90,2400),1.6);
+const p=pts(540,90,2400);g.lineWidth=.6;for(let k=0;k<2400;k+=40){g.beginPath();p.slice(k,k+41).forEach((q,i)=>i?g.lineTo(...q):g.moveTo(...q));g.stroke()}
+const s=(id,x)=>document.getElementById(id).setAttribute('d','M'+pts(x,90,2400).map(q=>q[0].toFixed(3)+' '+q[1].toFixed(3)).join('L'));s('a',90);s('b',240);s('d',390)</script></body></html>

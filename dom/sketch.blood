@@ -1,0 +1,465 @@
+/// Canvas drawing put off until somebody looks at the canvas. Scripts draw canvases that are not on screen, draw them for moments that no
+/// frame shows, and draw the same thing over again when a frame is sought twice.
+/// Scripts also draw one canvas on another, wipe it and go on, while the other one still waits. Then what the canvas showed parts from it and
+/// becomes a picture of its own, which is there for as long as waiting steps need it.
+namespace kilat.dom
+
+/// One list of steps from a script, and the pictures of canvases that it shows.
+priv struct Batch { steps: Vec<kilat.gfx.Op>, shows: Vec<u32> }
+/// The list number `part` of those that wait to be drawn on picture `on`.
+@derive(Copy, Eq)
+priv struct Use { on: u32, part: u64 }
+
+/// What there is to know about the picture of a canvas.
+pub struct Easel {
+    /// What waits to be drawn, `steps` in all. With `whole` it starts by wiping the picture.
+    priv parts: Vec<Batch> = []
+    priv steps: u64 = 0
+    priv whole: bool = false
+    /// Opaque all over once they are drawn.
+    priv solid: bool = false
+    /// The waiting lists that show this picture as it will be when `parts` are drawn.
+    priv users: Vec<Use> = []
+    /// It has parted from its canvas.
+    priv apart: bool = false
+    /// How many pictures are waiting one behind the other.
+    priv deep: u32 = 0
+    /// The turn in which it was last wiped.
+    priv wiped: u64 = 0
+    /// Drawn on in a later turn than that. Then it shows what is left of all those steps, and they are not the same ones when the page came another
+    /// way. `known`: its number stands for its pixels as they are. `shown`: the frame before showed it.
+    priv grown: bool = false
+    priv known: bool = false
+    priv shown: bool = false
+    /// It shows the pixels it was given as a whole, and nothing was drawn since. The first list counts as part of them.
+    priv bare: bool = false
+}
+
+/// So many steps wait for one canvas at most, and so many pictures one behind the other.
+priv const WAITING: u64 = 40000
+priv const DEEP: u32 = 40
+/// Bytes of pictures that are drawn for one stretch of steps.
+priv const ROOM: u64 = 64000000
+
+/// Adds a list of steps to the canvas behind picture `image`. A `fresh` one starts by wiping it. `Painter.shows` has the canvases it shows, and
+/// one that is `hasty` is drawn at once. `Painter.ends` tells how many clips it opens again at its start and closes for now at its end. `solid`: it
+/// starts by making the canvas opaque.
+pub fn Painter.sketch(mut o: Painter, image: u32, move ops: Vec<kilat.gfx.Op>, fresh: bool, solid: bool) needs { std.tasks.Tasks } {
+    let i = image.to_u64()
+    o.set_up(image)
+    let shows = std.mem.replace(mut o.shows, [])
+    let hasty = std.mem.replace(mut o.hasty, false)
+    let solid = (if fresh { solid } else { o.is_solid(image) }) && stay_solid(ops)
+    let (open, left) = std.mem.replace(mut o.ends, (0, 0))
+    let numbers = o.raster.count(image, ops, fresh, open, left)
+    let key = numbers.key
+    if fresh {
+        // The same drawing once more.
+        let same = o.raster.version_of(image) == key
+        o.easels[i].wiped = o.turn
+        o.easels[i].grown = false
+        if same { return }
+        o.wipe(image)
+        o.easels[i].whole = true
+    } else {
+        if o.easels[i].bare { o.easels[i].wiped = o.turn }
+        if o.turn > 0 && o.easels[i].wiped != o.turn { o.easels[i].grown = true; o.easels[i].known = false }
+        o.serve(image)
+    }
+    o.easels[i].bare = false
+    o.raster.expect_count(image, numbers)
+    o.easels[i].solid = solid
+    if o.tell { o.told.push("canvas $image: ${ops.len()} steps${if fresh { " on nothing" } else { "" }}${if hasty { " at once" } else { "" }}${if o.easels[i].grown { ", grown" } else { "" }}, shows $shows, number $key") }
+    let part = o.easels[i].parts.len()
+    let deep = o.easels[i].deep
+    for q in shows {
+        o.set_up(q)
+        o.easels[q.to_u64()].users.push(Use { on: image, part })
+        deep = std.num.max(deep, o.easels[q.to_u64()].deep + 1)
+    }
+    o.easels[i].deep = deep
+    o.easels[i].steps += ops.len()
+    o.easels[i].parts.push(Batch { steps: move ops, shows: move shows })
+    if hasty || deep > DEEP || o.easels[i].steps > WAITING { o.ready(image) }
+}
+/// Notes that the list being read shows a canvas.
+pub fn Painter.show(mut o: Painter, image: u32) needs { std.tasks.Tasks } { let _ = o.settle(image); if !o.shows.contains(image) { o.shows.push(image) } }
+/// The canvas behind a picture gets new pixels, `all` of them or some.
+pub fn Painter.redo(mut o: Painter, image: u32, all: bool) needs { std.tasks.Tasks } {
+    let i = image.to_u64()
+    o.set_up(image)
+    if all { o.wipe(image); o.easels[i].wiped = o.turn } else { o.serve(image); o.ready(image) }
+    o.easels[i].grown = false
+    o.easels[i].bare = all
+}
+/// Draws a picture from an earlier turn that may well be opaque, though its steps do not tell. A page that came another way knows by now.
+pub fn Painter.look_through(mut o: Painter, image: u32) needs { std.tasks.Tasks } {
+    let i = image.to_u64()
+    if i < o.easels.len() && o.easels[i].parts.len() > 0 && !o.easels[i].solid && o.easels[i].wiped != o.turn { o.ready(image) }
+}
+/// Is a picture opaque all over, with what still waits to be drawn on it?
+pub fn Painter.is_solid(mut o: Painter, image: u32) -> bool {
+    if image.to_u64() < o.easels.len() { if o.easels[image.to_u64()].parts.len() > 0 { return o.easels[image.to_u64()].solid } }
+    image != NONE && !o.jobs.contains(image) && o.images.vector_of(image) == NONE && o.raster.hides(image)
+}
+/// Does an opaque picture stay opaque under these steps?
+priv fn stay_solid(ops: Vec<kilat.gfx.Op>) -> bool {
+    // What is open: clips, and layers with a surface of their own.
+    let open: Vec<bool> = []
+    let layers: u64 = 0
+    for q in ops {
+        let how: kilat.gfx.Blend = match q {
+            .Clip { .. } => { open.push(false); .Over }
+            .ClipBox { .. } => { open.push(false); .Over }
+            .Push { layer } => { open.push(true); layers += 1; if layers == 1 { layer.blend } else { .Over } }
+            .Pop => { if open.try_pop() ?? false { layers -= 1 }; .Over }
+            .Fill { blend, .. } => if layers == 0 { blend } else { .Over }
+            .Line { blend, .. } => if layers == 0 { blend } else { .Over }
+            .Picture { blend, .. } => if layers == 0 { blend } else { .Over }
+            _ => .Over
+        }
+        if how == .Copy || how == .DstIn || how == .DstOut || how == .DstAtop || how == .SrcIn || how == .SrcOut || how == .Xor { return false }
+    }
+    true
+}
+priv fn Painter.set_up(mut o: Painter, image: u32) { while o.easels.len() <= image.to_u64() { o.easels.push(Easel {}) } }
+/// Nothing that a picture shows stays on its canvas. Waiting steps that show it go on with a picture that parts from it.
+priv fn Painter.wipe(mut o: Painter, image: u32) {
+    let i = image.to_u64()
+    if o.easels[i].users.len() == 0 { o.forget(image); return }
+    let v = if o.idle.try_pop() is .Some(k) { k } else { o.raster.add_blank(0, 0) }
+    o.set_up(v)
+    let was = std.mem.replace(mut o.easels[i], Easel { wiped: o.easels[i].wiped, shown: o.easels[i].shown })
+    o.raster.part(image, v, !was.whole)
+    for u in was.users {
+        let k = u.on.to_u64()
+        for s in 0..o.easels[k].parts[u.part].steps.len() { if shows_it(o.easels[k].parts[u.part].steps[s], image) { o.easels[k].parts[u.part].steps[s] = showing(o.easels[k].parts[u.part].steps[s], image, v) } }
+        for s in 0..o.easels[k].parts[u.part].shows.len() { if o.easels[k].parts[u.part].shows[s] == image { o.easels[k].parts[u.part].shows[s] = v } }
+    }
+    for p in 0..was.parts.len() { for q in was.parts[p].shows { let k = q.to_u64(); for s in 0..o.easels[k].users.len() { if o.easels[k].users[s] == (Use { on: image, part: p }) { o.easels[k].users[s].on = v } } } }
+    was.apart = true
+    o.easels[v.to_u64()] = move was
+}
+/// Draws the lists that show a picture as it is now.
+priv fn Painter.serve(mut o: Painter, image: u32) needs { std.tasks.Tasks } { while o.easels[image.to_u64()].users.len() > 0 { let u = o.easels[image.to_u64()].users[0]; o.ready(u.on) } }
+/// Drops the steps that wait for a picture.
+priv fn Painter.forget(mut o: Painter, image: u32) {
+    let i = image.to_u64()
+    let parts = std.mem.replace(mut o.easels[i].parts, [])
+    o.easels[i].whole = false
+    o.easels[i].steps = 0
+    o.easels[i].deep = 0
+    for p in 0..parts.len() { o.release(image, p, parts[p].shows) }
+}
+/// A list that is drawn or dropped needs the pictures it shows no more.
+priv fn Painter.release(mut o: Painter, on: u32, part: u64, shows: Vec<u32>) {
+    for q in shows {
+        let k = q.to_u64()
+        let left: Vec<Use> = []
+        for u in o.easels[k].users { if u != (Use { on, part }) { left.push(u) } }
+        let last = left.len() == 0 && o.easels[k].apart
+        o.easels[k].users = move left
+        if last { o.forget(q); o.easels[k] = Easel {}; o.raster.empty(q); o.idle.push(q) }
+    }
+}
+/// Draws what waits for a picture, after the pictures it is made of.
+pub fn Painter.ready(mut o: Painter, id: u32) needs { std.tasks.Tasks } {
+    if o.jobs.remove(id) is .Some(scene) { o.ready_for(scene.ops); o.raster.fill(scene, id, false); return }
+    let i = id.to_u64()
+    if i >= o.easels.len() || o.easels[i].parts.len() == 0 { return }
+    // The same was drawn before, and other steps came and went without being drawn.
+    if o.raster.painted(id) == o.raster.version_of(id) { o.forget(id); return }
+    let parts = std.mem.replace(mut o.easels[i].parts, [])
+    let whole = std.mem.replace(mut o.easels[i].whole, false)
+    o.easels[i].steps = 0
+    o.easels[i].deep = 0
+    let k: u64 = 0
+    while k < parts.len() {
+        let scene = kilat.gfx.Scene { ops: std.mem.replace(mut parts[k].steps, []) }
+        // More lists in one go, while there is room for the pictures they show.
+        let (e, room) = (k + 1, o.room_for(parts[k].shows))
+        while e < parts.len() {
+            room += o.room_for(parts[e].shows)
+            if room > ROOM { break }
+            for s in 0..parts[e].steps.len() { scene.ops.push(std.mem.replace(mut parts[e].steps[s], .Pop)) }
+            e += 1
+        }
+        for q in shown_by(scene.ops) { if q != id { o.ready(q) } }
+        o.raster.fill(scene, id, whole && k == 0)
+        for p in k..e { o.release(id, p, parts[p].shows) }
+        k = e
+    }
+}
+/// Bytes that pictures take once they are drawn, and give back after that.
+priv fn Painter.room_for(o: Painter, shows: Vec<u32>) -> u64 { let n: u64 = 0; for q in shows { if o.easels[q.to_u64()].apart { n += o.raster.size(q) } }; n }
+pub fn Painter.ready_for(mut o: Painter, ops: Vec<kilat.gfx.Op>) needs { std.tasks.Tasks } { for i in shown_by(ops) { o.ready(i) } }
+/// The pixels of a grown canvas say what it shows. Tells whether that is news.
+pub fn Painter.settle(mut o: Painter, image: u32) -> bool needs { std.tasks.Tasks } {
+    let i = image.to_u64()
+    if i >= o.easels.len() || !o.easels[i].grown || o.easels[i].known { return false }
+    o.ready(image)
+    o.raster.know_pixels(image)
+    o.easels[i].known = true
+    true
+}
+/// The same for all canvases that the frame before showed.
+pub fn Painter.settle_shown(mut o: Painter) needs { std.tasks.Tasks } { for i in 0..o.easels.len() { if o.easels[i].shown { let _ = o.settle(i.to_u32()) } } }
+/// The same for all canvases that the recorded steps show.
+pub fn Painter.settle_all(mut o: Painter) -> bool needs { std.tasks.Tasks } {
+    let some = false
+    for e in o.easels { if e.grown { some = true; break } }
+    if !some { return false }
+    let seen = o.reach(o.ops)
+    let news = false
+    for i in 0..o.easels.len() {
+        if !o.easels[i].grown { continue }
+        let on = seen.contains(i.to_u32())
+        o.easels[i].shown = on
+        if on && o.settle(i.to_u32()) { news = true }
+    }
+    news
+}
+/// The steps behind a picture as far as they are still known.
+pub fn Painter.steps_of(o: Painter, image: u32) -> Vec<kilat.gfx.Op> {
+    if o.jobs.get_view(image) is .Some(s) { return s.ops.clone() }
+    let all: Vec<kilat.gfx.Op> = []
+    if image.to_u64() < o.easels.len() { for p in o.easels[image.to_u64()].parts { for q in p.steps { all.push(q.clone()) } } }
+    all
+}
+/// Notes a scene for an empty picture. It is drawn for the first frame that shows it, and never if the picture gets another one before.
+pub fn Painter.owe(mut o: Painter, move scene: kilat.gfx.Scene, id: u32) {
+    o.raster.expect(id, scene.ops, true)
+    o.jobs.insert(id, move scene)
+}
+/// Every picture that steps show, down to the ones that put-off pictures are made of.
+pub fn Painter.reach(o: Painter, ops: Vec<kilat.gfx.Op>) -> Vec<u32> {
+    let all = shown_by(ops)
+    let i: u64 = 0
+    while i < all.len() {
+        if o.jobs.get_view(all[i]) is .Some(s) { for q in shown_by(s.ops) { note(mut all, q) } }
+        else if all[i].to_u64() < o.easels.len() { for p in o.easels[all[i].to_u64()].parts { for q in shown_by(p.steps) { note(mut all, q) } } }
+        i += 1
+    }
+    all
+}
+/// The pictures that steps show, each once.
+priv fn shown_by(ops: Vec<kilat.gfx.Op>) -> Vec<u32> {
+    let seen: Vec<u32> = []
+    for q in ops {
+        match q {
+            .Picture { image, .. } => note(mut seen, image)
+            .Fill { paint, .. } => if paint is .Pattern { image, .. } { note(mut seen, image) }
+            .Line { paint, .. } => if paint is .Pattern { image, .. } { note(mut seen, image) }
+            .Box { paint, .. } => if paint is .Pattern { image, .. } { note(mut seen, image) }
+            .Ring { paint, .. } => if paint is .Pattern { image, .. } { note(mut seen, image) }
+            .Text { paint, .. } => if paint is .Pattern { image, .. } { note(mut seen, image) }
+            .Push { layer } => {
+                for n in layer.filter { if n.op is .Image { image, .. } { note(mut seen, image) } }
+                for n in layer.backdrop { if n.op is .Image { image, .. } { note(mut seen, image) } }
+            }
+            _ => {}
+        }
+    }
+    seen
+}
+priv fn note(mut v: Vec<u32>, x: u32) { if !v.contains(x) { v.push(x) } }
+/// Does a step show this picture?
+priv fn shows_it(q: kilat.gfx.Op, id: u32) -> bool {
+    match q {
+        .Picture { image, .. } => image == id
+        .Fill { paint, .. } => is_tile(paint, id)
+        .Line { paint, .. } => is_tile(paint, id)
+        .Text { paint, .. } => is_tile(paint, id)
+        _ => false
+    }
+}
+priv fn is_tile(p: kilat.gfx.Paint, id: u32) -> bool { if p is .Pattern { image, .. } { image == id } else { false } }
+/// A step with the picture `v` in place of `id`.
+priv fn showing(q: kilat.gfx.Op, id: u32, v: u32) -> kilat.gfx.Op {
+    match q {
+        .Picture { image, sx, sy, sw, sh, to, smooth, alpha, mat, blend } => .Picture { image: v, sx, sy, sw, sh, to, smooth, alpha, mat, blend }
+        .Fill { path, even_odd, mat, paint, blend } => .Fill { path: path.clone(), even_odd, mat, paint: tiled_with(paint, v), blend }
+        .Line { path, stroke, mat, paint, blend } => .Line { path: path.clone(), stroke: stroke.clone(), mat, paint: tiled_with(paint, v), blend }
+        .Text { glyphs, scale, mat, paint } => .Text { glyphs: glyphs.clone(), scale, mat, paint: tiled_with(paint, v) }
+        _ => q.clone()
+    }
+}
+priv fn tiled_with(p: kilat.gfx.Paint, v: u32) -> kilat.gfx.Paint {
+    match p {
+        .Pattern { image, repeat_x, repeat_y, smooth, alpha, mat, drawn } => .Pattern { image: v, repeat_x, repeat_y, smooth, alpha, mat, drawn }
+        _ => p.clone()
+    }
+}
+
+test "a canvas is drawn when it is looked at, and once for the same steps" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let o = Painter.new()
+        let id = o.raster.add_image(kilat.gfx.Image { w: 8, h: 8, px: Vec.filled<u8>(256, 0) })
+        let r = kilat.gfx.RRect { x: 0.0, y: 0.0, w: 8.0, h: 8.0 }
+        let red: kilat.gfx.Op = .Box { rect: r, mat: kilat.geom.Mat {}, paint: .Solid(rgba(1.0, 0.0, 0.0, 1.0)) }
+        o.sketch(id, [red.clone()], true, false)
+        assert o.raster.image(id).px[3] == 0
+        o.ready(id)
+        assert o.raster.image(id).px[0] == 255
+        let v = o.raster.version_of(id)
+        o.sketch(id, [red.clone()], true, false)
+        assert o.raster.version_of(id) == v
+        let blue: kilat.gfx.Op = .Box { rect: kilat.gfx.RRect { w: 4.0, ..r }, mat: kilat.geom.Mat {}, paint: .Solid(rgba(0.0, 0.0, 1.0, 1.0)) }
+        o.sketch(id, [blue], false, false)
+        assert o.raster.version_of(id) != v
+        o.ready_for([.Picture { image: id, sx: 0.0, sy: 0.0, sw: 8.0, sh: 8.0, to: r, smooth: true, alpha: 1.0, mat: kilat.geom.Mat {}, blend: .Over }])
+        assert o.raster.image(id).px[0] == 0 && o.raster.image(id).px[2] == 255 && o.raster.image(id).px[28] == 255
+    }
+}
+
+fn show_all(id: u32) -> kilat.gfx.Op { .Picture { image: id, sx: 0.0, sy: 0.0, sw: 8.0, sh: 8.0, to: kilat.gfx.RRect { x: 0.0, y: 0.0, w: 8.0, h: 8.0 }, smooth: true, alpha: 1.0, mat: kilat.geom.Mat {}, blend: .Over } }
+test "a put-off picture is drawn once something shows it, and its number says what it will show" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let r = kilat.gfx.RRect { x: 0.0, y: 0.0, w: 8.0, h: 8.0 }
+        let m = kilat.geom.Mat {}
+        let red: kilat.gfx.Op = .Box { rect: r, mat: m, paint: .Solid(rgba(1.0, 0.0, 0.0, 1.0)) }
+        let white = rgba(1.0, 1.0, 1.0, 1.0)
+        // Two painters that got there on different ways.
+        let (o, q) = (Painter.new(), Painter.new())
+        let _ = q.raster.add_blank(3, 3)
+        let (inner, outer, other) = (o.raster.add_blank(8, 8), o.raster.add_blank(8, 8), o.raster.add_blank(8, 8))
+        o.owe(kilat.gfx.Scene { ops: [red.clone()] }, inner)
+        o.owe(kilat.gfx.Scene { ops: [red.clone()] }, other)
+        o.owe(kilat.gfx.Scene { ops: [show_all(inner)] }, outer)
+        let before = o.raster.key([show_all(outer)], 8, 8, white)
+        assert o.reach([show_all(outer)]).len() == 2
+        o.ready_for([show_all(outer)])
+        assert o.raster.image(outer).px[0] == 255 && o.raster.image(inner).px[3] == 255
+        assert o.raster.image(other).px[3] == 0 && o.jobs.len() == 1
+        assert o.raster.key([show_all(outer)], 8, 8, white) == before
+        let (a, b) = (q.raster.add_blank(8, 8), q.raster.add_blank(8, 8))
+        q.owe(kilat.gfx.Scene { ops: [red.clone()] }, a)
+        q.owe(kilat.gfx.Scene { ops: [show_all(a)] }, b)
+        assert q.raster.key([show_all(b)], 8, 8, white) == before
+        assert q.raster.key([show_all(b)], 8, 9, white) != before
+        assert q.raster.key([show_all(b), show_all(b)], 8, 8, white) != before
+        q.owe(kilat.gfx.Scene { ops: [red.clone(), red.clone()] }, b)
+        assert q.raster.key([show_all(b)], 8, 8, white) != before
+    }
+}
+
+fn gone() -> kilat.gfx.Op { .Fill { path: rrect_path(kilat.gfx.RRect { x: 0.0, y: 0.0, w: 8.0, h: 8.0 }), even_odd: false, mat: kilat.geom.Mat {}, paint: .Solid(rgba(0.0, 0.0, 0.0, 1.0)), blend: .DstOut } }
+fn bar(x: f32, r: f32, a: f32) -> kilat.gfx.Op { .Fill { path: rrect_path(kilat.gfx.RRect { x, y: 0.0, w: 3.0, h: 8.0 }), even_odd: false, mat: kilat.geom.Mat {}, paint: .Solid(rgba(r, 0.5, 1.0 - r, a)), blend: .Over } }
+/// Scripts often draw many small pictures on one canvas after the other, and each of them on the canvas that is seen.
+fn play(mut o: Painter, a: u32, b: u32, turns: u64, at_once: bool) needs { std.tasks.Tasks } {
+    for t in 0..turns {
+        o.turn += 1
+        o.sketch(b, [gone(), bar(1.0, 0.2, 1.0)], true, false)
+        if at_once { o.ready(b) }
+        for k in 0..4u64 {
+            let x = k.to_f32()
+            o.sketch(a, [gone(), bar(x, x / 4.0, 0.5)], true, false)
+            if k == 2 { o.sketch(a, [bar(0.0, 1.0, 0.7)], false, false) }
+            if at_once { o.ready(a) }
+            o.show(a)
+            o.sketch(b, if k == 1 { [.Fill { path: rrect_path(kilat.gfx.RRect { x: 2.0, y: 2.0, w: 5.0, h: 5.0 }), even_odd: false, mat: kilat.geom.Mat {}, paint: .Pattern { image: a, repeat_x: true, repeat_y: true, smooth: true, alpha: 0.5, mat: kilat.geom.Mat {} }, blend: .Over }] } else { [show_all(a), bar(5.0, x / 8.0, 0.4)] }, false, false)
+            if at_once { o.ready(b) }
+        }
+    }
+}
+test "a canvas may be wiped and drawn again while another one still waits to show it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (o, q) = (Painter.new(), Painter.new())
+        let (a, b) = (o.raster.add_blank(8, 8), o.raster.add_blank(8, 8))
+        let (c, d) = (q.raster.add_blank(8, 8), q.raster.add_blank(8, 8))
+        let blank = o.raster.painted(b)
+        play(mut o, a, b, 3, false)
+        play(mut q, c, d, 1, true)
+        // Nobody has looked at anything yet. Only the pictures of the last turn are kept.
+        assert o.raster.painted(b) == blank && o.raster.painted(a) == blank
+        assert o.easels.len() - o.idle.len() <= 6
+        assert o.raster.version_of(b) == q.raster.version_of(d)
+        o.ready_for([show_all(b)])
+        assert o.raster.image(b).px == q.raster.image(d).px
+        o.ready(a)
+        assert o.raster.image(a).px == q.raster.image(c).px
+        assert o.easels.len() - o.idle.len() == 2
+        // The same drawing again is known by its number.
+        let v = o.raster.version_of(b)
+        play(mut o, a, b, 1, false)
+        assert o.raster.version_of(b) == v && o.raster.painted(b) == v
+        o.ready(b)
+        assert o.raster.image(b).px == q.raster.image(d).px && o.easels.len() - o.idle.len() == 2
+    }
+}
+test "a canvas that is drawn on, given pixels or made anew leaves its old picture to those who wait with it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let o = Painter.new()
+        let (a, b) = (o.raster.add_blank(8, 8), o.raster.add_blank(8, 8))
+        o.sketch(a, [bar(0.0, 1.0, 1.0)], false, false)
+        o.show(a)
+        o.sketch(b, [gone(), show_all(a)], true, false)
+        // More on `a`: `b` has to be drawn before.
+        o.sketch(a, [bar(0.0, 0.0, 1.0)], false, false)
+        assert o.raster.image(b).px[0] == 255 && o.raster.image(b).px[2] == 0
+        o.show(a)
+        o.sketch(b, [gone(), show_all(a)], true, false)
+        o.redo(a, true)
+        o.raster.set_blank(a, 4, 4)
+        assert o.raster.image(b).px[0] == 255
+        o.ready(b)
+        assert o.raster.image(b).px[0] == 0 && o.raster.image(b).px[2] == 255
+        assert o.raster.image(a).w == 4 && o.raster.image(a).px.len() == 64
+        // Pictures that wait one behind the other are not without end.
+        let (x, y) = (o.raster.add_blank(8, 8), o.raster.add_blank(8, 8))
+        for k in 0..200u64 {
+            o.show(x)
+            o.sketch(y, [gone(), show_all(x), bar((k % 5).to_f32(), 0.3, 0.2)], true, false)
+            o.show(y)
+            o.sketch(x, [gone(), show_all(y), bar((k % 3).to_f32(), 0.9, 0.2)], true, false)
+        }
+        assert o.easels.len() < 100
+        o.ready(x)
+        assert o.raster.image(x).px[3] == 255 || o.raster.image(x).px[3] > 200
+    }
+}
+test "a canvas is known to be opaque before it is drawn" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let o = Painter.new()
+        let a = o.raster.add_blank(8, 8)
+        let all: kilat.gfx.Op = .Box { rect: kilat.gfx.RRect { x: 0.0, y: 0.0, w: 8.0, h: 8.0 }, mat: kilat.geom.Mat {}, paint: .Solid(rgba(0.2, 0.4, 0.6, 1.0)) }
+        assert !o.is_solid(a)
+        o.sketch(a, [all.clone(), bar(1.0, 0.5, 0.5)], true, true)
+        assert o.is_solid(a) && o.raster.image(a).px[3] == 0
+        // Inside a layer anything may be cut out. What counts is how the layer lands.
+        o.sketch(a, [.Push(kilat.gfx.Layer {}), bar(1.0, 0.5, 0.5), gone(), .Pop], false, false)
+        assert o.is_solid(a)
+        o.ready(a)
+        assert o.is_solid(a)
+        o.sketch(a, [.Push(kilat.gfx.Layer { blend: .DstIn }), bar(1.0, 0.5, 0.5), .Pop], false, false)
+        assert !o.is_solid(a)
+        o.ready(a)
+        assert !o.is_solid(a)
+        o.sketch(a, [gone(), bar(1.0, 0.5, 0.5)], true, false)
+        assert !o.is_solid(a)
+    }
+}
+test "a canvas has the same number wherever its lists are cut, also under open clips" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let cut: fn(f32, f32) -> kilat.gfx.Op = |x, w| .Clip { path: rrect_path(kilat.gfx.RRect { x, y: 0.0, w, h: 8.0 }), even_odd: false, mat: kilat.geom.Mat {} }
+        let (o, q) = (Painter.new(), Painter.new())
+        let (a, b) = (o.raster.add_blank(8, 8), q.raster.add_blank(8, 8))
+        o.ends = (0, 1)
+        o.sketch(a, [gone(), cut(1.5, 5.0), bar(0.0, 0.5, 0.5), bar(1.0, 0.2, 0.5), cut(2.0, 3.0), bar(2.0, 0.7, 0.8), .Pop, .Pop], true, false)
+        q.ends = (0, 1)
+        q.sketch(b, [gone(), cut(1.5, 5.0), bar(0.0, 0.5, 0.5), .Pop], true, false)
+        q.ends = (1, 2)
+        q.sketch(b, [cut(1.5, 5.0), bar(1.0, 0.2, 0.5), cut(2.0, 3.0), .Pop, .Pop], false, false)
+        q.ends = (2, 1)
+        q.sketch(b, [cut(1.5, 5.0), cut(2.0, 3.0), bar(2.0, 0.7, 0.8), .Pop, .Pop], false, false)
+        assert o.raster.version_of(a) == q.raster.version_of(b)
+        o.ready(a)
+        q.ready(b)
+        assert o.raster.image(a).px == q.raster.image(b).px
+        o.ends = (1, 0)
+        o.sketch(a, [cut(1.5, 5.0), bar(3.0, 0.1, 0.9), .Pop], false, false)
+        q.ends = (0, 0)
+        q.sketch(b, [cut(1.5, 5.0), bar(3.0, 0.1, 0.9), .Pop], false, false)
+        assert o.raster.version_of(a) != q.raster.version_of(b)
+    }
+}

@@ -1,0 +1,50 @@
+#!/bin/bash
+# commands: every word of the HyperFrames command line that the skills use (tests/export/README.md), tried one by one. Prints a line for each that does not do what it should.
+. "$(dirname "$0")/env.sh"; cd "$TOP"; export APP=${APP:-$TOP/out/bloodmotion}; T=$(mktemp -d /tmp/bm-XXXXXX); trap 'rm -rf "$T"' EXIT; export T
+cp tests/export/unsupported.txt "$T/"; cp -r tests/export/page "$T/page"; cp -r tests/export/scenes "$T/scenes"; cp -r tests/export/faults "$T/faults"; cd "$T"
+try() { # try <name> <expected exit code> <test> <words...>: runs the program, then the test, which sees the folder in $d and the output in $d/out and $d/err
+  local name=$1 want=$2 test=$3; shift 3; d=$T/$name; export d; mkdir -p "$d"; "$APP" "$@" > "$d/out" 2> "$d/err"; local r=$?
+  if [ $r != "$want" ]; then echo "BAD  $name: exit $r, wanted $want: $(tail -2 "$d/err" | tr '\n' ' ' | cut -c1-200)"; elif ! (eval "$test") > "$d/test" 2>&1; then echo "BAD  $name: $test: $(head -c 200 "$d/test" | tr '\n' ' ')"; else echo "ok   $name"; fi
+}
+frames() { ffprobe -v error -count_frames -select_streams v -show_entries stream=nb_read_frames -of csv=p=0 "$1" | tr -d ,; }
+js() { python3 -I -c "import json,sys,os; r=json.load(open('$d/out')); sys.exit(0 if ($1) else 1)"; }
+size() { ffprobe -v error -show_entries stream=width,height -of csv=p=0 "$1"; }
+export -f try frames js size
+cat > jobs <<'J'
+try file-as-before 0 '[ $(frames $d/x.mp4) = 24 ]' render page/index.html -o $T/file-as-before/x.mp4 --quality draft
+try folder-short-words 0 '[ $(frames $d/x.mp4) = 8 ]' render page -c index.html -q draft -f 10 -w 1 -o $T/folder-short-words/x.mp4
+try equals-signs 0 '[ $(frames $d/x.mp4) = 12 ]' render page --quality=delivery --fps=15 --output=$T/equals-signs/x.mp4
+try default-output 0 'ls $T/faults/renders/faults_20??-??-??_??-??-??.mp4' render faults --quality draft
+try start-end 0 '[ $(frames $d/x.mp4) = 12 ]' render page --quality draft --start 0.2 --end 0.6 -o $T/start-end/x.mp4
+try crf 0 '[ $(frames $d/x.mp4) = 24 ]' render page --crf 30 -o $T/crf/x.mp4
+try bitrate 0 '[ $(frames $d/x.mp4) = 24 ]' render page --video-bitrate 1M -o $T/bitrate/x.mp4
+try cap-and-keys 0 '[ $(ffprobe -v error -skip_frame nokey -count_frames -select_streams v -show_entries stream=nb_read_frames -of csv=p=0 $d/x.mp4 | tr -d ,) = 4 ]' render page --max-bitrate 800k --keyframe-interval 0.2 -o $T/cap-and-keys/x.mp4
+try chroma-444 0 'ffprobe -v error -show_entries stream=pix_fmt $d/x.mp4 | grep yuv444p' render page --chroma-subsampling 444 -o $T/chroma-444/x.mp4
+try prores-hq 0 'ffprobe -v error -show_entries stream=pix_fmt $d/x.mov | grep yuv422p10le' render page --format mov --prores-profile hq -o $T/prores-hq/x.mov
+try resolution 0 '[ $(size $d/x.mp4) = 1920,1080 ]' render page --resolution 1080p -q draft -o $T/resolution/x.mp4
+try resolution-wrong-shape 2 'grep "does not match" $d/err' render page --resolution portrait -o $T/resolution-wrong-shape/x.mp4
+try variables 0 '! grep -i "is not declared\|expected" $d/err' render page --variables '{"word":"Dua","size":30}' -q draft -o $T/variables/x.mp4
+try variables-file 0 'grep "\"nope\" is not declared" $d/err' render page --variables-file $T/v.json -q draft -o $T/variables-file/x.mp4
+try strict-variables 1 'grep "expected number, got string" $d/err' render page --variables '{"size":"big"}' --strict-variables -o $T/strict-variables/x.mp4
+try variables-broken 2 'grep "Invalid JSON in --variables" $d/err' render page --variables '{"size":' -o $T/variables-broken/x.mp4
+try batch 0 'js "r[\"type\"]==\"batch-complete\" and r[\"completed\"]==2 and r[\"rows\"][1][\"variables\"][\"word\"]==\"B\"" && [ -f $d/one-0.mp4 ] && [ -f $d/two-1.mp4 ] && ! cmp $d/one-0.mp4 $d/two-1.mp4 && [ -f $d/manifest.json ]' render page --batch $T/rows.json --batch-concurrency 2 -q draft --json -o $T/batch/{name}-{index}.mp4
+try batch-collision 2 'grep "collision" $d/err' render page --batch $T/rows.json -o $T/batch-collision/x.mp4
+try quiet 0 '[ ! -s $d/out ] && [ ! -s $d/err ]' render page --quiet -q draft -o $T/quiet/x.mp4
+try json-error 2 'js "r[\"ok\"] is False"' render page --json --quality best
+try unknown-word 2 'grep "bogus" $d/err' render page --bogus
+try odd-rate 2 'grep "30000/1001" $d/err' render page --fps 29.97
+try idle-words 0 '[ $(grep -c "ignored" $d/err) = 2 ]' render page --docker --browser-gpu -q draft -o $T/idle-words/x.mp4
+try no-page 2 'grep -i "no composition" $d/err' render $T/batch
+try strict-stops 1 'grep "not supported" $d/err && [ ! -e $d/x.mp4 ]' render faults/unsupported.html --strict -o $T/strict-stops/x.mp4
+try snapshot-at 0 'js "len(r[\"frames\"])==2 and all(os.path.isfile(f[\"path\"]) for f in r[\"frames\"])" && [ -f $d/at-0.25s.png ] && [ -f $d/at-0.5s.png ] && [ $(size $d/at-0.5s.png) = 320,180 ]' snapshot page --at 0.25,0.5 --no-end --keep -o $T/snapshot-at --json --timeout 60000
+try snapshot-range 0 'js "[round(f[\"time\"],2) for f in r[\"frames\"]]==[0.1,0.3,0.5]"' snapshot page --range 0.1,0.5 --frames 3 -o $T/snapshot-range --json
+try snapshot-default 0 'js "len(r[\"frames\"])==5 and \"/.hyperframes/artifacts/snapshots/\" in r[\"outputDir\"]"' snapshot page --json
+try snapshot-review 0 'js "len(r[\"review\"][\"seams\"])==2 and len(r[\"review\"][\"scenes\"])==3 and all(os.path.isfile(p) for k in (\"beats\",\"seams\",\"phone\") for p in r[\"review\"][\"sheets\"][k])"' snapshot scenes --review --json
+try snapshot-review-range 0 'js "len(r[\"review\"][\"seams\"])==1 and r[\"review\"][\"window\"]==[0,1.5]"' snapshot scenes --review --json --range 0,1.5
+try check-clean 0 'js "r[\"ok\"] and r[\"supported\"] and r[\"errors\"]==[]"' check scenes --json
+try check-faults 1 'js "not r[\"ok\"] and all(any(c in e for e in r[\"errors\"]+r[\"warnings\"]) for c in (\"contrast_aa_failure\",\"canvas_overflow\",\"blank_span\",\"page_error\",\"console_error\"))"' check faults --json
+try check-unsupported 1 'js "sorted(u[\"kind\"]+\" \"+u[\"name\"] for u in r[\"unsupported\"] if u[\"effect\"]!=\"harmless\")==sorted(open(\"$T/unsupported.txt\").read().splitlines()) and not r[\"supported\"] and set(r[\"unsupported\"][0])=={\"kind\",\"name\",\"where\",\"count\",\"effect\"}"' check faults/unsupported.html --json --no-contrast
+try doctor 0 'js "r[\"ok\"] and r[\"renderReady\"] and any(c[\"name\"]==\"FFmpeg\" for c in r[\"checks\"])"' doctor --json
+J
+echo '{"word":"File","nope":1}' > v.json; echo '[{"name":"one","word":"A"},{"name":"two","word":"B"}]' > rows.json
+grep -v '^$' jobs | xargs -d '\n' -P "${JOBS:-3}" -I{} bash -c '{}' 2>&1 | sort > result; grep -v '^ok' result; n=$(grep -c '^ok' result); m=$(grep -c . jobs); echo "$n of $m are right"; [ "$n" = "$m" ]

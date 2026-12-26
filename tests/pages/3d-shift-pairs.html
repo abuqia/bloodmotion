@@ -1,0 +1,11 @@
+<!doctype html><html><!-- at 0.3 --><head><meta charset="utf-8"><title>A shift in 3D next to the same shift written flat</title><style>
+@font-face{font-family:Mono;src:url(jetbrains-mono.woff2)}
+body{margin:0;background:#fff}#r{position:relative;width:640px;height:1356px;font:16px/34px Mono;color:#fff;text-align:center}
+i,u{position:absolute;box-sizing:border-box;width:60px;height:34px;font-style:normal;text-decoration:none}
+u{left:0;top:0;background:#06c}i.s{background:#06c}i.o{background:#06c;border-radius:8px}i.g{background:linear-gradient(#06c,#c06)}
+b{position:absolute;left:8px;top:8px;width:9px;height:9px;border-radius:5px;background:#fc0}
+</style></head><body><div id="r" data-composition-id="main" data-width="640" data-height="1356" data-duration="1"></div><script>
+const r = document.getElementById('r');
+const kinds = [["g", "Hxg", ""], ["g", "<b></b>", ""], ["s", "<b></b>", ""], ["", "Hxg", "color:#000"], ["", "Hxg<b></b>", "color:#000"], ["", "Hxg", "background:rgba(0,102,204,.5)"], ["o", "Hxg", ""], ["", "Hxg", "background:url(photo.png)"], ["s", "HxgHxgHxg", "white-space:nowrap"], ["", "Hxg", "border:2px solid #06c;color:#000"], ["s", "<b style=\"left:20px;width:20px;height:20px;border-radius:4px\"></b>", ""], ["", "Hxg", "background:linear-gradient(#06c,#c060)"], ["", "<u style=\"width:40px\">Hxg</u>", ""], ["s", "Hxg", "box-shadow:inset 0 0 4px #000"], ["s", "Hxg", "box-shadow:0 0 0 1px #06c"], ["s", "", "border-radius:1px"]];
+kinds.forEach(([c, h, s], k) => { for (let way = 0; way < 2; way++) for (let x = 0; x < 8; x++) { const e = document.createElement('i'), fx = x / 8, fy = x * 3 / 8 % 1; e.className = c; e.innerHTML = h; if (s) e.style.cssText = s; e.style.transform = way ? `translate(${fx}px,${fy}px)` : `translate3d(${fx}px,${fy}px,0px)`; e.style.left = 10 + x * 78 + 'px'; e.style.top = 6 + (k * 2 + way) * 42 + 'px'; r.append(e); } });
+</script></body></html>

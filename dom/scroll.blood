@@ -1,0 +1,86 @@
+namespace kilat.dom
+
+// Scrolled boxes and `position: sticky`.
+
+/// Moves the content of scrolled boxes, then the sticky boxes, once everything has its place. `from` is the first box that was laid out anew.
+pub fn Layout.settle(mut l: Layout, s: Vec<Style>, from: u64) {
+    l.flip_lines(s, from)
+    if l.scrolls.len() > 0 { for i in from..l.boxes.len() { l.scroll_box(s, i.to_u32()) } }
+    for i in from..l.boxes.len() {
+        if l.boxes[i].kind == .Text || l.boxes[i].kind == .Inline || s[l.boxes[i].style.to_u64()].place != .Sticky { continue }
+        l.stick(s, i.to_u32())
+    }
+}
+/// How far a box can scroll: right and down.
+pub fn Layout.scroll_room(l: Layout, s: Vec<Style>, b: u32) -> (f32, f32) {
+    let x = l.boxes[b.to_u64()]
+    let st = s[x.style.to_u64()]
+    if x.kind == .Inline || (!st.clip_x && !st.clip_y) { return (0.0, 0.0) }
+    let (r, d) = l.reach(s, b)
+    (most(0.0, r - (x.w - x.border[1])), most(0.0, d - (x.h - x.border[2])))
+}
+priv fn Layout.scroll_box(mut l: Layout, s: Vec<Style>, b: u32) {
+    let n = l.boxes[b.to_u64()].node
+    if n == NONE || l.of[n.to_u64()] != b { return }
+    let .Some(at) = l.scrolls.lookup(n) else { return }
+    let (mx, my) = l.scroll_room(s, b)
+    let (dx, dy) = (least(at.0, mx), least(at.1, my))
+    if dx == 0.0 && dy == 0.0 { return }
+    l.push_inside(b, -dx, -dy)
+    let st = s[l.boxes[b.to_u64()].style.to_u64()]
+    if st.place != .Static || has_transform(st) { return }
+    // What hangs on a box further out stays.
+    let k = l.boxes[b.to_u64()].first
+    while k != NONE {
+        let i = k.to_u64()
+        if l.boxes[i].out { l.boxes[i].x += dx; l.boxes[i].y += dy }
+        k = l.boxes[i].next
+    }
+}
+/// Keeps a sticky box inside the view of the box that scrolls it, as far as its own container lets it.
+priv fn Layout.stick(mut l: Layout, s: Vec<Style>, b: u32) {
+    let i = b.to_u64()
+    let st = s[l.boxes[i].style.to_u64()]
+    let home = l.holder(b)
+    if home == NONE { return }
+    let (x, y) = (l.boxes[i].x, l.boxes[i].y)
+    let at = home
+    while at != NONE {
+        let q = s[l.boxes[at.to_u64()].style.to_u64()]
+        if q.clip_x || q.clip_y { break }
+        x += l.boxes[at.to_u64()].x
+        y += l.boxes[at.to_u64()].y
+        at = l.holder(at)
+    }
+    // Chrome counts the padding of the scroller as out of view.
+    let view: [f32; 4] = if at == NONE { [0.0, l.vw, l.vh, 0.0] } else { let v = l.boxes[at.to_u64()]; [edges(v, 0), v.w - edges(v, 1), v.h - edges(v, 2), edges(v, 3)] }
+    let (w, h) = (view[1] - view[3], view[2] - view[0])
+    let up = l.boxes[home.to_u64()]
+    let me = l.boxes[i]
+    let (dx, dy) = (0.0f32, 0.0f32)
+    // What the container leaves on each side.
+    let left = least(0.0, edges(up, 3) + me.margin[3] - me.x)
+    let right = most(0.0, up.w - edges(up, 1) - me.margin[1] - me.x - me.w)
+    let top = least(0.0, edges(up, 0) + me.margin[0] - me.y)
+    let bottom = most(0.0, up.h - edges(up, 2) - me.margin[2] - me.y - me.h)
+    if !st.inset[1].is_auto() { let over = view[1] - st.inset[1].of(w) - x - me.w; if over < 0.0 { dx = most(over, left) } }
+    if !st.inset[3].is_auto() { let over = view[3] + st.inset[3].of(w) - x; if over > dx { dx = least(over, right) } }
+    if !st.inset[2].is_auto() { let over = view[2] - st.inset[2].of(h) - y - me.h; if over < 0.0 { dy = most(over, top) } }
+    if !st.inset[0].is_auto() { let over = view[0] + st.inset[0].of(h) - y; if over > dy { dy = least(over, bottom) } }
+    l.boxes[i].x += dx
+    l.boxes[i].y += dy
+}
+
+/// `scrollLeft` and `scrollTop`.
+pub fn Page.scroll_at(mut p: Page, n: u32) -> (f32, f32) needs { std.sys.Fs, std.sys.Stdio } { p.lay.scrolls.lookup(n) ?? (0.0, 0.0) }
+pub fn Page.scroll_to(mut p: Page, n: u32, x: f32, y: f32) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    p.layout()
+    if n.to_u64() >= p.lay.of.len() || p.lay.of[n.to_u64()] == NONE { return false }
+    let was = p.scroll_at(n)
+    let (mx, my) = p.lay.scroll_room(p.cascade.pool, p.lay.of[n.to_u64()])
+    let now = (std.num.clamp(x, 0.0, mx + was.0), std.num.clamp(y, 0.0, my + was.1))
+    if now.0 == was.0 && now.1 == was.1 { return false }
+    p.lay.scrolls.insert(n, now)
+    p.shift(n)
+    true
+}

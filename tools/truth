@@ -1,0 +1,17 @@
+#!/bin/bash
+# truth <list> <dir>: single frames from the real HyperFrames renderer, at the moments in <dir>/<name>.json. Slow, and the last word: a page with video cannot be judged by seeking the video in Chrome.
+. "$(dirname "$0")/env.sh"; export HYPERFRAMES_RENDER_LOCK=off HYPERFRAMES_NO_TELEMETRY=1 DO_NOT_TRACK=1 DIR=$2
+one() {
+  keep=$(mktemp -d)
+  j=$DIR/$1.json; [ -f "$j" ] || { rm -rf $keep; return; }; fps=$(sed 's/.*"fps":\([0-9.]*\).*/\1/;t;s/.*/30/' "$j"); i=0
+  for t in $(sed 's/.*"times":\[\([^]]*\)\].*/\1/' "$j" | tr , ' '); do
+    if [ ! -f $DIR/$1.true$i ]; then
+      o=$(mktemp -d); end=$(awk "BEGIN{print $t+1/$fps}"); page=$(basename "$2")
+      timeout ${LIMIT:-400} "$HF/.bin/hyperframes" render "$(dirname "$2")" -c "$page" --format png-sequence --output $o/f --fps $fps --workers 1 --start $t --end $end --no-wait --quality high --video-frame-format png --frames-cache-dir $keep > $o/log 2>&1
+      if [ -f $o/f/frame_000001.png ]; then mv $o/f/frame_000001.png $DIR/$1-r$i.png; touch $DIR/$1.true$i; echo "$1 $i ok"; else echo "$1 $i failed: $(grep -A3 '✗' $o/log | tr -s ' \n' ' ' | cut -c1-200)"; fi
+      rm -rf $o
+    fi; i=$((i+1))
+  done; rm -rf $keep
+}
+if [ "$1" = one ]; then DIR=$4; one $2 $3; exit; fi
+xargs -P ${JOBS:-2} -L 1 sh -c 'exec bash "$0" one "$1" "$2" "$DIR"' "$0" < $1

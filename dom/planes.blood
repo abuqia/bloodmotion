@@ -1,0 +1,214 @@
+namespace kilat.dom
+
+// The planes of a 3D scene lie over each other by depth and not by painting order. Chrome sorts them with a BSP tree and cuts the ones that cross, and so does this.
+
+/// A plane: its corners on the surface as seen in perspective, the way it faces, and the lines that cut it. A line keeps the side where a x + b y + c is above 0.
+priv struct Plane { at: u64, pts: Vec<[f64; 3]>, face: [f64; 3], cuts: Vec<[f64; 3]> }
+
+/// How far a corner may be off a plane and still lie in it.
+const THICK: f64 = 0.05
+
+priv fn less(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+priv fn dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+priv fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+
+/// The plane of a box under a map to the surface, with `row` for the depth. What is behind the eye is cut off. None when nothing is left or the plane is seen edge-on.
+priv fn Plane.of(at: u64, h: Hull, m: Wide, row: [f64; 3]) -> Option<Plane> {
+    if h.empty() { return .None }
+    let raw: Vec<[f64; 4]> = []
+    for k in 0..4u64 {
+        let x = (if k == 1 || k == 2 { h.x1 } else { h.x0 }).to_f64()
+        let y = (if k >= 2 { h.y1 } else { h.y0 }).to_f64()
+        raw.push([m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f, row[0] * x + row[1] * y + row[2], m.g * x + m.h * y + m.i])
+    }
+    let pts: Vec<[f64; 3]> = []
+    for k in 0..4u64 {
+        let (p, q) = (raw[k], raw[(k + 1) % 4])
+        if p[3] > 0.0 { pts.push([p[0] / p[3], p[1] / p[3], p[2] / p[3]]) }
+        if (p[3] > 0.0) != (q[3] > 0.0) {
+            let w = 0.00001
+            let t = (w - p[3]) / (q[3] - p[3])
+            pts.push([(p[0] + (q[0] - p[0]) * t) / w, (p[1] + (q[1] - p[1]) * t) / w, (p[2] + (q[2] - p[2]) * t) / w])
+        }
+    }
+    if pts.len() < 3 { return .None }
+    let face: [f64; 3] = [0.0; 3]
+    let half = pts.len() / 2
+    let i: u64 = 1
+    while i + half < pts.len() { let c = cross(less(pts[i], pts[0]), less(pts[i + half], pts[0])); face = [face[0] + c[0], face[1] + c[1], face[2] + c[2]]; i += 1 }
+    let size = std.f64.sqrt(dot(face, face))
+    if size == 0.0 { return .None }
+    if face[2] < 0.0 { size = -size }
+    .Some(Plane { at, pts, face: [face[0] / size, face[1] / size, face[2] / size], cuts: [] })
+}
+/// True if the box around the plane has a part of the hull in it.
+priv fn Plane.seen_in(p: Plane, h: Hull) -> bool {
+    let (x0, y0, x1, y1) = (p.pts[0][0], p.pts[0][1], p.pts[0][0], p.pts[0][1])
+    for q in p.pts { x0 = std.num.min(x0, q[0]); y0 = std.num.min(y0, q[1]); x1 = std.num.max(x1, q[0]); y1 = std.num.max(y1, q[1]) }
+    x0 < h.x1.to_f64() && x1 > h.x0.to_f64() && y0 < h.y1.to_f64() && y1 > h.y0.to_f64()
+}
+/// Sorts a plane to the front or the back of another one, or into it, and cuts it where it crosses.
+priv fn Plane.sort(p: Plane, by: Plane, mut front: Vec<Plane>, mut back: Vec<Plane>, mut over: Vec<Plane>, mut under: Vec<Plane>) {
+    let far: Vec<f64> = []
+    let (ahead, behind) = (0u32, 0u32)
+    for q in p.pts {
+        let v = dot(less(q, by.pts[0]), by.face)
+        if v > THICK { ahead += 1 } else if v < -THICK { behind += 1 } else { v = 0.0 }
+        far.push(v)
+    }
+    if ahead == 0 && behind == 0 {
+        let k = dot(by.face, p.face)
+        if (k >= 0.0 && p.at >= by.at) || (k <= 0.0 && p.at <= by.at) { over.push(p.clone()) } else { under.push(p.clone()) }
+        return
+    }
+    if behind == 0 { front.push(p.clone()); return }
+    if ahead == 0 { back.push(p.clone()); return }
+    let (near, away): (Vec<[f64; 3]>, Vec<[f64; 3]>) = ([], [])
+    let seam: Vec<[f64; 3]> = []
+    let n = p.pts.len()
+    for i in 0..n {
+        let (a, b) = (p.pts[i], p.pts[(i + 1) % n])
+        let (u, v) = (far[i], far[(i + 1) % n])
+        if u >= 0.0 { near.push(a) }
+        if u <= 0.0 { away.push(a) }
+        if u == 0.0 { seam.push(a) }
+        if (u > 0.0 && v < 0.0) || (u < 0.0 && v > 0.0) {
+            let t = u / (u - v)
+            let q: [f64; 3] = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+            near.push(q); away.push(q); seam.push(q)
+        }
+    }
+    let (one, two) = (p.cuts.clone(), p.cuts.clone())
+    if seam.len() >= 2 {
+        let (s, e) = (seam[0], seam[seam.len() - 1])
+        let (a, b) = (e[1] - s[1], s[0] - e[0])
+        let size = std.f64.sqrt(a * a + b * b)
+        if size > 0.000001 {
+            let line: [f64; 3] = [a / size, b / size, -(a * s[0] + b * s[1]) / size]
+            // The corner farthest in front tells which side is which.
+            let (best, side) = (0.0f64, 1.0f64)
+            for i in 0..n { if far[i] > best { best = far[i]; side = line[0] * p.pts[i][0] + line[1] * p.pts[i][1] + line[2] } }
+            if side < 0.0 { line = [-line[0], -line[1], -line[2]] }
+            one.push(line)
+            two.push([-line[0], -line[1], -line[2]])
+        }
+    }
+    front.push(Plane { at: p.at, pts: near, face: p.face, cuts: one })
+    back.push(Plane { at: p.at, pts: away, face: p.face, cuts: two })
+}
+/// Puts planes in order from back to front. The list comes in painting order.
+priv fn by_depth(list: Vec<Plane>, mut out: Vec<Plane>) {
+    if list.len() == 0 { return }
+    let node = list[0].clone()
+    let (front, back): (Vec<Plane>, Vec<Plane>) = ([], [])
+    let (over, under): (Vec<Plane>, Vec<Plane>) = ([], [])
+    for k in 1..list.len() { list[k].sort(node, mut front, mut back, mut over, mut under) }
+    let seen = node.face[2] > 0.0
+    by_depth(if seen { back } else { front }, mut out)
+    for q in if seen { under } else { over } { out.push(q.clone()) }
+    out.push(node.clone())
+    for q in if seen { over } else { under } { out.push(q.clone()) }
+    by_depth(if seen { front } else { back }, mut out)
+}
+/// What the lines leave of the surface drawn on.
+priv fn Plane.mask(p: Plane, frame: Hull) -> Option<kilat.geom.Path> {
+    let (x0, y0, x1, y1) = (frame.x0.to_f64() - 16.0, frame.y0.to_f64() - 16.0, frame.x1.to_f64() + 16.0, frame.y1.to_f64() + 16.0)
+    let pts: Vec<(f64, f64)> = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    for c in p.cuts {
+        let left: Vec<(f64, f64)> = []
+        let n = pts.len()
+        for i in 0..n {
+            let (a, b) = (pts[i], pts[(i + 1) % n])
+            let (u, v) = (c[0] * a.0 + c[1] * a.1 + c[2], c[0] * b.0 + c[1] * b.1 + c[2])
+            if u >= 0.0 { left.push(a) }
+            if (u > 0.0 && v < 0.0) || (u < 0.0 && v > 0.0) { let t = u / (u - v); left.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)) }
+        }
+        pts = left
+        if pts.len() < 3 { return .None }
+    }
+    let path = kilat.geom.Path.new()
+    for i in 0..pts.len() { if i == 0 { path.move_to(pts[i].0.to_f32(), pts[i].1.to_f32()) } else { path.line_to(pts[i].0.to_f32(), pts[i].1.to_f32()) } }
+    path.close()
+    .Some(path)
+}
+
+/// Where a map takes a point of the plane.
+priv fn onto(m: Wide, x: f64, y: f64) -> (f64, f64) { let w = m.g * x + m.h * y + m.i; ((m.a * x + m.c * y + m.e) / w, (m.b * x + m.d * y + m.f) / w) }
+/// What Chrome shows of a piece of an off-screen surface that a plane has cut: it lays the outline of the piece down from the corner of the surface and not from the origin of its space, so the outline is off by that corner.
+priv fn Plane.piece(p: Plane, m: Wide, corner: (f64, f64)) -> kilat.geom.Path {
+    let path = kilat.geom.Path.new()
+    let .Some(back) = m.invert() else { return path }
+    for i in 0..p.pts.len() {
+        let (x, y) = onto(back, p.pts[i][0], p.pts[i][1])
+        let q = onto(m, x - corner.0, y - corner.1)
+        if i == 0 { path.move_to(q.0.to_f32(), q.1.to_f32()) } else { path.line_to(q.0.to_f32(), q.1.to_f32()) }
+    }
+    path.close()
+    path
+}
+
+/// The scene that the layer or the surface at layer `i` is a plane of, or 0. `e` is the effect they are drawn in.
+fn Sorter.scene_of(s: Sorter, i: u64, e: u32) -> u32 { s.rooms[s.stage(i, e).1.to_u64()].scene }
+/// Where layer `i`, or the surface under effect `e` that holds it, stands: the node around it, its room, and the effect of the surface or `e`.
+fn Sorter.stage(s: Sorter, i: u64, e: u32) -> (u32, u32, u32) {
+    let l = s.lays[i]
+    let sub = s.effect_of(l.node)
+    if sub == e { return (l.node, l.room, e) }
+    while s.effect_of(s.nodes[sub.to_u64()].up) != e { sub = s.effect_of(s.nodes[sub.to_u64()].up) }
+    let q = s.nodes[sub.to_u64()]
+    (q.up, q.room, sub)
+}
+/// Puts down the planes of one scene from back to front. `parts` are the layers of each plane, from and to, in painting order.
+fn Painter.lay_scene(mut o: Painter, s: Sorter, bits: Vec<Bit>, ops: Vec<kilat.gfx.Op>, parts: Vec<(u64, u64)>, e: u32, top: u32, base: Base, frame: Hull, mut count: u64, mut out: Vec<kilat.gfx.Op>) {
+    let start = out.len()
+    let spans: Vec<(u64, u64)> = []
+    let list: Vec<Plane> = []
+    // The map and the corner of each off-screen surface.
+    let corner: Vec<Option<(Wide, (f64, f64))>> = []
+    let to = Wide.of(base.own).mul(s.rooms[base.home.to_u64()].wide.invert() ?? Wide {})
+    // What the frame and the clips around the scene leave open. Chrome sorts only what is seen there, so a plane beyond it cuts nothing.
+    let open = frame
+    let up = top
+    while up != 0 && up != NONE && !s.nodes[up.to_u64()].effect {
+        let q = s.nodes[up.to_u64()]
+        open = open.cut(q.box.through_map(to.mul(s.rooms[q.room.to_u64()].wide).slim()))
+        up = q.up
+    }
+    for k in 0..parts.len() {
+        let (a, z) = parts[k]
+        let from = out.len()
+        o.lay_some(s, bits, ops, a, z, e, top, base, frame, false, mut count, mut out)
+        spans.push((from - start, out.len() - start))
+        corner.push(.None)
+        if out.len() == from { continue }
+        let (_, room, sub) = s.stage(a, e)
+        let r = s.rooms[room.to_u64()]
+        let box = Hull {}
+        for i in a..z { let v = s.lays[i]; if v.draws { box = box.join(if sub == e { v.box } else { s.seen_from(v.box, v.room, v.node, room, sub) }) } }
+        if sub != e { if s.filters.get_view(sub) is .Some(f) { box = box.through(f, 1.0) } }
+        let whole = box.whole()
+        let map = to.mul(r.wide)
+        // A surface only holds what is seen of it, and its corner is the corner of that.
+        if sub != e { if map.invert() is .Some(back) { whole = whole.cut(open.through_map(back.slim()).whole()) } }
+        if Plane.of(k, whole, map, r.row) is .Some(p) { if p.seen_in(open) { list.push(p) } }
+        if sub != e { corner[k] = .Some((map, (whole.x0.to_f64(), whole.y0.to_f64()))) }
+    }
+    let sorted: Vec<Plane> = []
+    by_depth(list, mut sorted)
+    let still = sorted.len() == parts.len()
+    for k in 0..sorted.len() { if sorted[k].at != k || sorted[k].cuts.len() > 0 { still = false } }
+    if still { return }
+    let tail: Vec<kilat.gfx.Op> = []
+    for k in start..out.len() { tail.push(out[k].clone()) }
+    out.truncate(start)
+    for p in sorted {
+        let (a, z) = spans[p.at]
+        let cut = p.cuts.len() > 0
+        if cut {
+            let path = if corner[p.at] is .Some(c) { p.piece(c.0, c.1) } else { match p.mask(frame) { .Some(m) => m, .None => { continue } } }
+            out.push(.Clip { path, even_odd: false, mat: kilat.geom.Mat {}, crisp: true })
+        }
+        for k in a..z { out.push(tail[k].clone()) }
+        if cut { out.push(.Pop) }
+    }
+}

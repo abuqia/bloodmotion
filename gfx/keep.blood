@@ -1,0 +1,76 @@
+/// Pixels worth keeping across frames: blurred shadows and filtered layers, found again by content key.
+namespace kilat.gfx
+
+/// Kept pixels: RGBA, or one coverage byte per pixel. `x` and `y` place them for the content they came from. `deep` ones have 16 bits a channel.
+/// With a `form` they already lie on the frame, and only the part inside that box of the filter shows.
+struct Kept { key: u64, used: u64, x: i32, y: i32, w: u32, h: u32, px: Vec<u8>, deep: bool = false, form: Option<RRect> = .None, linear: bool = false, pad: i32 = 0, tail: Vec<Tone> = [] }
+
+/// Bytes kept before the ones unused for longest go.
+priv const KEEP_MAX: u64 = 384 * 1024 * 1024
+
+/// `seen` are the keys that were asked for once.
+struct Keep { slots: Vec<Kept>, places: Map<u64, u32>, free: Vec<u32>, bytes: u64, now: u64, seen: Map<u64, bool> }
+
+fn Keep.new() -> Keep { Keep { slots: [], places: Map.new(), free: [], bytes: 0, now: 1, seen: Map.new() } }
+
+/// The slot of a key, marked as used in this frame.
+fn Keep.find(mut k: Keep, key: u64) -> Option<u32> {
+    let .Some(i) = k.places.get_view(key) else { return .None }
+    let slot: u32 = i.to_owned()
+    k.slots[slot.to_u64()].used = k.now
+    .Some(slot)
+}
+/// Was a key asked for before? What is wanted only once is not worth keeping.
+fn Keep.again(mut k: Keep, key: u64) -> bool {
+    if k.seen.get_view(key) is .Some(_) { return true }
+    if k.seen.len() > 20000 { k.seen = Map.new() }
+    k.seen.insert(key, true)
+    false
+}
+fn Keep.put(mut k: Keep, key: u64, x: i32, y: i32, w: u32, h: u32, move px: Vec<u8>) -> u32 {
+    k.bytes += px.len()
+    let item = Kept { key, used: k.now, x, y, w, h, px: move px }
+    let slot = if k.free.try_pop() is .Some(i) {
+        k.slots[i.to_u64()] = move item
+        i
+    } else {
+        k.slots.push(move item)
+        (k.slots.len() - 1).to_u32()
+    }
+    k.places.insert(key, slot)
+    slot
+}
+/// Gives a slot its pixels after the fact.
+fn Keep.fill(mut k: Keep, slot: u32, x: i32, y: i32, w: u32, h: u32, move px: Vec<u8>) {
+    let i = slot.to_u64()
+    k.bytes = k.bytes + px.len() - k.slots[i].px.len()
+    k.slots[i] = Kept { key: k.slots[i].key, used: k.now, x, y, w, h, px: move px }
+}
+/// Starts a new frame. Drops the oldest pixels while there are too many, but none of the frame just drawn.
+fn Keep.step(mut k: Keep) {
+    while k.bytes > KEEP_MAX {
+        let oldest: u64 = k.now
+        let pick: u64 = 0
+        for i in 0..k.slots.len() {
+            if k.slots[i].used < oldest && k.slots[i].px.len() > 0 {
+                oldest = k.slots[i].used
+                pick = i
+            }
+        }
+        if oldest == k.now { break }
+        k.bytes -= k.slots[pick].px.len()
+        let _ = k.places.remove(k.slots[pick].key)
+        k.slots[pick].px = []
+        k.free.push(pick.to_u32())
+    }
+    k.now += 1
+}
+
+test "kept pixels are found by key" {
+    let k = Keep.new()
+    let a = k.put(7, 1, 2, 1, 1, [9])
+    assert k.find(7) is .Some(s) && s == a
+    assert k.find(8) is .None
+    k.step()
+    assert k.find(7) is .Some(_)
+}

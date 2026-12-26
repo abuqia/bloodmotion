@@ -1,0 +1,1110 @@
+namespace kilat.dom
+
+/// One declaration as written. Values are read when they are applied, since `var()` needs the element.
+pub struct Decl { pub prop: str, pub value: str, pub important: bool }
+
+@derive(Copy, Eq)
+pub enum Link { None, Child, Next, Later, Down }
+
+@derive(Eq)
+pub enum Test {
+    Tag { name: str }
+    Id { name: str }
+    Class { name: str }
+    /// op: 0 present, '=' equal, '~' word, '|' dash, '^' prefix, '$' suffix, '*' inside.
+    Attr { name: str, op: u8, value: str }
+    /// a n + b, from the end, same tag only.
+    Nth { a: i32, b: i32, end: bool, kind: bool }
+    /// The same, counting only what matches the list.
+    NthOf { a: i32, b: i32, end: bool, list: Vec<Selector> }
+    Any { list: Vec<Selector>, not: bool, weight: bool }
+    Has { list: Vec<Selector> }
+    Empty
+    Root
+    Never
+}
+
+/// A compound selector and how it hangs on the one to its left.
+@derive(Eq)
+pub struct Part { pub tests: Vec<Test>, pub link: Link }
+
+/// Parts from right to left.
+@derive(Eq)
+pub struct Selector { pub parts: Vec<Part>, pub weight: u32, pub pseudo: u8 }
+
+pub const REAL: u8 = 0
+pub const BEFORE: u8 = 1
+pub const AFTER: u8 = 2
+pub const OTHER: u8 = 9
+
+/// `layer` and `when` are places in `Sheet.layers` and `Sheet.whens`; NONE for a rule that always holds.
+/// `scope` is the shadow tree the rule was written in, 0 for the page. An `outer` rule is for its host or for what is in its slots.
+pub struct Rule { pub selector: Selector, pub decls: u32, pub order: u32, pub layer: u32, pub when: u32, pub scope: u32 = 0, pub outer: bool = false }
+/// A cascade layer inside another one. Layer 0 is the page itself. `rank` grows with strength.
+pub struct Layer { pub name: str, pub up: u32, pub rank: u32 }
+/// A `@container` condition, maybe inside another one.
+pub struct When { pub name: str, pub cond: str, pub up: u32 }
+/// A custom property with a type, from `@property`.
+pub struct Prop { pub name: str, pub syntax: str, pub inherits: bool, pub first: str }
+pub struct Key { pub at: f32, pub ease: str, pub decls: Vec<Decl> }
+pub struct Keyframes {
+    pub name: str, pub keys: Vec<Key>
+    /// Whether they move the box, change how much shows through it, and move it other than straight.
+    pub moves: bool = false, pub fades: bool = false, pub bends: bool = false
+    /// Some value in it reads a variable.
+    pub reads: bool = false
+}
+/// `framed`: brought by a page in a frame. That page sees no others, and nobody else sees its own.
+pub struct FontFace { pub family: str, pub url: str, pub format: str, pub local: str, pub low: f32, pub high: f32, pub loose: bool, pub italic: bool, pub ranges: Vec<(u32, u32)>, pub framed: bool, pub tune: Tune }
+/// What `@font-face` changes about a font: its size, the measures of its lines as shares of the em or -1, and settings of its own.
+@derive(Eq)
+pub struct Tune { pub zoom: f32 = 1.0, pub up: f32 = -1.0, pub down: f32 = -1.0, pub gap: f32 = -1.0, pub features: Vec<(str, u32)> = [], pub variations: Vec<(str, f32)> = [] }
+
+/// A function of the page: its parameters with what they are by themselves, and its body.
+pub struct Custom { pub name: str, pub params: Vec<(str, str)>, pub body: Vec<Decl> }
+/// A `@counter-style`. `how` is its system: 0 symbolic, 1 cyclic, 2 numeric, 3 alphabetic, 4 additive, 5 fixed, 6 another style by name.
+pub struct Counting { pub name: str, pub how: u8 = 0, pub of: str = "", pub signs: Vec<str> = [], pub worth: Vec<i32> = [], pub before: str = "", pub after: str = ". ", pub pad: i32 = 0, pub fill: str = "" }
+pub struct Sheet {
+    /// The browser's own rules, which hold in shadow trees too.
+    pub everywhere: bool = false
+    pub rules: Vec<Rule>
+    pub blocks: Vec<Vec<Decl>>
+    pub frames: Vec<Keyframes>
+    pub faces: Vec<FontFace>
+    pub by_id: Map<str, Vec<u32>>
+    pub by_class: Map<str, Vec<u32>>
+    pub by_tag: Map<str, Vec<u32>>
+    pub loose: Vec<u32>
+    pub layers: Vec<Layer>
+    pub whens: Vec<When>
+    pub props: Vec<Prop>
+    /// What `@function` and `@counter-style` made.
+    pub calls: Vec<Custom> = []
+    pub signs: Vec<Counting> = []
+    /// `@position-try` rules by name.
+    pub tries: Vec<(str, Vec<(str, str)>)> = []
+    /// Some `@keyframes` move a custom property.
+    pub moves_vars: bool
+    /// Whether keyframes change the font, whose size is what `em` measures.
+    pub sizes_move: bool
+    /// Some `@keyframes` measure by the font.
+    pub gauges: bool = false
+    /// Some rule names a pseudo element that only the box tree makes, such as `::marker`.
+    pub parts: bool
+    /// The size `@media` asks about.
+    pub vw: f32
+    pub vh: f32
+    /// Where the rules being read stand.
+    priv layer: u32
+    priv when: u32
+}
+pub fn Sheet.new() -> Sheet {
+    Sheet { rules: [], blocks: [], frames: [], faces: [], by_id: Map.new(), by_class: Map.new(), by_tag: Map.new(), loose: [], layers: [Layer { name: "", up: NONE, rank: 0 }], whens: [], props: [], moves_vars: false, sizes_move: false, parts: false, vw: 1920.0, vh: 1080.0, layer: 0, when: NONE }
+}
+
+pub fn strip_comments(s: str) -> str {
+    if !s.contains("/*") { return s.clone() }
+    let out: str = ""
+    let i: u64 = 0
+    loop {
+        let a = std.text.find_from(s, "/*", i) ?? s.len()
+        out.push(s[i..a])
+        if a >= s.len() { return out }
+        out.push(" ")
+        i = (std.text.find_from(s, "*/", a + 2) ?? (s.len() - 2)) + 2
+        if i >= s.len() { return out }
+    }
+}
+
+/// The end of the text from `i` up to one of the stop bytes, outside quotes and brackets.
+priv fn scan(s: str, i: u64, a: u8, b: u8, c: u8) -> u64 {
+    let depth: u64 = 0
+    let k = i
+    while k < s.len() {
+        let x = s.byte(k)
+        if x == '\\' { k += 2; continue }
+        if x == '"' || x == '\'' {
+            k += 1
+            while k < s.len() && s.byte(k) != x { if s.byte(k) == '\\' { k += 1 }; k += 1 }
+        } else if depth == 0 && (x == a || x == b || x == c) { return k }
+        else if x == '(' || x == '[' || x == '{' { depth += 1 }
+        else if (x == ')' || x == ']' || x == '}') && depth > 0 { depth -= 1 }
+        k += 1
+    }
+    s.len()
+}
+
+/// Cuts at `sep`, outside quotes and brackets, and trims the pieces.
+pub fn split(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i <= s.len() {
+        let e = scan(s, i, sep, sep, sep)
+        out.push(s[i..e].trim())
+        i = e + 1
+    }
+    out
+}
+
+/// Cuts at white space, outside quotes and brackets.
+pub fn pieces(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && is_space(s.byte(i)) { i += 1 }
+        let from = i
+        while i < s.len() && !is_space(s.byte(i)) {
+            let e = scan(s, i, ' ', '\n', '\t')
+            i = std.num.max(e, i + 1)
+        }
+        if i > s.len() { i = s.len() }
+        if i > from { out.push(s[from..i].clone()) }
+    }
+    out
+}
+
+pub fn parse_decls(text: str) -> Vec<Decl> { read_decls(text, true) }
+/// The lines inside `@font-face` and `@counter-style` are no properties: a font may name a range of weights. So nothing is refused there.
+fn read_decls(text: str, strict: bool) -> Vec<Decl> {
+    let s = strip_comments(text)
+    let out: Vec<Decl> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let e = scan(s, i, ';', ';', ';')
+        let line = s[i..e]
+        i = e + 1
+        let colon = scan(line, 0, ':', ':', ':')
+        if colon >= line.len() { continue }
+        let name = line[0..colon].trim()
+        let value = line[colon + 1..].trim()
+        let important = false
+        if value.len() > 10 && value.contains("!") {
+            let bang = std.text.rfind(value, "!") ?? 0
+            if lower(value[bang + 1..].trim()) == "important" { important = true; value = value[0..bang].trim() }
+        }
+        if name.len() == 0 { continue }
+        let prop = if name.starts_with("--") { name } else { lower(name) }
+        if !strict && value.len() > 0 || !refused(prop, value) { put_decl(mut out, prop, value, important) }
+    }
+    out
+}
+/// Whether a value makes no sense for its property. Such a declaration counts for nothing, so the one before it stays.
+/// Is there a comma with nothing before or after it? No list of CSS allows that.
+pub fn has_hole(s: str) -> bool {
+    let (odd, bare) = (false, true)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ',' { if bare { odd = true }; bare = true } else if !is_space(b) { bare = false }
+    }
+    if !odd && !bare { return false }
+    if s.trim().starts_with(",") { return true }
+    let list = split(s, ',')
+    if list.len() == 0 { return true }
+    for x in list { if x.trim() == "" { return true } }
+    s.trim().ends_with(",")
+}
+/// The same for what a script writes. The names that change every frame are never looked at.
+pub fn is_refused(prop: str, value: str) -> bool {
+    match prop { "transform" | "opacity" | "translate" | "rotate" | "scale" | "filter" | "visibility" | "stroke-dashoffset" => false, _ => value.len() < 200 && refused(prop, value) }
+}
+priv fn refused(prop: str, value: str) -> bool {
+    if value.len() == 0 { return !prop.starts_with("--") }
+    if !prop.starts_with("--") && has_hole(value) { return true }
+    if prop.starts_with("--") || prop.starts_with("-") || value.contains("var(") || value.contains("env(") || value.contains("attr(") || value.contains("if(") || value.contains("--") || is_wide(value) { return false }
+    match prop {
+        "margin" | "padding" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left" | "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => {
+            if value.contains("(") { return has_strange_call(value) }
+            let list = pieces(lower(value))
+            if list.len() > (if prop == "margin" || prop == "padding" { 4u64 } else { 1 }) { return true }
+            for v in list { if v != "auto" && (read_len(v, Units {}) is .None || no_length(v)) || (is_digit(v.byte(v.len() - 1)) && number(v) != 0.0) { return true } }
+            false
+        }
+        "font" => {
+            // It needs a size and a family behind it.
+            if value.contains("clamp(") || value.contains("calc(") || value.contains("min(") || value.contains("max(") { return false }
+            let list = pieces(lower(value))
+            if list.len() == 1 { return !" caption icon menu message-box small-caption status-bar ".contains(" ${list[0]} ") }
+            for k in 0..list.len() - 1 {
+                let v: str = list[k][0..std.text.find(list[k], "/") ?? list[k].len()].clone()
+                if v != "" && (" xx-small x-small small medium large x-large xx-large xxx-large larger smaller ".contains(" $v ") || (!is_digit(v.byte(v.len() - 1)) && read_len(v, Units {}) is .Some(_))) { return false }
+            }
+            true
+        }
+        "visibility" => { let v = lower(value); v != "visible" && v != "hidden" && v != "collapse" }
+        "font-style" => { let w = words(lower(value)); w[0] != "normal" && w[0] != "italic" && w[0] != "oblique" || (w.len() > 1 && w[0] != "oblique") }
+        "font-weight" => {
+            let v = lower(value)
+            if v == "normal" || v == "bold" || v == "bolder" || v == "lighter" || v.contains("(") { return false }
+            !is_plain_number(v) || number(v) < 1.0 || number(v) > 1000.0
+        }
+        "clip-path" => value.starts_with("path(") && !value.contains("\"") && !value.contains("'")
+        "color" | "background-color" | "border-color" | "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" | "outline-color" => { for w in pieces(value) { if read_color(w) is .None { return true } }; false }
+        "background" | "background-image" => value.contains("-moz-") || value.contains("-ms-") || value.contains("-o-") || (value.contains("(") && !value.contains("url(") && has_strange_call(value))
+        "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" | "top" | "right" | "bottom" | "left" | "font-size" | "letter-spacing" | "word-spacing" | "row-gap" | "column-gap" => {
+            if value.contains("(") { return has_strange_call(value) }
+            if value.contains(" ") || value.contains("/") { return true }
+            let v = lower(value)
+            if !is_digit(v.byte(v.len() - 1)) { let i: u64 = 0; return read_number(v, mut i) is .Some(_) && (read_len(v, Units {}) is .None || no_length(v)) }
+            // A bare number is no length, except zero.
+            number(v) != 0.0
+        }
+        "display" => match lower(value) { "-ms-grid" | "-ms-flexbox" | "-moz-box" | "-webkit-flex" | "-webkit-grid" | "box" => value != "-webkit-flex", _ => false }
+        _ => false
+    }
+}
+/// A number with a unit that measures no length: an angle, a time, a share.
+priv fn no_length(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() && !is_alpha(s.byte(i)) { i += 1 }
+    match s[i..].clone() { "fr" | "deg" | "turn" | "grad" | "rad" | "s" | "ms" | "x" | "dppx" => true, _ => false }
+}
+/// A function that no browser with HyperFrames knows.
+priv fn has_strange_call(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if !is_alpha(s.byte(i)) { i += 1; continue }
+        let from = i
+        while i < s.len() && (is_alpha(s.byte(i)) || is_digit(s.byte(i)) || s.byte(i) == '-') { i += 1 }
+        if i < s.len() && s.byte(i) == '(' && !CALLS.contains(" ${lower(s[from..i].clone())} ") { return true }
+    }
+    false
+}
+const CALLS: str = " calc webkit-calc min max clamp round mod rem sin cos tan asin acos atan atan2 pow sqrt hypot log exp abs sign fit-content minmax calc-size anchor anchor-size rgb rgba hsl hsla hwb lab lch oklab oklch color color-mix light-dark contrast-color device-cmyk linear-gradient radial-gradient conic-gradient repeating-linear-gradient repeating-radial-gradient repeating-conic-gradient webkit-linear-gradient webkit-radial-gradient webkit-repeating-linear-gradient webkit-repeating-radial-gradient webkit-gradient image-set webkit-image-set webkit-cross-fade cross-fade from to color-stop url sibling-index sibling-count progress env "
+
+/// A later declaration of the same property replaces the earlier one, and moves last so that it wins over a shorthand between them.
+pub fn put_decl(mut list: Vec<Decl>, prop: str, value: str, important: bool) {
+    for i in 0..list.len() {
+        if list[i].prop == prop {
+            if list[i].important && !important { return }
+            if i + 1 == list.len() { list[i].value = value.clone(); list[i].important = important; return }
+            let _ = try list.remove(i)
+            break
+        }
+    }
+    list.push(Decl { prop: prop.clone(), value: value.clone(), important })
+}
+
+priv fn name_end(s: str, i: u64) -> u64 {
+    let k = i
+    while k < s.len() {
+        let b = s.byte(k)
+        if b == '\\' { k += 2; continue }
+        if is_alpha(b) || is_digit(b) || b == '-' || b == '_' || b >= 128 { k += 1 } else { break }
+    }
+    std.num.min(k, s.len())
+}
+priv fn unslash(s: str) -> str { if s.contains("\\") { s.replace("\\", "") } else { s.clone() } }
+
+priv fn parse_nth(text: str) -> (i32, i32) {
+    let s = lower(text.trim()).replace(" ", "")
+    if s == "odd" { return (2, 1) }
+    if s == "even" { return (2, 0) }
+    let n = std.text.find(s, "n") ?? s.len()
+    if n == s.len() { return (0, small(s)) }
+    let a = if n == 0 || s[0..n] == "+" { 1i32 } else if s[0..n] == "-" { -1i32 } else { small(s[0..n]) }
+    (a, if n + 1 < s.len() { small(s[n + 1..]) } else { 0i32 })
+}
+priv fn small(s: str) -> i32 {
+    let t: view str = if s.starts_with("+") { s[1..] } else { s[0..] }
+    (std.text.parse_i64(t) ?? 0).to_i32()
+}
+
+priv fn parse_pseudo(name: str, arg: str, mut p: Selector, mut tests: Vec<Test>) {
+    let nth = parse_nth(arg)
+    match name {
+        "before" => p.pseudo = BEFORE
+        "after" => p.pseudo = AFTER
+        "root" | "host" => { tests.push(.Root); p.weight += 1000 }
+        "first-child" => { tests.push(.Nth { a: 0, b: 1, end: false, kind: false }); p.weight += 1000 }
+        "last-child" => { tests.push(.Nth { a: 0, b: 1, end: true, kind: false }); p.weight += 1000 }
+        "only-child" => { tests.push(.Nth { a: 0, b: 1, end: true, kind: false }); tests.push(.Nth { a: 0, b: 1, end: false, kind: false }); p.weight += 1000 }
+        "first-of-type" => { tests.push(.Nth { a: 0, b: 1, end: false, kind: true }); p.weight += 1000 }
+        "last-of-type" => { tests.push(.Nth { a: 0, b: 1, end: true, kind: true }); p.weight += 1000 }
+        "nth-child" | "nth-last-child" => {
+            let of = std.text.find(arg, " of ") ?? arg.len()
+            p.weight += 1000
+            if of < arg.len() {
+                let n = parse_nth(arg[0..of])
+                let list = parse_selectors(arg[of + 4..])
+                p.weight += heaviest(list)
+                tests.push(.NthOf { a: n.0, b: n.1, end: name == "nth-last-child", list })
+            } else { tests.push(.Nth { a: nth.0, b: nth.1, end: name == "nth-last-child", kind: false }) }
+        }
+        "only-of-type" => { tests.push(.Nth { a: 0, b: 1, end: true, kind: true }); tests.push(.Nth { a: 0, b: 1, end: false, kind: true }); p.weight += 1000 }
+        "link" | "any-link" => { tests.push(.Attr { name: "href", op: 0, value: "" }); p.weight += 1000 }
+        "checked" | "disabled" | "open" => { tests.push(.Attr { name: name.clone(), op: 0, value: "" }); p.weight += 1000 }
+        "scope" => { tests.push(.Root); p.weight += 1000 }
+        "nth-of-type" => { tests.push(.Nth { a: nth.0, b: nth.1, end: false, kind: true }); p.weight += 1000 }
+        "nth-last-of-type" => { tests.push(.Nth { a: nth.0, b: nth.1, end: true, kind: true }); p.weight += 1000 }
+        "empty" => { tests.push(.Empty); p.weight += 1000 }
+        "not" | "is" | "where" | "matches" | "-webkit-any" => {
+            let list = parse_selectors(arg)
+            if name != "where" { p.weight += heaviest(list) }
+            tests.push(.Any { list, not: name == "not", weight: true })
+        }
+        "has" => { let list = parse_selectors(arg); p.weight += heaviest(list); tests.push(.Has { list }) }
+        "marker" => p.pseudo = MARKER
+        "first-letter" => p.pseudo = FIRST_LETTER
+        "first-line" => p.pseudo = FIRST_LINE
+        "placeholder" | "-webkit-input-placeholder" => p.pseudo = PLACEHOLDER
+        "enabled" | "optional" | "read-write" => { tests.push(.Any { list: parse_selectors(if name == "enabled" { "[disabled]" } else if name == "optional" { "[required]" } else { "[readonly],[disabled]" }), not: true, weight: false }); p.weight += 1000 }
+        "required" => { tests.push(.Attr { name: name.clone(), op: 0, value: "" }); p.weight += 1000 }
+        _ => { tests.push(.Never); p.pseudo = OTHER }
+    }
+}
+
+priv fn heaviest(list: Vec<Selector>) -> u32 {
+    let w: u32 = 0
+    for x in list { w = std.num.max(w, x.weight) }
+    w
+}
+
+pub fn parse_selectors(s: str) -> Vec<Selector> {
+    let out: Vec<Selector> = []
+    for one in split(s, ',') { if one.len() > 0 { out.push(parse_selector(one)) } }
+    out
+}
+
+/// Weight: ids x 1000000, classes x 1000, tags x 1.
+priv fn parse_selector(s: str) -> Selector {
+    let p = Selector { parts: [], weight: 0, pseudo: REAL }
+    let parts: Vec<Part> = []
+    let tests: Vec<Test> = []
+    let link: Link = .None
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if is_space(b) || b == '>' || b == '+' || b == '~' {
+            let next: Link = .Down
+            while i < s.len() && (is_space(s.byte(i)) || s.byte(i) == '>' || s.byte(i) == '+' || s.byte(i) == '~') {
+                if s.byte(i) == '>' { next = .Child }
+                if s.byte(i) == '+' { next = .Next }
+                if s.byte(i) == '~' { next = .Later }
+                i += 1
+            }
+            if i >= s.len() { break }
+            if tests.len() > 0 || parts.len() > 0 { parts.push(Part { tests: std.mem.replace(mut tests, []), link }) }
+            link = next
+            continue
+        }
+        if b == '*' { i += 1; continue }
+        if b == '&' { tests.push(.Root); i += 1; continue }
+        if b == '#' || b == '.' {
+            let e = name_end(s, i + 1)
+            let name = unslash(s[i + 1..e].clone())
+            if b == '#' { tests.push(.Id(name)); p.weight += 1_000_000 } else { tests.push(.Class(name)); p.weight += 1000 }
+            i = std.num.max(e, i + 1)
+            continue
+        }
+        if b == '[' {
+            let e = scan(s, i + 1, ']', ']', ']')
+            tests.push(parse_attr_test(s[i + 1..e]))
+            p.weight += 1000
+            i = e + 1
+            continue
+        }
+        if b == ':' {
+            i += 1
+            let element = i < s.len() && s.byte(i) == ':'
+            if element { i += 1 }
+            let e = name_end(s, i)
+            let name = lower(s[i..e].clone())
+            i = std.num.max(e, i)
+            let arg: str = ""
+            if i < s.len() && s.byte(i) == '(' {
+                let z = scan(s, i + 1, ')', ')', ')')
+                arg = s[i + 1..z].clone()
+                i = z + 1
+            }
+            parse_pseudo(name, arg, mut p, mut tests)
+            continue
+        }
+        let e = name_end(s, i)
+        if e == i { i += 1; continue }
+        tests.push(.Tag(s[i..e].clone()))
+        p.weight += 1
+        i = e
+    }
+    parts.push(Part { tests, link })
+    parts.reverse()
+    p.parts = parts
+    p
+}
+
+priv fn parse_attr_test(s: str) -> Test {
+    let k = name_end(s, 0)
+    let name = s[0..k].trim()
+    let rest: str = s[k..].trim()
+    if rest.len() < 2 { return .Attr { name, op: 0, value: "" } }
+    let op = rest.byte(0)
+    let from: u64 = if op == '=' { 1 } else { 2 }
+    let v = rest[from..].trim()
+    if v.ends_with(" i") { v = v[0..v.len() - 2].trim() }
+    .Attr { name, op, value: unquote(v) }
+}
+
+pub fn unquote(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && (t.byte(0) == '"' || t.byte(0) == '\'') && t.byte(t.len() - 1) == t.byte(0) { return t[1..t.len() - 1].clone() }
+    t
+}
+
+pub fn Sheet.parse(mut sh: Sheet, text: str) {
+    sh.layer = 0
+    sh.when = NONE
+    sh.parse_block(strip_comments(text))
+    let next: u32 = 0
+    if sh.layers.len() > 1 { sh.rank_layers(0, mut next) }
+}
+/// A layer is weaker than its later neighbours, and what stands outside of all layers beats them.
+priv fn Sheet.rank_layers(mut sh: Sheet, at: u32, mut next: u32) {
+    for k in 1..sh.layers.len() { if sh.layers[k].up == at { sh.rank_layers(k.to_u32(), mut next) } }
+    sh.layers[at.to_u64()].rank = next
+    next += 1
+}
+/// The layer with a dotted name inside the one being read, made when it is new. No name makes one of its own.
+priv fn Sheet.layer_of(mut sh: Sheet, name: str) -> u32 {
+    let at = sh.layer
+    for part in split(name, '.') {
+        let hit = NONE
+        for k in 1..sh.layers.len() { if part.len() > 0 && sh.layers[k].up == at && sh.layers[k].name == part { hit = k.to_u32() } }
+        if hit == NONE { sh.layers.push(Layer { name: part.clone(), up: at, rank: 0 }); hit = (sh.layers.len() - 1).to_u32() }
+        at = hit
+    }
+    at
+}
+
+pub fn Sheet.parse_block(mut sh: Sheet, s: str) {
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && (is_space(s.byte(i)) || s.byte(i) == ';' || s.byte(i) == '}') { i += 1 }
+        if i >= s.len() { break }
+        let open = scan(s, i, '{', ';', '}')
+        let head = s[i..open].trim()
+        if open >= s.len() || s.byte(open) != '{' {
+            if head.starts_with("@layer ") { for name in split(head[7..], ',') { let _ = sh.layer_of(name) } }
+            i = open + 1
+            continue
+        }
+        let close = scan(s, open + 1, '}', '}', '}')
+        let body = s[open + 1..close]
+        i = close + 1
+        if head.starts_with("@") { sh.at_rule(head, body, "") } else if body.contains("{") { sh.nested(head, body) } else { sh.add_rule(head, body) }
+    }
+}
+
+/// A style rule with rules inside. Declarations after an inner rule count as written there.
+priv fn Sheet.nested(mut sh: Sheet, outer: str, body: str) {
+    let own: str = ""
+    let i: u64 = 0
+    while i < body.len() {
+        while i < body.len() && (is_space(body.byte(i)) || body.byte(i) == ';' || body.byte(i) == '}') { i += 1 }
+        if i >= body.len() { break }
+        let e = scan(body, i, ';', '{', '}')
+        let is_rule = e < body.len() && body.byte(e) == '{' && !body[i..e].starts_with("--")
+        if !is_rule {
+            e = scan(body, i, ';', ';', ';')
+            own.push(body[i..e])
+            own.push(";")
+            i = e + 1
+            continue
+        }
+        if own.len() > 0 { sh.add_rule(outer, own); own = "" }
+        let head = body[i..e].trim()
+        let close = scan(body, e + 1, '}', '}', '}')
+        let inner = body[e + 1..close].clone()
+        i = close + 1
+        if head.starts_with("@") { sh.at_rule(head, inner, outer) } else { sh.nested(nest(outer, head), inner) }
+    }
+    if own.len() > 0 { sh.add_rule(outer, own) }
+}
+/// An inner selector list with the outer one in place of `&`.
+priv fn nest(outer: str, head: str) -> str {
+    let out: str = ""
+    let plain = split(outer, ',').len() == 1
+    let simple = plain && pieces(outer).len() == 1 && !outer.contains(">") && !outer.contains("+") && !outer.contains("~")
+    let whole: str = if plain { outer.clone() } else { ":is($outer)" }
+    let inside: str = if simple && !is_alpha(outer.byte(0)) { outer.clone() } else { ":is($outer)" }
+    for one in split(head, ',') {
+        if out.len() > 0 { out.push(",") }
+        let put = false
+        let i: u64 = 0
+        let part: str = ""
+        while i < one.len() {
+            let b = one.byte(i)
+            if b == '"' || b == '\'' || b == '[' {
+                let e = scan(one, i + 1, if b == '[' { ']' } else { b }, if b == '[' { ']' } else { b }, if b == '[' { ']' } else { b })
+                part.push(one[i..std.num.min(e + 1, one.len())])
+                i = e + 1
+                continue
+            }
+            if b == '&' {
+                let tagged = i + 1 < one.len() && is_alpha(one.byte(i + 1))
+                part.push(if i == 0 && !tagged { whole.clone() } else { inside.clone() })
+                put = true
+                i += 1
+                continue
+            }
+            let from = i
+            i += 1
+            while i < one.len() && one.byte(i) != '&' && one.byte(i) != '"' && one.byte(i) != '\'' && one.byte(i) != '[' { i += 1 }
+            part.push(one[from..i])
+        }
+        if !put { out.push(whole); out.push(" ") }
+        out.push(part)
+    }
+    out
+}
+
+pub fn Sheet.add_rule(mut sh: Sheet, head: str, body: str) {
+    let decls = parse_decls(body)
+    if decls.len() == 0 { return }
+    sh.blocks.push(decls)
+    let block = (sh.blocks.len() - 1).to_u32()
+    for sel in move parse_selectors(head) {
+        let at = sh.rules.len().to_u32()
+        let slot: u32 = 0
+        let name: str = ""
+        for t in sel.parts[0].tests {
+            match t {
+                .Id(n) => { slot = 3; name = n.clone() }
+                .Class(n) => if slot < 3 { slot = 2; name = n.clone() }
+                .Tag(n) => if slot < 2 { slot = 1; name = n.clone() }
+                _ => ()
+            }
+        }
+        if slot == 3 { sh.by_id.push_entry(name, at) }
+        else if slot == 2 { sh.by_class.push_entry(name, at) }
+        else if slot == 1 { sh.by_tag.push_entry(name, at) }
+        else { sh.loose.push(at) }
+        if sel.pseudo >= MARKER && sel.pseudo <= FIRST_LINE { sh.parts = true }
+        sh.rules.push(Rule { selector: sel, decls: block, order: at, layer: sh.layer, when: sh.when })
+    }
+}
+
+/// What stands in an at-rule: more rules, and inside a style rule also declarations for `outer`.
+priv fn Sheet.inside(mut sh: Sheet, body: str, outer: str) { if outer == "" { sh.parse_block(body) } else { sh.nested(outer, body) } }
+
+pub fn Sheet.at_rule(mut sh: Sheet, head: str, body: str, outer: str) {
+    let word_end = name_end(head, 1)
+    let word = lower(head[1..word_end].clone())
+    let rest = head[word_end..].trim()
+    if word.ends_with("keyframes") { if body.contains("--") { sh.moves_vars = true }; if by_font(body) { sh.gauges = true }; if body.contains("font") { sh.sizes_move = true }; sh.frames.push(Keyframes.of(unquote(rest), parse_keys(body))) }
+    else if word == "font-face" { parse_face(mut sh.faces, read_decls(body, false)) }
+    else if word == "property" {
+        let one = Prop { name: rest.clone(), syntax: "*", inherits: true, first: "" }
+        for d in parse_decls(body) {
+            match d.prop { "syntax" => one.syntax = unquote(d.value), "inherits" => one.inherits = d.value != "false", "initial-value" => one.first = d.value.clone(), _ => () }
+        }
+        sh.props.push(one)
+    }
+    else if word == "supports" { if !lower(rest).starts_with("not") && !rest.contains("-moz-") { sh.inside(body, outer) } }
+    else if word == "starting-style" { }
+    else if word == "function" {
+        let open = std.text.find(rest, "(") ?? rest.len()
+        let shut = scan(rest, open + 1, ')', ')', ')')
+        let one = Custom { name: rest[0..open].trim(), params: [], body: parse_decls(body) }
+        if open < rest.len() { for p in split(rest[open + 1..shut].clone(), ',') {
+            let colon = scan(p, 0, ':', ':', ':')
+            let w = words(p[0..colon].clone())
+            if w.len() > 0 { one.params.push((w[0].clone(), if colon < p.len() { p[colon + 1..].trim() } else { "" })) }
+        } }
+        sh.calls.push(one)
+    }
+    else if word == "position-try" { let list: Vec<(str, str)> = []; for d in parse_decls(body) { list.push((d.prop.clone(), d.value.clone())) }; sh.tries.push((rest.clone(), list)) }
+    else if word == "counter-style" { sh.signs.push(read_counter_style(rest, read_decls(body, false))) }
+    else if word == "layer" {
+        let was = sh.layer
+        sh.layer = sh.layer_of(rest)
+        sh.inside(body, outer)
+        sh.layer = was
+    }
+    else if word == "container" {
+        let was = sh.when
+        let e = name_end(rest, 0)
+        let named = e > 0 && lower(rest[0..e].clone()) != "not" && !(e < rest.len() && rest.byte(e) == '(')
+        sh.whens.push(When { name: if named { rest[0..e].clone() } else { "" }, cond: if named { rest[e..].trim() } else { rest.clone() }, up: was })
+        sh.when = (sh.whens.len() - 1).to_u32()
+        sh.inside(body, outer)
+        sh.when = was
+    }
+    else if word == "media" {
+        let ok = false
+        for one in split(rest, ',') { if cond_ok(one, sh.vw, sh.vh, Units { vw: sh.vw, vh: sh.vh, cqw: sh.vw, cqh: sh.vh }, [], NONE) { ok = true } }
+        if ok { sh.inside(body, outer) }
+    }
+}
+
+/// Whether a `@media` or `@container` condition holds for a width and height.
+pub fn cond_ok(s: str, w: f32, h: f32, u: Units, all: Vec<Vars>, at: u32) -> bool {
+    let list = pieces(s)
+    if list.len() == 0 { return true }
+    let ok = true
+    let i: u64 = 0
+    let how: u8 = 0
+    while i < list.len() {
+        let word = lower(list[i])
+        i += 1
+        if word == "and" || word == "only" { continue }
+        if word == "or" { how = 1; continue }
+        let turned = word == "not" && i < list.len()
+        if turned { word = lower(list[i]); i += 1 }
+        let raw = list[i - 1].trim()
+        let hit = if raw.starts_with("(") {
+            let inner = raw[1..raw.len() - 1].trim()
+            let low = lower(inner)
+            if inner.starts_with("(") || low.starts_with("not ") || low.starts_with("style(") { cond_ok(inner, w, h, u, all, at) } else { feature_ok(low, w, h, u) }
+        } else if word.starts_with("style(") { style_ok(raw[6..raw.len() - 1].trim(), all, at) } else { word == "all" || word == "screen" }
+        if turned { hit = !hit }
+        if how == 1 { ok = ok || hit; how = 0 } else { ok = ok && hit }
+    }
+    ok
+}
+priv fn style_ok(s: str, all: Vec<Vars>, at: u32) -> bool {
+    let colon = std.text.find(s, ":") ?? s.len()
+    let have = find_var(all, at, s[0..colon].trim()) ?? ""
+    if colon == s.len() { return have.trim() != "" }
+    let want = substitute(all, at, s[colon + 1..].trim(), 0) ?? ""
+    (substitute(all, at, have, 0) ?? "").trim() == want.trim()
+}
+/// The number a side of a range stands for: a feature of the box, or a length or ratio.
+priv fn feature_num(s: str, w: f32, h: f32, u: Units) -> f32 {
+    match s {
+        "width" | "inline-size" | "device-width" => w
+        "height" | "block-size" | "device-height" => h
+        "aspect-ratio" | "device-aspect-ratio" => if h > 0.0 { w / h } else { 0.0 }
+        "resolution" | "device-pixel-ratio" => 1.0
+        _ => {
+            let parts = split(s, '/')
+            if parts.len() == 2 { return num_or(parts[0], u, 0.0) / std.f32.max(num_or(parts[1], u, 1.0), 0.000001) }
+            if s.ends_with("dpi") { return number(s) / 96.0 }
+            if s.ends_with("dppx") { return number(s) }
+            if read_len(s, u) is .Some(l) { l.px } else { num_or(s, u, 0.0) }
+        }
+    }
+}
+priv fn feature_ok(s: str, w: f32, h: f32, u: Units) -> bool {
+    let i: u64 = 0
+    let last: str = ""
+    let op: str = ""
+    let from: u64 = 0
+    let ranged = false
+    while i <= s.len() {
+        let b: u8 = if i < s.len() { s.byte(i) } else { '=' }
+        if b != '<' && b != '>' && b != '=' { i += 1; continue }
+        let here = s[from..i].trim()
+        if op != "" {
+            let (x, y) = (feature_num(last, w, h, u), feature_num(here, w, h, u))
+            let hit = match op { "<" => x < y, "<=" => x <= y, ">" => x > y, ">=" => x >= y, _ => std.f32.abs(x - y) < 0.001 }
+            if !hit { return false }
+        }
+        if i >= s.len() { break }
+        ranged = true
+        last = here
+        let wide = i + 1 < s.len() && s.byte(i + 1) == '='
+        op = s[i..i + (if wide { 2u64 } else { 1u64 })].clone()
+        i += op.len()
+        from = i
+    }
+    if ranged { return true }
+    let colon = std.text.find(s, ":") ?? s.len()
+    let name = s[0..colon].trim().replace("-webkit-", "")
+    if colon == s.len() { return name == "width" || name == "height" || name == "color" || name == "aspect-ratio" || name == "resolution" || name == "scripting" || name == "update" }
+    let value = s[colon + 1..].trim()
+    if name.starts_with("min-") { return feature_num(name[4..], w, h, u) >= feature_num(value, w, h, u) }
+    if name.starts_with("max-") { return feature_num(name[4..], w, h, u) <= feature_num(value, w, h, u) }
+    match name {
+        "orientation" => value == (if w > h { "landscape" } else { "portrait" })
+        // The browser that renders films has no mouse.
+        "hover" | "any-hover" | "pointer" | "any-pointer" => value == "none"
+        "prefers-color-scheme" => value == "light"
+        "prefers-reduced-motion" | "prefers-contrast" | "prefers-reduced-transparency" | "prefers-reduced-data" => value == "no-preference"
+        "color-gamut" => value == "srgb"
+        "dynamic-range" => value == "standard"
+        "display-mode" => value == "browser"
+        "scripting" => value == "enabled"
+        "update" => value == "fast"
+        "forced-colors" | "inverted-colors" => value == "none"
+        "width" | "height" | "inline-size" | "block-size" | "aspect-ratio" | "resolution" => std.f32.abs(feature_num(name, w, h, u) - feature_num(value, w, h, u)) < 0.001
+        _ => false
+    }
+}
+
+priv fn parse_keys(s: str) -> Vec<Key> {
+    let out: Vec<Key> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let open = scan(s, i, '{', '{', '{')
+        if open >= s.len() { break }
+        let close = scan(s, open + 1, '}', '}', '}')
+        let decls = parse_decls(s[open + 1..close])
+        let ease: str = ""
+        for d in decls { if d.prop == "animation-timing-function" { ease = d.value.clone() } }
+        // Chrome reads this easing before variables are known. One it cannot read counts as not written, so the element's own holds.
+        if !is_ease(ease) || ease.contains("var(") { ease = "" }
+        for t in split(s[i..open], ',') {
+            let at: f32 = if t == "from" { 0.0 } else if t == "to" { 1.0 } else { number(t) / 100.0 }
+            out.push(Key { at, ease: ease.clone(), decls: decls.clone() })
+        }
+        i = close + 1
+    }
+    out.sort_by { a, b => if a.at < b.at { Ordering.Less } else if a.at > b.at { Ordering.Greater } else { Ordering.Equal } }
+    // Two keys at one place are one key, where the later value counts.
+    for i in 0..out.len() {
+        for j in i + 1..out.len() {
+            if out[j].at != out[i].at { break }
+            let later: Vec<str> = []
+            for d in out[j].decls { if d.prop != "animation-timing-function" { later.push(d.prop.clone()) } }
+            out[i].decls.retain { d => !later.contains(d.prop) }
+        }
+    }
+    out
+}
+
+priv fn parse_face(mut faces: Vec<FontFace>, decls: Vec<Decl>) {
+    let f = FontFace { family: "", url: "", format: "", local: "", low: 400.0, high: 400.0, loose: true, italic: false, ranges: [], framed: false, tune: Tune {} }
+    for d in decls {
+        match d.prop {
+            "family" | "font-family" => f.family = unquote(d.value)
+            "font-style" => f.italic = d.value != "normal"
+            "font-weight" => {
+                let w = words(d.value)
+                if w.len() > 0 && w[0] != "auto" { f.loose = false; f.low = weight_of(w[0]); f.high = if w.len() > 1 { weight_of(w[1]) } else { f.low } }
+            }
+            "src" => for one in split(d.value, ',') {
+                if f.url.len() == 0 && one.contains("url(") { f.url = url_of(one) }
+                if f.local.len() == 0 && one.starts_with("local(") { f.local = unquote(one[6..one.len() - 1].clone()) }
+            }
+            "size-adjust" => f.tune.zoom = number(d.value) / 100.0
+            "ascent-override" => f.tune.up = override_of(d.value)
+            "descent-override" => f.tune.down = override_of(d.value)
+            "line-gap-override" => f.tune.gap = override_of(d.value)
+            "font-feature-settings" => f.tune.features = read_features(d.value)
+            "font-variation-settings" => for v in split(d.value, ',') { if v.byte(0) == '"' || v.byte(0) == '\'' { let w = pieces(v); if w.len() > 1 { f.tune.variations.push((unquote(w[0]), number(w[1]))) } } }
+            "unicode-range" => for one in split(d.value, ',') { if one.len() > 2 { f.ranges.push(unicode_range(one[2..])) } }
+            _ => ()
+        }
+    }
+    faces.push(f)
+}
+priv fn override_of(s: str) -> f32 { if s.ends_with("%") { number(s) / 100.0 } else { -1.0 } }
+priv fn weight_of(s: str) -> f32 { if s == "normal" { 400.0 } else if s == "bold" { 700.0 } else { number(s) } }
+priv fn unicode_range(s: str) -> (u32, u32) {
+    let dash = std.text.find(s, "-") ?? s.len()
+    let low: u32 = 0
+    let high: u32 = 0
+    for i in 0..dash {
+        let b = s.byte(i) | 32
+        let v: u32 = if s.byte(i) == '?' { 0 } else { hex_digit(s.byte(i)) }
+        low = low * 16 + v
+        high = high * 16 + (if s.byte(i) == '?' { 15u32 } else { v })
+    }
+    if dash < s.len() { high = 0; for i in dash + 1..s.len() { high = high * 16 + hex_digit(s.byte(i)) } }
+    (low, high)
+}
+priv fn hex_digit(b: u8) -> u32 {
+    if is_digit(b) { (b - '0').to_u32() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10 } else if b >= 'A' && b <= 'F' { (b - 'A').to_u32() + 10 } else { 0 }
+}
+
+/// The address inside the first `url(...)`.
+pub fn url_of(s: str) -> str {
+    let a = std.text.find(s, "url(") ?? s.len()
+    if a >= s.len() { return "" }
+    let e = scan(s, a + 4, ')', ')', ')')
+    unquote(s[a + 4..e].clone())
+}
+
+/// The first number in the text, or 0.
+pub fn number(s: str) -> f32 {
+    let i: u64 = 0
+    while i < s.len() && is_space(s.byte(i)) { i += 1 }
+    (read_number(s, mut i) ?? 0.0).to_f32()
+}
+
+/// A number in the attributes of a drawing. Blink adds the digits up one by one in single precision, so the last bit is its own.
+pub fn read_drawn(s: str, mut i: u64) -> Option<f32> {
+    let k = i
+    let minus = k < s.len() && s.byte(k) == '-'
+    if k < s.len() && (s.byte(k) == '-' || s.byte(k) == '+') { k += 1 }
+    let from = k
+    while k < s.len() && s.byte(k) >= '0' && s.byte(k) <= '9' { k += 1 }
+    let whole: f32 = 0.0
+    let size: f32 = 1.0
+    let n = k
+    while n > from { n -= 1; whole += size * (s.byte(n) - '0').to_f32(); size *= 10.0 }
+    let digits = k - from
+    let part: f32 = 0.0
+    if k < s.len() && s.byte(k) == '.' {
+        k += 1
+        let frac: f32 = 1.0
+        while k < s.len() && s.byte(k) >= '0' && s.byte(k) <= '9' { frac *= 0.1; part += (s.byte(k) - '0').to_f32() * frac; k += 1; digits += 1 }
+    }
+    if digits == 0 { return .None }
+    let v = whole + part
+    if minus { v = -v }
+    if k + 1 < s.len() && (s.byte(k) == 'e' || s.byte(k) == 'E') && s.byte(k + 1) != 'x' && s.byte(k + 1) != 'm' {
+        let z = k + 1
+        let down = s.byte(z) == '-'
+        if s.byte(z) == '-' || s.byte(z) == '+' { z += 1 }
+        let e: f64 = 0.0
+        let some = false
+        while z < s.len() && s.byte(z) >= '0' && s.byte(z) <= '9' { e = e * 10.0 + (s.byte(z) - '0').to_f64(); z += 1; some = true }
+        if some { v *= std.f64.pow(10.0, if down { -e } else { e }).to_f32(); k = z }
+    }
+    i = k
+    .Some(v)
+}
+/// Reads a CSS number at `i`.
+pub fn read_number(s: str, mut i: u64) -> Option<f64> {
+    let k = i
+    let neg = false
+    if k < s.len() && (s.byte(k) == '-' || s.byte(k) == '+') { neg = s.byte(k) == '-'; k += 1 }
+    let v: f64 = 0.0
+    let any = false
+    while k < s.len() && is_digit(s.byte(k)) { v = v * 10.0 + (s.byte(k) - '0').to_f64(); k += 1; any = true }
+    if k + 1 < s.len() && s.byte(k) == '.' && is_digit(s.byte(k + 1)) {
+        k += 1
+        let m: f64 = 0.0
+        let div: f64 = 1.0
+        while k < s.len() && is_digit(s.byte(k)) { if div < 1e17 { m = m * 10.0 + (s.byte(k) - '0').to_f64(); div *= 10.0 }; k += 1 }
+        v += m / div
+        any = true
+    } else if k < s.len() && s.byte(k) == '.' && any { k += 1 }
+    if !any { return .None }
+    if k + 1 < s.len() && (s.byte(k) | 32) == 'e' {
+        let signed = s.byte(k + 1) == '-' || s.byte(k + 1) == '+'
+        let j = if signed { k + 2 } else { k + 1 }
+        if j < s.len() && is_digit(s.byte(j)) {
+            let ex: f64 = 0.0
+            let down = s.byte(k + 1) == '-'
+            while j < s.len() && is_digit(s.byte(j)) { ex = ex * 10.0 + (s.byte(j) - '0').to_f64(); j += 1 }
+            v *= std.f64.pow(10.0, if down { -ex } else { ex })
+            k = j
+        }
+    }
+    i = k
+    .Some(if neg { -v } else { v })
+}
+
+// Matching
+
+pub fn Doc.element_sibling(d: Doc, n: u32, back: bool) -> u32 {
+    let at = n
+    loop {
+        at = if back { d.nodes[at.to_u64()].prev } else { d.nodes[at.to_u64()].next }
+        if at == NONE || d.nodes[at.to_u64()].kind == .Element { return at }
+    }
+}
+
+priv fn any_matches(d: Doc, n: u32, list: Vec<Selector>) -> bool { for s in list { if matches(d, n, s) { return true } }; false }
+
+/// Whether something around `n` matches a selector that starts from `n`, as `:has()` reads it.
+priv fn has_ok(d: Doc, n: u32, s: Selector) -> bool {
+    let first = s.parts[s.parts.len() - 1].link
+    let beside = first == Link.Next || first == Link.Later
+    let top = if beside { d.element_sibling(n, false) } else { n }
+    while top != NONE {
+        let at = if beside { top } else { d.after(top, top, false) }
+        while at != NONE {
+            if d.nodes[at.to_u64()].kind == .Element && hangs(d, n, at, s, 0) { return true }
+            at = d.after(top, at, false)
+        }
+        if !beside { return false }
+        top = d.element_sibling(top, false)
+    }
+    false
+}
+priv fn hangs(d: Doc, scope: u32, n: u32, s: Selector, k: u64) -> bool {
+    if n == NONE || d.nodes[n.to_u64()].kind != .Element || !part_ok(d, n, s.parts[k]) { return false }
+    let last = k + 1 >= s.parts.len()
+    match s.parts[k].link {
+        .Child => { let up = d.nodes[n.to_u64()].parent; if last { up == scope } else { hangs(d, scope, up, s, k + 1) } }
+        .Next => { let by = d.element_sibling(n, true); if last { by == scope } else { hangs(d, scope, by, s, k + 1) } }
+        .Later => {
+            let at = d.element_sibling(n, true)
+            while at != NONE { if (last && at == scope) || (!last && hangs(d, scope, at, s, k + 1)) { return true }; at = d.element_sibling(at, true) }
+            false
+        }
+        _ => {
+            let at = d.nodes[n.to_u64()].parent
+            while at != NONE { if (last && at == scope) || (!last && hangs(d, scope, at, s, k + 1)) { return true }; at = d.nodes[at.to_u64()].parent }
+            false
+        }
+    }
+}
+
+priv fn nth_of(d: Doc, n: u32, a: i32, b: i32, end: bool, list: Vec<Selector>) -> bool {
+    if !any_matches(d, n, list) { return false }
+    let k: i32 = 1
+    let at = d.element_sibling(n, !end)
+    while at != NONE {
+        if any_matches(d, at, list) { k += 1 }
+        at = d.element_sibling(at, !end)
+    }
+    if a == 0 { return k == b }
+    let x = k - b
+    x % a == 0 && x / a >= 0
+}
+
+priv fn nth_ok(d: Doc, n: u32, a: i32, b: i32, end: bool, kind: bool) -> bool {
+    let k: i32 = 1
+    let at = d.element_sibling(n, !end)
+    while at != NONE {
+        if !kind || d.nodes[at.to_u64()].tag == d.nodes[n.to_u64()].tag { k += 1 }
+        at = d.element_sibling(at, !end)
+    }
+    if a == 0 { return k == b }
+    let x = k - b
+    x % a == 0 && x / a >= 0
+}
+
+priv fn attr_ok(have: str, op: u8, want: str) -> bool {
+    match op {
+        0 => true
+        '=' => have == want
+        '^' => want.len() > 0 && have.starts_with(want)
+        '$' => want.len() > 0 && have.ends_with(want)
+        '*' => want.len() > 0 && have.contains(want)
+        '~' => { for w in words(have) { if w == want { return true } }; false }
+        '|' => have == want || have.starts_with("$want-")
+        _ => false
+    }
+}
+
+priv fn test_ok(d: Doc, n: u32, t: Test) -> bool {
+    let x = d.nodes[n.to_u64()]
+    match t {
+        .Tag(name) => x.tag == name || lower(x.tag) == lower(name)
+        .Id(name) => d.attr_index(n, "id") is .Some(i) && x.attrs[i].value == name
+        .Class(name) => { for c in x.classes { if c == name { return true } }; false }
+        .Attr { name, op, value } => d.attr_index(n, name) is .Some(i) && attr_ok(x.attrs[i].value, op, value)
+        .Nth { a, b, end, kind } => nth_ok(d, n, a, b, end, kind)
+        .NthOf { a, b, end, list } => nth_of(d, n, a, b, end, list)
+        .Any { list, not, .. } => { for s in list { if matches(d, n, s) { return !not } }; not }
+        .Has { list } => { for s in list { if has_ok(d, n, s) { return true } }; false }
+        .Empty => x.first == NONE
+        .Root => n == d.html
+        .Never => false
+    }
+}
+
+priv fn part_ok(d: Doc, n: u32, p: Part) -> bool {
+    for t in p.tests { if !test_ok(d, n, t) { return false } }
+    true
+}
+
+pub fn matches(d: Doc, n: u32, s: Selector) -> bool { matches_from(d, n, s, 0, NONE) }
+/// The same when nothing around `top` counts.
+pub fn matches_within(d: Doc, n: u32, s: Selector, top: u32) -> bool { matches_from(d, n, s, 0, top) }
+
+priv fn matches_from(d: Doc, n: u32, s: Selector, k: u64, top: u32) -> bool {
+    if n == NONE || d.nodes[n.to_u64()].kind != .Element || !part_ok(d, n, s.parts[k]) { return false }
+    if k + 1 >= s.parts.len() { return true }
+    if n == top { return false }
+    match s.parts[k].link {
+        .Child => matches_from(d, d.up(n), s, k + 1, top)
+        .Next => matches_from(d, d.element_sibling(n, true), s, k + 1, top)
+        .Later => {
+            let at = d.element_sibling(n, true)
+            while at != NONE { if matches_from(d, at, s, k + 1, top) { return true }; at = d.element_sibling(at, true) }
+            false
+        }
+        _ => {
+            let at = d.up(n)
+            while at != NONE { if matches_from(d, at, s, k + 1, top) { return true }; if at == top { break }; at = d.up(at) }
+            false
+        }
+    }
+}
+
+/// The id or class an element must have to match, as a key of `Doc.named`.
+priv fn key_of(s: Selector) -> str {
+    for t in s.parts[0].tests { if t is .Id(name) { return "#$name" } }
+    for t in s.parts[0].tests { if t is .Class(name) { return ".$name" } }
+    ""
+}
+pub fn Doc.select(d: Doc, root: u32, list: Vec<Selector>, first_only: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let keys: Vec<str> = []
+    for s in list { let k = key_of(s); if k == "" { break }; keys.push(k) }
+    if keys.len() == list.len() {
+        for i in 0..list.len() {
+            let some = d.named.lookup(keys[i]) ?? []
+            for n in some { if n != root && matches(d, n, list[i]) && d.inside(root, n) && (some.len() > 64 || !out.contains(n)) { out.push(n) } }
+        }
+        out.sort_by { a, b => if a == b { Ordering.Equal } else if d.before(a, b) { Ordering.Less } else { Ordering.Greater } }
+        let one: Vec<u32> = []
+        for n in out { if one.len() == 0 || one[one.len() - 1] != n { one.push(n) }; if first_only { break } }
+        return one
+    }
+    let at = d.after(root, root, false)
+    while at != NONE {
+        if d.nodes[at.to_u64()].kind == .Element {
+            for s in list { if matches(d, at, s) { out.push(at); break } }
+            if first_only && out.len() > 0 { return out }
+        }
+        at = d.after(root, at, false)
+    }
+    out
+}
+
+/// The rules of a shadow tree: `:host` and `::slotted()` become tests of the attributes that mark those elements.
+pub fn Sheet.parse_scoped(mut sh: Sheet, text: str, scope: u32) {
+    let first = sh.rules.len()
+    let out: str = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let kind: u64 = if text[i..].starts_with(":host-context(") { 14 } else if text[i..].starts_with(":host(") { 6 } else if text[i..].starts_with("::slotted(") { 10 } else if text[i..].starts_with(":host") { 5 } else { 0 }
+        if kind == 0 { let k = i; let _ = next_char(text, mut i); out.push(text[k..i]); continue }
+        if kind == 5 { out.push("[kilat-host='$scope']"); i += 5; continue }
+        let (deep, k) = (1i32, i + kind)
+        while k < text.len() && deep > 0 { if text.byte(k) == '(' { deep += 1 } else if text.byte(k) == ')' { deep -= 1 }; k += 1 }
+        let inner = text[i + kind..std.num.max(i + kind, k - 1)].trim()
+        if kind == 14 { out.push("$inner [kilat-host='$scope']") } else { out.push("$inner[${if kind == 6 { "kilat-host" } else { "kilat-in" }}='$scope']") }
+        i = k
+    }
+    sh.parse(out)
+    for k in first..sh.rules.len() {
+        sh.rules[k].scope = scope
+        for t in sh.rules[k].selector.parts[0].tests { if t is .Attr { name, .. } { if name == "kilat-host" || name == "kilat-in" { sh.rules[k].outer = true } } }
+    }
+}
+
+/// The rules that hit an element (or its pseudo element), weakest first.
+pub fn Sheet.hits(sh: Sheet, d: Doc, n: u32, pseudo: u8) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let x = d.nodes[n.to_u64()]
+    if d.attr_index(n, "id") is .Some(i) { if sh.by_id.get_view(x.attrs[i].value) is .Some(l) { try_rules(sh, d, n, pseudo, l, mut out) } }
+    for c in x.classes { if sh.by_class.get_view(c) is .Some(l) { try_rules(sh, d, n, pseudo, l, mut out) } }
+    if sh.by_tag.get_view(x.tag) is .Some(l) { try_rules(sh, d, n, pseudo, l, mut out) }
+    try_rules(sh, d, n, pseudo, sh.loose, mut out)
+    out.sort_by { a, b =>
+        let (oa, ob) = (sh.rules[a.to_u64()].outer, sh.rules[b.to_u64()].outer)
+        if oa != ob { return if oa { Ordering.Less } else { Ordering.Greater } }
+        let (la, lb) = (sh.layers[sh.rules[a.to_u64()].layer.to_u64()].rank, sh.layers[sh.rules[b.to_u64()].layer.to_u64()].rank)
+        if la != lb { return la.cmp(lb) }
+        let (wa, wb) = (sh.rules[a.to_u64()].selector.weight, sh.rules[b.to_u64()].selector.weight)
+        if wa != wb { wa.cmp(wb) } else { a.cmp(b) }
+    }
+    out
+}
+priv fn try_rules(sh: Sheet, d: Doc, n: u32, pseudo: u8, list: Vec<u32>, mut out: Vec<u32>) {
+    for r in list {
+        if d.shadowed && !sh.everywhere && !sh.rules[r.to_u64()].outer && sh.rules[r.to_u64()].scope != d.scope(n) { continue }
+        let s = sh.rules[r.to_u64()].selector
+        if s.pseudo == pseudo && matches(d, n, s) && !out.contains(r) { out.push(r) }
+    }
+}
+
+test "markup, selectors and rules agree" {
+    let d = Doc.new()
+    let html = d.html
+    d.parse(html, "<!doctype html><html lang=en><head><style>x</style></head><body class='a b'><div id=q><p>one &amp; two</p><p class=\"k\">x</p><svg viewBox='0 0 1 1'><linearGradient id=g /><path d='M0 0'/></svg></div></body></html>")
+    assert d.select(html, parse_selectors("div > p"), false).len() == 2
+    assert d.select(html, parse_selectors("body.a #q p.k, .zz"), false).len() == 1
+    assert d.select(html, parse_selectors("p:nth-child(2n+1)"), false).len() == 1
+    assert d.select(html, parse_selectors("p + p"), false).len() == 1
+    assert d.select(html, parse_selectors("p:not(.k)"), false).len() == 1
+    assert d.select(html, parse_selectors("svg path[d^=\"M0\"]"), false).len() == 1
+    assert d.text_of(d.select(html, parse_selectors("p"), true)[0]) == "one & two"
+}

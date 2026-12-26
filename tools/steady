@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""tools/steady [--from S] [--to S] <production or page.html>...: does a frame look the same when nothing is kept from the frames before it?
+Draws the frames of a film one after the other, once as a render does and once with `--anew`, and compares the pixels of each."""
+import os, re, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); APP = os.environ.get("APP", HERE + "/out/bloodmotion"); REF = os.environ.get("REF", "/opt/judge/refs")
+args = sys.argv[1:]; span = {"--from": 0.0, "--to": 1e9}; names = []; RUN = 30; CORES = os.cpu_count()
+while args:
+    a = args.pop(0)
+    if a in span: span[a] = float(args.pop(0))
+    else: names.append(a)
+def sums(page, fps, frames, *more):
+    r = subprocess.run([APP, page, "--played", "--sums", *more, "--at", ",".join("%.9f" % (f / fps) for f in frames)], capture_output=True, text=True, env={**os.environ, "BLOOD_THREADS": "1"})
+    return re.findall(r"pixels (\w+)", r.stderr)
+bad = 0
+for name in names:
+    page = name if name.endswith(".html") else next(l.split(None, 1)[1].strip() for l in open(REF + "/list.txt") if l.split()[0] == name)
+    said = subprocess.run([APP, page, "--dry", "--at", "0"], capture_output=True, text=True).stderr; sec = float(re.search(r"([\d.]+) s, \d+ style", said)[1]); fps = float(re.search(r"([\d.]+) fps", said)[1]) or 30
+    a, b = int(span["--from"] * fps), int(round(min(sec, span["--to"]) * fps)); runs = [range(k, min(b, k + RUN)) for k in range(a, b, RUN)]
+    with ThreadPoolExecutor(CORES) as pool:
+        one = [pool.submit(sums, page, fps, r) for r in runs]; two = [pool.submit(sums, page, fps, r, "--anew") for r in runs]
+        off = []; lost = 0
+        for r, x, y in zip(runs, one, two):
+            x, y = x.result(), y.result(); lost += abs(len(x) - len(r)) + abs(len(y) - len(r)); off += [f for f, p, q in zip(r, x, y) if p != q]
+    print(f"{name}: {b - a} frames, {len(off)} look different {off[:30]}" + (f", {lost} were not drawn" if lost else ""), flush=True); bad += len(off) + lost
+sys.exit(1 if bad else 0)

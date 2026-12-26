@@ -1,0 +1,456 @@
+namespace kilat.dom
+
+/// A canvas `fillStyle` or `strokeStyle`.
+priv enum Tint { Paint(kilat.gfx.Paint), Tile { node: u32, how: u32, m: kilat.geom.Mat } }
+
+/// What `save()` keeps.
+pub struct Pen {
+    priv m: kilat.geom.Mat = kilat.geom.Mat {}
+    priv fill: Tint = .Paint(.Solid(kilat.gfx.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }))
+    priv line: Tint = .Paint(.Solid(kilat.gfx.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }))
+    priv stroke: kilat.gfx.Stroke = kilat.gfx.Stroke { width: 1.0, miter: 10.0 }
+    priv alpha: f32 = 1.0
+    priv blend: kilat.gfx.Blend = .Over
+    priv shade: Shade = Shade { x: 0.0, y: 0.0, blur: 0.0, spread: 0.0, color: kilat.gfx.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, inset: false }
+    priv font: Inh = Inh { size: 10.0, families: ["sans-serif"] }
+    priv align: u8 = 0
+    priv base: u8 = 0
+    priv smooth: bool = true
+    priv filter: Vec<Fx> = []
+    /// The canvas's size, which `url()` filters measure by.
+    priv w: f32 = 0.0
+    priv h: f32 = 0.0
+    /// How many of `Canvas.clips` are open.
+    priv clips: u64 = 0
+}
+priv struct Cut { path: kilat.geom.Path, odd: bool }
+
+/// A <canvas>: its picture and its drawing state between flushes.
+pub struct Canvas { pub image: u32, pub w: u32, pub h: u32, priv pen: Pen, priv saved: Vec<Pen>, priv clips: Vec<Cut>, priv path: kilat.geom.Path }
+pub fn Canvas.new(image: u32, w: u32, h: u32) -> Canvas { Canvas { image, w, h, pen: Pen { w: w.to_f32(), h: h.to_f32() }, saved: [], clips: [], path: kilat.geom.Path.new() } }
+
+const BLENDS: [kilat.gfx.Blend; 26] = [.Over, .Multiply, .Screen, .Overlay, .Darken, .Lighten, .ColorDodge, .ColorBurn, .HardLight, .SoftLight, .Difference, .Exclusion, .Hue, .Saturation, .Color, .Luminosity, .Plus, .Copy, .DstIn, .DstOut, .DstOver, .DstAtop, .SrcIn, .SrcOut, .SrcAtop, .Xor]
+
+pub fn font_of(s: str, spacing: f32) -> Inh {
+    let st = Style {}
+    let from = Inh { size: 10.0, families: ["sans-serif"] }
+    st.inh = from.clone()
+    let u = Units { em: 10.0, rem: 16.0 }
+    if !apply_early(mut st, "font", s, from, u) { apply(mut st, "font", s, u) }
+    st.inh.letter = spacing
+    st.inh.collapse = false
+    st.inh
+}
+
+priv fn fade_paint(p: kilat.gfx.Paint, a: f32) -> kilat.gfx.Paint {
+    if a >= 1.0 { return p.clone() }
+    match p {
+        .Solid(c) => .Solid(rgba(c.r, c.g, c.b, c.a * a))
+        .Linear { x0, y0, x1, y1, stops, spread, premul, mat } => .Linear { x0, y0, x1, y1, stops: fade_stops(stops, a), spread, premul, mat }
+        .Radial { fx, fy, fr, cx, cy, r, stops, spread, premul, mat } => .Radial { fx, fy, fr, cx, cy, r, stops: fade_stops(stops, a), spread, premul, mat }
+        .Conic { cx, cy, from, stops, spread, premul, mat } => .Conic { cx, cy, from, stops: fade_stops(stops, a), spread, premul, mat }
+        .Pattern { image, repeat_x, repeat_y, smooth, alpha, mat, drawn } => .Pattern { image, repeat_x, repeat_y, smooth, alpha: alpha * a, mat, drawn }
+    }
+}
+priv fn fade_stops(s: Vec<kilat.gfx.Stop>, a: f32) -> Vec<kilat.gfx.Stop> { let o: Vec<kilat.gfx.Stop> = []; for x in s { o.push(kilat.gfx.Stop { at: x.at, color: rgba(x.color.r, x.color.g, x.color.b, x.color.a * a) }) }; o }
+
+/// Runs a list of canvas calls written by the page's script.
+pub fn Page.draw(mut p: Page, node: u32, n: Vec<f64>, words: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, kilat.media.Pipe } {
+    let .Some(c) = p.canvases.remove(node) else { return }
+    let scene = kilat.gfx.Scene.new()
+    // Does the list start by wiping the canvas, or by covering all of it?
+    let (fresh, filled) = (false, false)
+    p.paint.shows.clear()
+    p.paint.hasty = false
+    let open = c.pen.clips
+    for q in 0..c.pen.clips { scene.ops.push(.Clip { path: c.clips[q].path.clone(), even_odd: c.clips[q].odd, mat: kilat.geom.Mat {} }) }
+    let k: u64 = 0
+    let one: Option<kilat.geom.Path> = .None
+    let turn = Turn.new()
+    // The colors read so far, by word.
+    let inks: Map<u64, kilat.gfx.Color> = Map.new()
+    while k < n.len() {
+        let op = n[k].to_u32()
+        k += 1
+        match op {
+            0 => { for q in 0..c.pen.clips { scene.ops.push(.Pop) }; let (i, w, h) = (c.image, c.w, c.h); c = Canvas.new(i, w, h) }
+            1 => { let keep = c.pen.clone(); c.saved.push(keep) }
+            2 => if c.saved.len() > 0 {
+                let was = c.saved[c.saved.len() - 1].clone()
+                c.saved.truncate(c.saved.len() - 1)
+                for q in was.clips..c.pen.clips { scene.ops.push(.Pop) }
+                c.clips.truncate(was.clips)
+                c.pen = was
+            }
+            3 => { c.pen.m = kilat.geom.Mat { a: f(n, k), b: f(n, k + 1), c: f(n, k + 2), d: f(n, k + 3), e: f(n, k + 4), f: f(n, k + 5) }; k += 6 }
+            4 => c.path = kilat.geom.Path.new()
+            5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 38 | 39 => { let m = c.pen.m; k += path_op(mut c.path, op, n, k, m, mut turn) }
+            37 => {
+                let (len, first) = (n[k].to_u64(), n[k + 1].to_u64())
+                k += 2
+                let q = kilat.geom.Path.new()
+                read_path2d(mut q, n, k, k + len, words, first, c.pen.m, mut turn)
+                k += len
+                one = .Some(q)
+            }
+            13 | 14 | 15 => {
+                let odd = n[k] == 1.0
+                let path = if one is .Some(q) { q.clone() } else { c.path.clone() }
+                one = .None
+                k += 2
+                if op == 15 { c.clips.push(Cut { path: path.clone(), odd }); c.pen.clips += 1; scene.ops.push(.Clip { path, even_odd: odd, mat: kilat.geom.Mat {} }) }
+                else { p.canvas_shape(mut scene, c.pen, move path, odd, op == 14) }
+            }
+            16 | 17 | 18 => {
+                let r = kilat.gfx.RRect { x: f(n, k), y: f(n, k + 1), w: f(n, k + 2), h: f(n, k + 3) }
+                k += 4
+                // Whatever lies under a full wipe is never seen.
+                if c.pen.clips == 0 && wipes(c.pen.m, r, c.w, c.h) && (op == 18 || (op == 16 && hides(c.pen))) { scene.ops.clear(); fresh = true; filled = op == 16; p.paint.shows.clear(); p.paint.hasty = false }
+                if op == 18 { scene.ops.push(.Fill { path: rrect_path(r), even_odd: false, mat: c.pen.m, paint: .Solid(rgba(0.0, 0.0, 0.0, 1.0)), blend: .DstOut }); continue }
+                p.canvas_shape(mut scene, c.pen, map_path(rrect_path(r), c.pen.m), false, op == 17)
+            }
+            19 | 20 => { let s = words[n[k].to_u64()].clone(); p.canvas_text(mut scene, c.pen, s, f(n, k + 1), f(n, k + 2), f(n, k + 3), op == 20); k += 4 }
+            21 => {
+                let from = n[k].to_u32()
+                let to = kilat.gfx.RRect { x: f(n, k + 5), y: f(n, k + 6), w: f(n, k + 7), h: f(n, k + 8) }
+                if from != node && c.pen.clips == 0 && plain(c.pen) && wipes(c.pen.m, to, c.w, c.h) && p.covers(from, f(n, k + 1), f(n, k + 2), f(n, k + 3), f(n, k + 4)) { scene.ops.clear(); fresh = true; filled = true; p.paint.shows.clear(); p.paint.hasty = false }
+                let id = if from == node { p.paint.hasty = true; c.image } else { p.source_of(from) }
+                if id != NONE && to.w != 0.0 && to.h != 0.0 && p.paint.images.vector_of(id) != NONE {
+                    // An SVG file is drawn as shapes, at the size it is seen.
+                    let (sx, sy, sw, sh) = (f(n, k + 1), f(n, k + 2), f(n, k + 3), f(n, k + 4))
+                    let which = p.paint.images.vector_of(id).to_u64()
+                    let (kx, ky) = (to.w / sw, to.h / sh)
+                    p.paint.ready_vectors(mut p.fonts, p.files)
+                    let (ups, blend) = p.canvas_open(mut scene, c.pen)
+                    let layer = c.pen.alpha < 1.0 || blend != .Over
+                    if layer { scene.ops.push(.Push(kilat.gfx.Layer { opacity: c.pen.alpha, blend })) }
+                    scene.ops.push(.ClipBox { rect: to, mat: c.pen.m })
+                    let hold = std.mem.replace(mut p.paint.ops, [])
+                    p.paint.vector(p.fonts, which, p.paint.images.vectors[which].w * kx, p.paint.images.vectors[which].h * ky, kilat.geom.Mat.mul(c.pen.m, kilat.geom.Mat.shift(to.x - sx * kx, to.y - sy * ky)))
+                    for q in std.mem.replace(mut p.paint.ops, move hold) { scene.ops.push(q.clone()) }
+                    scene.ops.push(.Pop)
+                    if layer { scene.ops.push(.Pop) }
+                    for q in 0..ups { scene.ops.push(.Pop) }
+                } else if id != NONE && to.w != 0.0 && to.h != 0.0 {
+                    let m = c.pen.m
+                    if to.w < 0.0 { m = kilat.geom.Mat.mul(m, kilat.geom.Mat { a: -1.0, e: to.x * 2.0 + to.w }); to.w = -to.w }
+                    if to.h < 0.0 { m = kilat.geom.Mat.mul(m, kilat.geom.Mat { d: -1.0, f: to.y * 2.0 + to.h }); to.h = -to.h }
+                    let (ups, blend) = p.canvas_open(mut scene, c.pen)
+                    let (sx, sy, sw, sh) = (f(n, k + 1), f(n, k + 2), f(n, k + 3), f(n, k + 4))
+                    let (cw, ch) = (0.0f32, 0.0f32)
+                    if from == node { cw = c.w.to_f32(); ch = c.h.to_f32() } else if p.canvases.get_view(from) is .Some(q) { cw = q.w.to_f32(); ch = q.h.to_f32() }
+                    let part = c.pen.smooth && cw > 0.0 && sw > 0.0 && sh > 0.0 && (sw < cw || sh < ch) && (sw != to.w || sh != to.h) && sx >= 0.0 && sy >= 0.0 && sx + sw <= cw && sy + sh <= ch
+                    if part {
+                        // A scaled part of a canvas blends with the pixels next to the part, a part of a picture file does not.
+                        let (kx, ky) = (to.w / sw, to.h / sh)
+                        scene.ops.push(.ClipBox { rect: to, mat: m })
+                        scene.ops.push(.Picture { image: id, sx: 0.0, sy: 0.0, sw: cw, sh: ch, to: kilat.gfx.RRect { x: to.x - sx * kx, y: to.y - sy * ky, w: cw * kx, h: ch * ky }, smooth: true, alpha: c.pen.alpha, mat: m, blend })
+                        scene.ops.push(.Pop)
+                    } else { scene.ops.push(.Picture { image: id, sx, sy, sw, sh, to, smooth: c.pen.smooth || (sw == to.w && sh == to.h && moves_whole(kilat.geom.Mat.mul(m, kilat.geom.Mat.shift(to.x - sx, to.y - sy)))), alpha: c.pen.alpha, mat: m, blend }) }
+                    for q in 0..ups { scene.ops.push(.Pop) }
+                }
+                k += 9
+            }
+            22 => {
+                let stroke = n[k] == 1.0
+                let kind = n[k + 1].to_u32()
+                k += 2
+                let tint: Option<Tint> = .None
+                if kind == 0 { let w = n[k].to_u64(); if inks.lookup(w) is .Some(q) { tint = .Some(.Paint(.Solid(q))) } else if read_color(words[w]) is .Some(q) { let q = solid(q, rgba(0.0, 0.0, 0.0, 1.0)); inks.insert(w, q); tint = .Some(.Paint(.Solid(q))) }; k += 1 }
+                else if kind == 4 { tint = .Some(.Tile { node: n[k].to_u32(), how: n[k + 1].to_u32(), m: kilat.geom.Mat { a: f(n, k + 2), b: f(n, k + 3), c: f(n, k + 4), d: f(n, k + 5), e: f(n, k + 6), f: f(n, k + 7) } }); k += 8 }
+                else {
+                    let size: u64 = match kind { 1 => 4, 2 => 6, _ => 3 }
+                    let at = k
+                    k += size
+                    let count = n[k].to_u64()
+                    k += 1
+                    let stops: Vec<kilat.gfx.Stop> = []
+                    for q in 0..count { stops.push(kilat.gfx.Stop { at: f(n, k), color: solid(read_color(words[n[k + 1].to_u64()]) ?? rgba(0.0, 0.0, 0.0, 1.0), rgba(0.0, 0.0, 0.0, 1.0)) }); k += 2 }
+                    stops.sort_by { a, b => if a.at < b.at { Ordering.Less } else if a.at > b.at { Ordering.Greater } else { Ordering.Equal } }
+                    let mat = kilat.geom.Mat {}
+                    let paint: kilat.gfx.Paint = if stops.len() == 0 { .Solid(rgba(0.0, 0.0, 0.0, 0.0)) } else if kind == 1 { .Linear { x0: f(n, at), y0: f(n, at + 1), x1: f(n, at + 2), y1: f(n, at + 3), stops, spread: .Pad, premul: false, mat } }
+                        else if kind == 2 { .Radial { fx: f(n, at), fy: f(n, at + 1), fr: f(n, at + 2), cx: f(n, at + 3), cy: f(n, at + 4), r: f(n, at + 5), stops, spread: .Pad, premul: false, mat } }
+                        else { .Conic { cx: f(n, at + 1), cy: f(n, at + 2), from: f(n, at) + 1.5707964, stops, spread: .Pad, premul: false, mat } }
+                    tint = .Some(.Paint(paint))
+                }
+                if tint is .Some(q) { if stroke { c.pen.line = q.clone() } else { c.pen.fill = q.clone() } }
+            }
+            23 => { c.pen.stroke.width = f(n, k); k += 1 }
+            24 => { c.pen.stroke.cap = match n[k].to_u32() { 1 => .Round, 2 => .Square, _ => .Butt }; k += 1 }
+            25 => { c.pen.stroke.join = match n[k].to_u32() { 1 => .Round, 2 => .Bevel, _ => .Miter }; k += 1 }
+            26 => { c.pen.stroke.miter = f(n, k); k += 1 }
+            27 => { let count = n[k].to_u64(); c.pen.stroke.dash = []; let sum: f32 = 0.0; for q in 0..count { c.pen.stroke.dash.push(f(n, k + 1 + q)); sum += f(n, k + 1 + q) }; if sum <= 0.0 { c.pen.stroke.dash = [] }; k += count + 1 }
+            28 => { c.pen.stroke.dash_offset = f(n, k); k += 1 }
+            29 => { c.pen.alpha = f(n, k); k += 1 }
+            30 => { c.pen.blend = BLENDS[n[k].to_u64()]; k += 1 }
+            31 => { let color = read_color(words[n[k].to_u64()]) ?? c.pen.shade.color; c.pen.shade = Shade { x: f(n, k + 2), y: f(n, k + 3), blur: f(n, k + 1), spread: 0.0, color, inset: false }; k += 4 }
+            32 => { let was = c.pen.font.clone(); c.pen.font = font_of(words[n[k].to_u64()], was.letter); c.pen.font.word = was.word; c.pen.font.kern = was.kern; k += 1 }
+            33 => { c.pen.align = n[k].to_u8(); k += 1 }
+            34 => { c.pen.base = n[k].to_u8(); k += 1 }
+            35 => { c.pen.smooth = n[k] == 1.0; k += 1 }
+            36 => { if words[n[k].to_u64()].contains("url(") { p.style(); p.paint.ids.clear() }; c.pen.filter = read_filters(words[n[k].to_u64()], Units { em: 10.0, rem: 16.0 }); k += 1 }
+            40 => { c.pen.font.letter = f(n, k); k += 1 }
+            43 => { c.pen.font.word = f(n, k); k += 1 }
+            44 => { c.pen.font.kern = n[k] == 1.0; k += 1 }
+            _ => { std.sys.Stdio.eprintln("canvas call $op is not known"); break }
+        }
+    }
+    for q in 0..c.pen.clips { scene.ops.push(.Pop) }
+    p.paint.sync(p.fonts)
+    p.paint.ends = (open, c.pen.clips)
+    if scene.ops.len() > 0 { p.paint.sketch(c.image, move scene.ops, fresh, filled) }
+    p.canvases.insert(node, move c)
+}
+/// Does a map move everything by whole pixels? Then nothing is mixed, whether the page asks for it or not.
+priv fn moves_whole(m: kilat.geom.Mat) -> bool { m.a == 1.0 && m.d == 1.0 && m.b == 0.0 && m.c == 0.0 && std.f32.round(m.e) == m.e && std.f32.round(m.f) == m.f }
+priv fn wipes(m: kilat.geom.Mat, r: kilat.gfx.RRect, w: u32, h: u32) -> bool {
+    if m.b != 0.0 || m.c != 0.0 || m.a <= 0.0 || m.d <= 0.0 { return false }
+    m.x(r.x, 0.0) <= 0.001 && m.y(0.0, r.y) <= 0.001 && m.x(r.x + r.w, 0.0) >= w.to_f32() - 0.001 && m.y(0.0, r.y + r.h) >= h.to_f32() - 0.001
+}
+/// The picture that a step shows for a node. A canvas need not be drawn yet, and the one of a video changes when the page moves on.
+priv fn Page.source_of(mut p: Page, n: u32) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, kilat.media.Pipe } {
+    if p.canvases.get_view(n) is .Some(c) { let id = c.image; p.paint.show(id); return id }
+    if p.doc.nodes[n.to_u64()].tag != "img" { p.paint.hasty = true }
+    p.picture_of(n)
+}
+/// Does the part of a node's picture leave nothing of what is under it?
+priv fn Page.covers(mut p: Page, n: u32, x: f32, y: f32, w: f32, h: f32) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, kilat.media.Pipe } {
+    let id = if p.canvases.get_view(n) is .Some(c) { c.image } else { p.picture_of(n) }
+    if id == NONE { return false }
+    p.paint.look_through(id)
+    if !p.paint.is_solid(id) { return false }
+    let (iw, ih) = p.paint.raster.extent(id)
+    x >= 0.0 && y >= 0.0 && w >= 1.0 && h >= 1.0 && x + w <= iw.to_f32() && y + h <= ih.to_f32()
+}
+priv fn hides(p: Pen) -> bool { plain(p) && (match p.fill { .Paint(q) => solid_paint(q), .Tile { .. } => false }) }
+/// Does the pen put down what it draws just as it is?
+priv fn plain(p: Pen) -> bool { p.alpha >= 1.0 && p.blend == .Over && p.filter.len() == 0 && p.shade.color.a <= 0.0 }
+/// Does a paint leave nothing of what is under it, wherever it is put?
+priv fn solid_paint(q: kilat.gfx.Paint) -> bool {
+    match q {
+        .Solid { color } => color.a >= 1.0
+        .Linear { x0, y0, x1, y1, stops, .. } => (x0 != x1 || y0 != y1) && all_solid(stops)
+        // One circle has to lie within the other. A cone between two circles leaves the rest of the plane alone.
+        .Radial { fx, fy, fr, cx, cy, r, stops, .. } => { let (x, y, d) = (cx - fx, cy - fy, r - fr); x * x + y * y < d * d * 0.999 && all_solid(stops) }
+        .Conic { stops, .. } => all_solid(stops)
+        .Pattern { .. } => false
+    }
+}
+priv fn all_solid(v: Vec<kilat.gfx.Stop>) -> bool { for q in v { if q.color.a < 1.0 { return false } }; v.len() > 0 }
+priv fn f(n: Vec<f64>, k: u64) -> f32 { n[k].to_f32() }
+
+/// One path call, with its points taken through `m`. Returns how many numbers it used.
+priv fn path_op(mut p: kilat.geom.Path, op: u32, n: Vec<f64>, k: u64, m: kilat.geom.Mat, mut turn: Turn) -> u64 {
+    let empty = p.verbs.len() == 0
+    let from = p.pts.len()
+    let used: u64 = match op {
+        5 => { p.move_to(f(n, k), f(n, k + 1)); 2 }
+        6 => { if empty { p.move_to(f(n, k), f(n, k + 1)) } else { p.line_to(f(n, k), f(n, k + 1)) }; 2 }
+        7 => { if empty { p.move_to(f(n, k), f(n, k + 1)) }; p.quad_to(f(n, k), f(n, k + 1), f(n, k + 2), f(n, k + 3)); 4 }
+        8 => { if empty { p.move_to(f(n, k), f(n, k + 1)) }; p.cubic_to(f(n, k), f(n, k + 1), f(n, k + 2), f(n, k + 3), f(n, k + 4), f(n, k + 5)); 6 }
+        9 => { canvas_arc(mut p, n[k], n[k + 1], n[k + 2], n[k + 2], 0.0, n[k + 3], n[k + 4], n[k + 5] == 1.0, empty, mut turn); 6 }
+        10 => { canvas_arc(mut p, n[k], n[k + 1], n[k + 2], n[k + 3], n[k + 4], n[k + 5], n[k + 6], n[k + 7] == 1.0, empty, mut turn); 8 }
+        11 => { let (x, y, w, h) = (f(n, k), f(n, k + 1), f(n, k + 2), f(n, k + 3)); p.move_to(x, y); p.line_to(x + w, y); p.line_to(x + w, y + h); p.line_to(x, y + h); p.close(); p.move_to(x, y); 4 }
+        38 => { let part = kilat.geom.Path.new(); tangent_arc(mut part, p, m, n, k); p.add(part); 5 }
+        39 => { let r = kilat.gfx.RRect { x: f(n, k), y: f(n, k + 1), w: f(n, k + 2), h: f(n, k + 3) }; let q = least(1.0, least(r.w / most(1e-6, most(f(n, k + 4) + f(n, k + 5), f(n, k + 7) + f(n, k + 6))), r.h / most(1e-6, most(f(n, k + 4) + f(n, k + 7), f(n, k + 5) + f(n, k + 6))))); let (a, b, c, d) = (f(n, k + 4) * q, f(n, k + 5) * q, f(n, k + 6) * q, f(n, k + 7) * q); p.add(rrect_path(kilat.gfx.RRect { tlx: a, tly: a, trx: b, try_: b, brx: c, bry: c, blx: d, bly: d, ..r })); 8 }
+        _ => { if !empty { p.close() }; 0 }
+    }
+    while from + 1 < p.pts.len() { let (x, y) = (p.pts[from], p.pts[from + 1]); p.pts[from] = m.x(x, y); p.pts[from + 1] = m.y(x, y); from += 2 }
+    used
+}
+priv fn canvas_arc(mut p: kilat.geom.Path, cx: f64, cy: f64, rx: f64, ry: f64, tilt: f64, a0: f64, b0: f64, back: bool, empty: bool, mut turn: Turn) {
+    let full: f32 = 6.2831855
+    // Chrome counts in single floats, and what goes against the clock from 0 to a full turn is one whole round.
+    let a = std.f32.rem_euclid(a0.to_f32(), full)
+    if a >= full { a = 0.0 }
+    let b = b0.to_f32() + (a - a0.to_f32())
+    let d = b - a
+    if !back { if d >= full { d = full } else if d < 0.0 { d = full - (-d) % full } }
+    else if -d >= full { d = -full } else if d > 0.0 { d = -(full - d % full) }
+    let a = a.to_f64()
+    let d = d.to_f64()
+    let sn: f64 = 0.0
+    let cs: f64 = 1.0
+    if tilt != 0.0 { sn = std.f64.sin(tilt); cs = std.f64.cos(tilt) }
+    turn.at_angles(a, d)
+    let (x, y) = (rx * turn.cos, ry * turn.sin)
+    let (sx, sy) = ((cx + cs * x - sn * y).to_f32(), (cy + sn * x + cs * y).to_f32())
+    if empty { p.move_to(sx, sy) } else { p.line_to(sx, sy) }
+    arc_conics(mut p, cx, cy, rx, ry, sn, cs, turn)
+}
+/// `arcTo`: a line to the start of the rounding, then the arc.
+priv fn tangent_arc(mut part: kilat.geom.Path, p: kilat.geom.Path, m: kilat.geom.Mat, n: Vec<f64>, k: u64) {
+    let (x1, y1, x2, y2, r) = (f(n, k), f(n, k + 1), f(n, k + 2), f(n, k + 3), f(n, k + 4))
+    let c = p.pts.len()
+    if c < 2 { part.move_to(x1, y1); return }
+    let back = m.invert() ?? kilat.geom.Mat {}
+    let (x0, y0) = (back.x(p.pts[c - 2], p.pts[c - 1]), back.y(p.pts[c - 2], p.pts[c - 1]))
+    let (ax, ay, bx, by) = (x0 - x1, y0 - y1, x2 - x1, y2 - y1)
+    let (la, lb) = (std.f32.hypot(ax, ay), std.f32.hypot(bx, by))
+    let cross = ax * by - ay * bx
+    if la == 0.0 || lb == 0.0 || r == 0.0 || std.f32.abs(cross) < 1e-6 { part.line_to(x1, y1); return }
+    let cs = (ax * bx + ay * by) / (la * lb)
+    let t = r / std.f32.tan(std.f32.acos(std.f32.clamp(cs, -1.0, 1.0)) / 2.0)
+    part.line_to(x1 + ax / la * t, y1 + ay / la * t)
+    part.conic_to(x1, y1, x1 + bx / lb * t, y1 + by / lb * t, std.f32.sqrt(std.f32.max(0.0, 0.5 - cs * 0.5)))
+}
+priv fn read_path2d(mut p: kilat.geom.Path, n: Vec<f64>, from: u64, to: u64, words: Vec<str>, first: u64, m: kilat.geom.Mat, mut turn: Turn) {
+    let k = from
+    let w = first
+    while k < to {
+        let op = n[k].to_u32()
+        k += 1
+        if op == 41 { let q = map_path(parse_path(words[w]), m); w += 1; k += 1; p.add(q) }
+        else if op == 42 {
+            let own = kilat.geom.Mat { a: f(n, k), b: f(n, k + 1), c: f(n, k + 2), d: f(n, k + 3), e: f(n, k + 4), f: f(n, k + 5) }
+            let len = n[k + 6].to_u64()
+            let before = w
+            for q in 0..len { if n[k + 7 + q] == 41.0 { w += 1 } }
+            read_path2d(mut p, n, k + 7, k + 7 + len, words, before, kilat.geom.Mat.mul(m, own), mut turn)
+            k += 7 + len
+        } else { k += path_op(mut p, op, n, k, m, mut turn) }
+    }
+}
+
+/// `isPointInPath` and `isPointInStroke`, for the current path or for the calls of a Path2D.
+pub fn Page.canvas_hit(p: Page, node: u32, n: Vec<f64>, words: Vec<str>, own: bool, x: f32, y: f32, odd: bool, line: bool) -> bool {
+    let .Some(c) = p.canvases.get_view(node) else { return false }
+    let path = c.path.clone()
+    if own { path = kilat.geom.Path.new(); let turn = Turn.new(); read_path2d(mut path, n, 0, n.len(), words, 0, c.pen.m, mut turn) }
+    if !line { return hits(path, x, y, odd) }
+    let .Some(back) = c.pen.m.invert() else { return false }
+    hits(kilat.gfx.stroke_path(map_path(path, back), c.pen.stroke, 4.0), back.x(x, y), back.y(x, y), false)
+}
+/// Layers for shadow, filter and the blend modes that reach past the shape. Returns how many to close and the blend left for the shape.
+priv fn Page.canvas_open(mut p: Page, mut s: kilat.gfx.Scene, pen: Pen) -> (u64, kilat.gfx.Blend) {
+    let wide = pen.blend == .Copy || pen.blend == .DstIn || pen.blend == .DstAtop || pen.blend == .SrcIn || pen.blend == .SrcOut
+    let shaded = pen.shade.color.a > 0.0 && (pen.shade.blur > 0.0 || pen.shade.x != 0.0 || pen.shade.y != 0.0)
+    if !wide && !shaded && pen.filter.len() == 0 { return (0, pen.blend) }
+    let filter = p.paint.effects(p.doc, p.cascade, p.lay, p.fonts, pen.filter, rgba(0.0, 0.0, 0.0, 1.0), 0.0, 0.0, pen.w, pen.h)
+    if shaded {
+        let a: i32 = if filter.len() == 0 { kilat.gfx.SOURCE } else { (filter.len() - 1).to_i32() }
+        filter.push(kilat.gfx.FilterNode { op: .DropShadow { dx: pen.shade.x, dy: pen.shade.y, sx: pen.shade.blur / 2.0, sy: pen.shade.blur / 2.0, color: pen.shade.color }, a })
+    }
+    s.ops.push(.Push(kilat.gfx.Layer { blend: pen.blend, filter }))
+    (1, .Over)
+}
+priv fn Page.tint(mut p: Page, t: Tint, pen: Pen) -> Option<kilat.gfx.Paint> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, kilat.media.Pipe } {
+    match t {
+        .Paint(q) => .Some(fade_paint(q, pen.alpha))
+        .Tile { node, how, m } => { let id = p.source_of(node); if id == NONE { .None } else { .Some(.Pattern { image: id, repeat_x: how == 0 || how == 1, repeat_y: how == 0 || how == 2, smooth: pen.smooth, alpha: pen.alpha, mat: m }) } }
+    }
+}
+/// Chrome strokes nothing, not even round ends, when the whole path is one point.
+priv fn is_point(p: kilat.geom.Path) -> bool {
+    for i in 2..p.pts.len() { if p.pts[i] != p.pts[i % 2] { return false } }
+    true
+}
+/// `path` is already in canvas pixels.
+priv fn Page.canvas_shape(mut p: Page, mut s: kilat.gfx.Scene, pen: Pen, move path: kilat.geom.Path, odd: bool, line: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, kilat.media.Pipe } {
+    if line && is_point(path) { return }
+    let .Some(paint) = p.tint(if line { pen.line.clone() } else { pen.fill.clone() }, pen) else { return }
+    let (ups, blend) = p.canvas_open(mut s, pen)
+    if !line { s.ops.push(.Fill { path: move path, even_odd: odd, mat: kilat.geom.Mat {}, paint: move_paint(paint, pen.m), blend }) }
+    else if pen.m.invert() is .Some(back) { s.ops.push(.Line { path: map_path(path, back), stroke: pen.stroke.clone(), mat: pen.m, paint, blend }) }
+    for q in 0..ups { s.ops.push(.Pop) }
+}
+priv fn Page.canvas_text(mut p: Page, mut s: kilat.gfx.Scene, pen: Pen, text: str, x0: f32, y0: f32, limit: f32, line: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, kilat.media.Pipe } {
+    if text.len() == 0 { return }
+    let .Some(paint) = p.tint(if line { pen.line.clone() } else { pen.fill.clone() }, pen) else { return }
+    let list = p.fonts.pick(p.files, p.cascade.sheet, pen.font)
+    let id = p.fonts.shape_words(p.files, list, pen.font, text)
+    let width = p.fonts.shaped[id.to_u64()].width
+    let x = x0 - width * (match pen.align { 2 => 0.5f32, 3 | 4 => 1.0, _ => 0.0 })
+    let y = y0 + canvas_base(p.fonts, list, pen.font.size, pen.base)
+    let m = pen.m
+    if limit > 0.0 && width > limit { let k = limit / width; m = kilat.geom.Mat.mul(m, kilat.geom.Mat { a: k, e: x0 * (1.0 - k) }) }
+    let (ups, blend) = p.canvas_open(mut s, pen)
+    if blend != .Over { s.ops.push(.Push(kilat.gfx.Layer { blend })); ups += 1 }
+    p.paint.sync(p.fonts)
+    let hold = std.mem.replace(mut p.paint.ops, [])
+    let glyphs = p.fonts.shaped[id.to_u64()].list.clone()
+    if line { p.paint.stroke_shaped(p.fonts, glyphs, 0, glyphs.len(), pen.font, x, y, 0.0, text, m, pen.stroke.width, pen.stroke.join, paint) }
+    else { p.paint.shaped(p.fonts, glyphs, 0, glyphs.len(), pen.font, x, y, 0.0, text, m, paint) }
+    let made = std.mem.replace(mut p.paint.ops, move hold)
+    for q in made { s.ops.push(q.clone()) }
+    for q in 0..ups { s.ops.push(.Pop) }
+}
+/// How far below the given y the baseline lies.
+priv fn canvas_base(f: Fonts, list: u32, size: f32, how: u8) -> f32 {
+    let l = f.lists[list.to_u64()]
+    if l.len() == 0 || how == 0 { return 0.0 }
+    let m = f.faces[l[0].to_u64()].metrics
+    let up = std.f32.round(m.em_up * size * 64.0) / 64.0
+    match how { 1 => up, 2 => std.f32.round(m.ascent * size) * 0.8, 3 => up - size / 2.0, 4 => -std.f32.round(m.descent * size), _ => up - size }
+}
+
+/// `measureText`: width, left, right, up, down of the ink, then ascent and descent of the font, and how far the baseline is below the given y.
+pub fn Page.measure_text(mut p: Page, font: str, text: str, spacing: f32, align: str, base: str, word: f32, kern: bool) -> [f64; 8] needs { std.sys.Fs, std.sys.Stdio } {
+    p.rules()
+    let t = font_of(font, spacing)
+    t.word = word
+    t.kern = kern
+    let list = p.fonts.pick(p.files, p.cascade.sheet, t)
+    let id = p.fonts.shape_words(p.files, list, t, text)
+    let a = Area {}
+    let pen: f32 = 0.0
+    for g in p.fonts.shaped[id.to_u64()].list {
+        if g.ink != NONE { let k = t.size / p.fonts.faces[g.face.to_u64()].units; 
+            // Chrome gives each letter whole pixels.
+            let q = Area {}
+            q.join(path_area(p.fonts.paths[g.ink.to_u64()]), kilat.geom.Mat { a: k, d: k })
+            if !q.empty() { a.add(pen + g.dx + std.f32.floor(q.l), g.dy + std.f32.floor(q.t)); a.add(pen + g.dx + std.f32.ceil(q.r), g.dy + std.f32.round(q.b)) }
+        }
+        pen += g.adv
+    }
+    let (up, down) = (t.size, t.size * 0.2)
+    if p.fonts.lists[list.to_u64()].len() > 0 { let m = p.fonts.faces[p.fonts.lists[list.to_u64()][0].to_u64()].metrics; up = std.f32.round(m.ascent * t.size); down = std.f32.round(m.descent * t.size) }
+    let shift = match align { "center" => pen / 2.0, "right" | "end" => pen, _ => 0.0 }
+    let low = canvas_base(p.fonts, list, t.size, match base { "top" => 1, "hanging" => 2, "middle" => 3, "ideographic" => 4, "bottom" => 5, _ => 0 })
+    if a.empty() { return [pen.to_f64(), 0.0, 0.0, 0.0, 0.0, (up - low).to_f64(), (down + low).to_f64(), low.to_f64()] }
+    [pen.to_f64(), (shift - a.l).to_f64(), (a.r - shift).to_f64(), (-a.t - low).to_f64(), (a.b + low).to_f64(), (up - low).to_f64(), (down + low).to_f64(), low.to_f64()]
+}
+
+/// The part of `w` x `h` pixels at (`x`, `y`) that lies on an image: first and last column and row, counted on the image.
+priv fn on_image(img: kilat.gfx.Image, x: i64, y: i64, w: i64, h: i64) -> (i64, i64, i64, i64) { (std.num.max(x, 0i64), std.num.max(y, 0i64), std.num.min(x + w, img.w.to_i64()), std.num.min(y + h, img.h.to_i64())) }
+pub fn Page.pixels(mut p: Page, node: u32, x: i32, y: i32, w: u32, h: u32) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out: Vec<u8> = Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4)
+    if p.canvases.get_view(node) is .Some(c) { p.paint.ready(c.image) }
+    let .Some(c) = p.canvases.get_view(node) else { return out }
+    let img = p.paint.raster.image(c.image)
+    let (left, top) = (x.to_i64(), y.to_i64())
+    let (x0, y0, x1, y1) = on_image(img, left, top, w.to_i64(), h.to_i64())
+    if x0 >= x1 { return out }
+    for v in y0..y1 { kilat.gfx.plain_row(mut out, ((v - top) * w.to_i64() + x0 - left).to_u64() * 4, img.px, (v * img.w.to_i64() + x0).to_u64() * 4, (x1 - x0).to_u64()) }
+    out
+}
+pub fn Page.put_pixels(mut p: Page, node: u32, src: Vec<u8>, w: u32, h: u32, x: i32, y: i32, dx: u32, dy: u32, dw: u32, dh: u32) needs { std.tasks.Tasks } {
+    let id = NONE
+    if p.canvases.get_view(node) is .Some(c) { id = c.image }
+    if id == NONE { return }
+    let (iw, ih) = p.paint.raster.extent(id)
+    let (left, top) = (x.to_i64(), y.to_i64())
+    let (dx, dy) = (std.num.min(dx, w), std.num.min(dy, h))
+    let (x0, y0, x1, y1) = on_image(kilat.gfx.Image { w: iw, h: ih, px: [] }, left + dx.to_i64(), top + dy.to_i64(), std.num.min(w - dx, dw).to_i64(), std.num.min(h - dy, dh).to_i64())
+    if x0 >= x1 || y0 >= y1 { return }
+    let all = x0 == 0 && y0 == 0 && x1 == iw.to_i64() && y1 == ih.to_i64()
+    p.paint.redo(id, all)
+    let img = if all { kilat.gfx.Image { w: iw, h: ih, px: Vec.zeroed_u8(iw.to_u64() * ih.to_u64() * 4) } } else { p.paint.raster.lift(id) }
+    for v in y0..y1 { kilat.gfx.premul_row(mut img.px, (v * iw.to_i64() + x0).to_u64() * 4, src, ((v - top) * w.to_i64() + x0 - left).to_u64() * 4, (x1 - x0).to_u64()) }
+    p.paint.raster.set_image(id, move img)
+}
+
+test "every path call adds to the path, and only its own points are moved" {
+    let m = kilat.geom.Mat { e: 10.0 }
+    let turn = Turn.new()
+    let p = kilat.geom.Path.new()
+    let _ = path_op(mut p, 5, [1.0, 2.0], 0, m, mut turn)
+    let _ = path_op(mut p, 39, [0.0, 0.0, 40.0, 20.0, 5.0, 5.0, 5.0, 5.0], 0, m, mut turn)
+    let n = p.pts.len()
+    assert p.pts[0] == 11.0 && p.pts[1] == 2.0 && n > 2
+    let _ = path_op(mut p, 9, [0.0, 0.0, 5.0, 0.0, 7.0, 0.0], 0, m, mut turn)
+    assert p.pts[0] == 11.0 && p.pts[n] == 15.0 && p.pts[n + 1] == 0.0
+    let once = p.pts.len() - n
+    let _ = path_op(mut p, 9, [0.0, 0.0, 5.0, 0.0, 7.0, 0.0], 0, m, mut turn)
+    assert p.pts.len() == n + once * 2 && p.pts[n + once + 2] == p.pts[n + 2]
+}

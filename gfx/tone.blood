@@ -1,0 +1,268 @@
+/// Color steps that wait. Skia changes the colors of a filter's result while it draws the result, so a whole chain of steps is rounded once.
+namespace kilat.gfx
+
+/// A step on plain colors: four rows of five, a move between sRGB and linearRGB, or a table of 256 bytes for each channel.
+enum Tone { Matrix { m: Vec<f32> }, Linear, Gamma, Table { lut: Vec<u8> } }
+
+/// Both curves in 65536 steps: to linear, then back.
+fn curve_steps() -> Vec<f32> {
+    let t: Vec<f32> = []
+    for i in 0..65536 { t.push(to_linear(i.to_f32() / 65535.0)) }
+    for i in 0..65536 { t.push(from_linear(i.to_f32() / 65535.0)) }
+    t
+}
+@inline(always) fn bend8(t: [f32], from: u64, v: simd<f32, 8>) -> simd<f32, 8> {
+    let k = std.simd.u32x8.to_array(round8(unit8(v) * f8(65535.0)))
+    std.simd.f32x8.from_array([t[from + k[0].to_u64()], t[from + k[1].to_u64()], t[from + k[2].to_u64()], t[from + k[3].to_u64()], t[from + k[4].to_u64()], t[from + k[5].to_u64()], t[from + k[6].to_u64()], t[from + k[7].to_u64()]])
+}
+fn look8(lut: [u8], from: u64, v: simd<f32, 8>) -> simd<f32, 8> {
+    let k = std.simd.u32x8.to_array(round8(unit8(v) * f8(255.0)))
+    let o: [f32; 8] = [0.0; 8]
+    for i in 0..8 { o[i] = lut[from + k[i].to_u64()].to_f32() / 255.0 }
+    std.simd.f32x8.from_array(o)
+}
+/// Eight premultiplied pixels after all steps.
+fn toned(tail: [Tone], curves: [f32], v: Px8) -> Px8 {
+    let p = v
+    for t in tail {
+        let q = p.plain()
+        p = (match t {
+            .Matrix { m } => Px8 { r: row5(m, 0, q), g: row5(m, 5, q), b: row5(m, 10, q), a: row5(m, 15, q) }
+            .Linear => Px8 { r: bend8(curves, 0, q.r), g: bend8(curves, 0, q.g), b: bend8(curves, 0, q.b), a: q.a }
+            .Gamma => Px8 { r: bend8(curves, 65536, q.r), g: bend8(curves, 65536, q.g), b: bend8(curves, 65536, q.b), a: q.a }
+            .Table { lut } => Px8 { r: look8(lut, 0, q.r), g: look8(lut, 256, q.g), b: look8(lut, 512, q.b), a: look8(lut, 768, q.a) }
+        }).solid()
+    }
+    p
+}
+
+/// The usual end of a grain: a matrix that gives every pixel one color and only changes how opaque it is, with at most one curve after it.
+/// Then the color is known beforehand. `before` steps come first, and `alone` says that alpha needs no other channel.
+@derive(Copy)
+struct Grain { some: bool, alone: bool, before: u64, a: [f32; 5], c: [f32; 3] }
+fn Grain.of(tail: [Tone], curves: [f32]) -> Grain {
+    let none = Grain { some: false, alone: false, before: 0, a: [0.0; 5], c: [0.0; 3] }
+    let i = tail.len()
+    let last = i
+    while i > 0 {
+        i -= 1
+        if tail[i] is .Matrix { m } {
+            for r in 0..3 { for k in 0..4 { if m[r * 5 + k] != 0.0 { return none } } }
+            let g = Grain { some: true, alone: m[15] == 0.0 && m[16] == 0.0 && m[17] == 0.0, before: i, a: [m[15], m[16], m[17], m[18], m[19]], c: [clamp01(m[4]), clamp01(m[9]), clamp01(m[14])] }
+            // Curves before it leave alpha as it was.
+            if g.alone { while g.before > 0 && (tail[g.before - 1] is .Linear || tail[g.before - 1] is .Gamma) { g.before -= 1 } }
+            if last - i > 2 { return none }
+            if last - i == 2 {
+                let from: u64 = match tail[i + 1] { .Linear => 0, .Gamma => 65536, _ => { return none } }
+                for k in 0..3 {
+                    // The color comes back from premultiplied a hair off, which must not change its step.
+                    let at = g.c[k] * 65535.0
+                    if std.f32.abs(at - std.f32.floor(at) - 0.5) < 0.02 { return none }
+                    g.c[k] = clamp01(curves[from + (at + 0.5).to_u64()])
+                }
+            }
+            return g
+        }
+    }
+    none
+}
+/// `toned` by way of the grain where that gives the same.
+@inline(always) fn Grain.toned(g: Grain, tail: [Tone], curves: [f32], v: Px8) -> Px8 {
+    if !g.some { return toned(tail, curves, v) }
+    let p = if g.before > 0 { toned(tail[0..g.before], curves, v) } else { v }
+    let sum = if g.alone { p.a * f8(g.a[3]) + f8(g.a[4]) } else {
+        let q = p.plain()
+        q.r * f8(g.a[0]) + q.g * f8(g.a[1]) + q.b * f8(g.a[2]) + q.a * f8(g.a[3]) + f8(g.a[4])
+    }
+    let a = unit8(sum)
+    // Next to nothing left, the color itself fades.
+    if std.simd.boolx8.any((a > f8(0.0)) & (a < f8(0.00101))) { return toned(tail, curves, v) }
+    Px8 { r: f8(g.c[0]) * a, g: f8(g.c[1]) * a, b: f8(g.c[2]) * a, a }
+}
+
+/// Carries out the steps that wait, in bytes.
+fn Surf.settle(mut d: Surf, s: Store) needs { std.tasks.Tasks } {
+    if d.tail.len() == 0 { return }
+    let tail = std.mem.replace(mut d.tail, [])
+    if d.at.empty() { return }
+    let stride = d.at.w() * 4
+    let to = d.px.view_of_mut()
+    let g = Grain.of(tail, s.curves)
+    std.tasks.par_for_chunks_mut(mut to, stride * STRIP, |_: u64, mut o: [u8]| -> () {
+        let i: u64 = 0
+        while i < o.len() {
+            let v = std.simd.u32x8.load(o, i)
+            if std.simd.u32x8.reduce_max(v) != 0 { std.simd.u32x8.store(g.toned(tail, s.curves, Px8.of(v)).bytes(), mut o, i) }
+            i += 32
+        }
+    })
+}
+/// The pixels after all steps in 16 bits a channel. Each strip of rows has the red and green of its pixels first, then their blue and alpha.
+fn Surf.deep(d: Surf, s: Store) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out: Vec<u8> = Vec.zeroed_u8(d.px.len() * 2)
+    if d.px.len() == 0 { return out }
+    let to = out.view_of_mut()
+    let g = Grain.of(d.tail, s.curves)
+    std.tasks.par_for_chunks_mut(mut to, d.at.w() * 8 * STRIP, |j: u64, mut o: [u8]| -> () {
+        let from = j * STRIP * d.at.w() * 4
+        let half = o.len() / 2
+        let i: u64 = 0
+        while i < half {
+            let v = std.simd.u32x8.load(d.px, from + i)
+            if std.simd.u32x8.reduce_max(v) != 0 { g.toned(d.tail, s.curves, Px8.of(v)).deep(mut o, i, half + i) }
+            i += 32
+        }
+    })
+    out
+}
+@inline(always) fn Px8.deep(p: Px8, mut o: [u8], lo: u64, hi: u64) {
+    let k = f8(65535.0)
+    std.simd.u32x8.store(round8(p.r * k) | (round8(p.g * k) << w32(16)), mut o, lo)
+    std.simd.u32x8.store(round8(p.b * k) | (round8(p.a * k) << w32(16)), mut o, hi)
+}
+/// Where the red and green of row `v` start, and its blue and alpha, in `all` bytes of deep pixels.
+fn deep_row(v: u64, wide: u64, all: u64) -> (u64, u64) {
+    let first = v / STRIP * STRIP
+    let lo = (first + v) * wide * 4
+    (lo, lo + std.num.min(STRIP, all / (wide * 8) - first) * wide * 4)
+}
+/// The pixels of a turned surface on the frame, in 16 bits as `deep` gives them. Skia blends the neighbours first and changes colors after. `m` takes frame pixels to the surface, `to` is eights wide.
+fn Surf.turn(d: Surf, m: kilat.geom.Mat, to: Area, s: Store) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out: Vec<u8> = Vec.zeroed_u8(to.w() * to.h() * 8)
+    let all = out.view_of_mut()
+    let g = Grain.of(d.tail, s.curves)
+    let wide = d.sheet().stride
+    let ramp = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    std.tasks.par_for_chunks_mut(mut all, to.w() * 8 * STRIP, |j: u64, mut o: [u8]| -> () {
+        let at: u64 = 0
+        let (a, b, c, e): ([u32; 8], [u32; 8], [u32; 8], [u32; 8]) = ([0; 8], [0; 8], [0; 8], [0; 8])
+        let half = o.len() / 2
+        while at < half {
+            let row = at / (to.w() * 4)
+            let y = to.y0.to_f32() + (j * STRIP + row).to_f32() + 0.5
+            let (cy, dy) = (f8(m.c * y), f8(m.d * y))
+            let end = at + to.w() * 4
+            let x = to.x0.to_f32() + 0.5
+            while at < end {
+                let px = f8(x) + ramp
+                let u = f8(m.a) * px + cy + f8(m.e) - f8(0.5)
+                let v = f8(m.b) * px + dy + f8(m.f) - f8(0.5)
+                let (fu, iu) = cut8(u)
+                let (fv, iv) = cut8(v)
+                let us = std.simd.i32x8.to_array(iu)
+                let vs = std.simd.i32x8.to_array(iv)
+                // Along a line the ends are the extremes.
+                let (u0, u1) = (std.num.min(us[0], us[7]), std.num.max(us[0], us[7]))
+                let (v0, v1) = (std.num.min(vs[0], vs[7]), std.num.max(vs[0], vs[7]))
+                x += 8.0
+                at += 32
+                if u1 + 1 < d.at.x0 || u0 >= d.at.x1 || v1 + 1 < d.at.y0 || v0 >= d.at.y1 { continue }
+                if u0 >= d.at.x0 && u1 + 1 < d.at.x1 && v0 >= d.at.y0 && v1 + 1 < d.at.y1 {
+                    for k in 0..8u64 {
+                        let i = (vs[k] - d.at.y0).to_u64() * wide + (us[k] - d.at.x0).to_u64() * 4
+                        let (p, q) = (std.bytes.load_u64_le(d.px, i), std.bytes.load_u64_le(d.px, i + wide))
+                        a[k] = (p & 0xffffffff).to_u32(); b[k] = (p >> 32).to_u32(); c[k] = (q & 0xffffffff).to_u32(); e[k] = (q >> 32).to_u32()
+                    }
+                } else {
+                    for k in 0..8u64 { a[k] = d.pixel(us[k], vs[k]); b[k] = d.pixel(us[k] + 1, vs[k]); c[k] = d.pixel(us[k], vs[k] + 1); e[k] = d.pixel(us[k] + 1, vs[k] + 1) }
+                }
+                let (pa, pb, pc, pe) = (std.simd.u32x8.from_array(a), std.simd.u32x8.from_array(b), std.simd.u32x8.from_array(c), std.simd.u32x8.from_array(e))
+                if std.simd.u32x8.reduce_max(pa | pb | pc | pe) == 0 { continue }
+                let (h, t) = (u - fu, v - fv)
+                let top = Px8.between(Px8.of(pa), Px8.of(pb), h)
+                let low = Px8.between(Px8.of(pc), Px8.of(pe), h)
+                g.toned(d.tail, s.curves, Px8.between(top, low, t)).deep(mut o, at - 32, half + at - 32)
+            }
+        }
+    })
+    out
+}
+@inline(always) fn Px8.between(p: Px8, q: Px8, t: simd<f32, 8>) -> Px8 { Px8 { r: std.simd.f32x8.fma(q.r - p.r, t, p.r), g: std.simd.f32x8.fma(q.g - p.g, t, p.g), b: std.simd.f32x8.fma(q.b - p.b, t, p.b), a: std.simd.f32x8.fma(q.a - p.a, t, p.a) } }
+
+/// Draws `n` deep pixels over a row: their red and green from byte `lo`, their blue and alpha from `hi`. `fade` is an opacity.
+fn deep_over(s: [u8], lo: u64, hi: u64, n: u64, fade: f32, v: u32, mask: [u8], mat: u64, mut d: [u8], at: u64) {
+    let i: u64 = 0
+    let low = w32(65535)
+    let even = f8(fade / 65535.0)
+    if v != MASK && v != 255 { even = even * f8(v.to_f32() / 255.0) }
+    while i < n {
+        let left = std.num.min(n - i, 8)
+        let (p, q) = if hi + i * 4 + 32 <= s.len() { (std.simd.u32x8.load(s, lo + i * 4), std.simd.u32x8.load(s, hi + i * 4)) } else {
+            let t: [u32; 16] = [0; 16]
+            for k in 0..left { t[k] = std.bytes.load_u32_le(s, lo + (i + k) * 4); t[8 + k] = std.bytes.load_u32_le(s, hi + (i + k) * 4) }
+            (std.simd.u32x8.load_slice(t, 0), std.simd.u32x8.load_slice(t, 8))
+        }
+        if std.simd.u32x8.reduce_max(q) != 0 {
+            let c = even
+            if v == MASK {
+                let m: [u8; 8] = [0; 8]
+                let _ = std.slice.copy_bytes(mut m[0..left], mask[mat + i..mat + i + left])
+                c = c * float8(wide8(std.bytes.load_u64_le(m, 0))) * f8(1.0 / 255.0)
+            }
+            over8(Px8 { r: float8(p & low) * c, g: float8(p >> w32(16)) * c, b: float8(q & low) * c, a: float8(q >> w32(16)) * c }, left, mut d, at + i * 4)
+        }
+        i += 8
+    }
+}
+/// Up to eight premultiplied colors over the pixels at `at`, rounded once.
+@inline(always) fn over8(p: Px8, left: u64, mut d: [u8], at: u64) {
+    let whole = left == 8 && at + 32 <= d.len()
+    let t: [u8; 32] = [0; 32]
+    if !whole { let _ = std.slice.copy_bytes(mut t[0..left * 4], d[at..at + left * 4]) }
+    let q = Px8.of(if whole { std.simd.u32x8.load(d, at) } else { std.simd.u32x8.load(t, 0) })
+    let rest = f8(1.0) - p.a
+    let one = f8(1.0)
+    let o = Px8 { r: std.simd.f32x8.min(std.simd.f32x8.fma(q.r, rest, p.r), one), g: std.simd.f32x8.min(std.simd.f32x8.fma(q.g, rest, p.g), one), b: std.simd.f32x8.min(std.simd.f32x8.fma(q.b, rest, p.b), one), a: std.simd.f32x8.min(std.simd.f32x8.fma(q.a, rest, p.a), one) }.bytes()
+    if whole { std.simd.u32x8.store(o, mut d, at) } else {
+        std.simd.u32x8.store(o, mut t, 0)
+        let _ = std.slice.copy_bytes(mut d[at..at + left * 4], t[0..left * 4])
+    }
+}
+
+test "a grain by its short way has the bytes of all its steps" {
+    let curves = curve_steps()
+    let m: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.32, 0.0, 0.0, 0.0, 0.0, 0.27, 0.0, 0.0, 0.0, 0.0, 0.2, 0.3, 0.0, 0.0, -1.5, 1.05]
+    let lone = m.clone()
+    lone[15] = 0.0
+    let tails: Vec<Vec<Tone>> = []
+    tails.push([Tone.Matrix { m: m.clone() }, Tone.Gamma])
+    tails.push([Tone.Linear, Tone.Matrix { m: m.clone() }, Tone.Gamma])
+    tails.push([Tone.Linear, Tone.Matrix { m: move lone }, Tone.Gamma])
+    tails.push([Tone.Matrix { m: move m }])
+    for tail in tails {
+        let g = Grain.of(tail, curves)
+        assert g.some
+        for a in 0u32..256 {
+            let px: [u32; 8] = [0; 8]
+            for k in 0u32..8 { px[k.to_u64()] = (a << 24) | (a * k / 7) | ((a / 2) << 8) }
+            let v = Px8.of(std.simd.u32x8.from_array(px))
+            let (p, q) = (toned(tail, curves, v), g.toned(tail, curves, v))
+            let x: Vec<u8> = Vec.zeroed_u8(64)
+            let y: Vec<u8> = Vec.zeroed_u8(64)
+            let to = x.view_of_mut()
+            p.deep(mut to, 0, 32)
+            let to = y.view_of_mut()
+            q.deep(mut to, 0, 32)
+            assert x == y && std.simd.boolx8.all(p.bytes() == q.bytes())
+        }
+    }
+}
+test "deep pixels keep their place in every strip of rows" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let seed: u32 = 5
+        let (w, h) = (24u64, 37u64)
+        let px = dice_row(w * h, mut seed)
+        let _ = px.truncate(w * h * 4)
+        let s = Surf { at: Area { x0: 0, y0: 0, x1: 24, y1: 37 }, px: px.clone(), linear: false }
+        let deep = s.deep(Store.new())
+        for y in 0..h {
+            let (lo, hi) = deep_row(y, w, deep.len())
+            for n in [24u64, 13] {
+                let d: Vec<u8> = Vec.zeroed_u8(w * 4)
+                let to = d.view_of_mut()
+                deep_over(deep, lo + 12, hi + 12, n - 3, 1.0, 255, [], 0, mut to, 0)
+                assert d[0..(n - 3) * 4] == px[(y * w + 3) * 4..(y * w + n) * 4]
+            }
+        }
+    }
+}

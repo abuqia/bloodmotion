@@ -1,0 +1,415 @@
+namespace kilat.font
+
+@derive(Copy)
+pub enum Error { Malformed, Unsupported }
+
+/// One parsed face. It owns its bytes, unpacked when the file was a WOFF.
+pub struct Font {
+    data: Vec<u8>
+    t: Tables
+    units: f32
+    glyphs: u64
+    hmetrics: u64
+    long_loca: bool
+    cmap: Cmap
+    axes: Vec<Axis>
+    names: Names
+    /// GDEF glyph classes as lookup flag bits, one per glyph. Empty when the font has none.
+    classes: Vec<u8>
+    subs: Vec<Lookup>
+    places: Vec<Lookup>
+}
+
+@derive(Copy)
+struct Tables {
+    head: Span = Span {}
+    hhea: Span = Span {}
+    hmtx: Span = Span {}
+    maxp: Span = Span {}
+    os2: Span = Span {}
+    post: Span = Span {}
+    name: Span = Span {}
+    cmap: Span = Span {}
+    loca: Span = Span {}
+    glyf: Span = Span {}
+    cff: Span = Span {}
+    fvar: Span = Span {}
+    avar: Span = Span {}
+    gvar: Span = Span {}
+    hvar: Span = Span {}
+    mvar: Span = Span {}
+    gdef: Span = Span {}
+    gsub: Span = Span {}
+    gpos: Span = Span {}
+    kern: Span = Span {}
+    cblc: Span = Span {}
+    cbdt: Span = Span {}
+    colr: Span = Span {}
+    cpal: Span = Span {}
+}
+
+fn Tables.set(mut t: Tables, name: str, s: Span) {
+    match name {
+        "head" => t.head = s
+        "hhea" => t.hhea = s
+        "hmtx" => t.hmtx = s
+        "maxp" => t.maxp = s
+        "OS/2" => t.os2 = s
+        "post" => t.post = s
+        "name" => t.name = s
+        "cmap" => t.cmap = s
+        "loca" => t.loca = s
+        "glyf" => t.glyf = s
+        "CFF " => t.cff = s
+        "fvar" => t.fvar = s
+        "avar" => t.avar = s
+        "gvar" => t.gvar = s
+        "HVAR" => t.hvar = s
+        "MVAR" => t.mvar = s
+        "GDEF" => t.gdef = s
+        "GSUB" => t.gsub = s
+        "GPOS" => t.gpos = s
+        "kern" => t.kern = s
+        "CBLC" => t.cblc = s
+        "CBDT" => t.cbdt = s
+        "COLR" => t.colr = s
+        "CPAL" => t.cpal = s
+        _ => {}
+    }
+}
+
+/// A design axis, in user units (`wght` 100 to 900).
+pub struct Axis {
+    pub tag: str
+    pub min: f32
+    pub def: f32
+    pub max: f32
+}
+
+pub struct Info {
+    pub family: str
+    pub weight: u32
+    pub italic: bool
+    pub stretch: f32
+    pub mono: bool
+    pub units: f32
+    pub axes: Vec<Axis>
+}
+
+/// TTF, OTF, TTC, WOFF or WOFF2. `index` picks the face of a collection.
+pub fn Font.parse(move bytes: Vec<u8>, index: u32) -> Font fails { Error } {
+    let kind = be32(bytes, 0)
+    if kind == tag("wOF2") { return Font.build(unpack_woff2(bytes)?)? }
+    if kind == tag("wOFF") { return Font.build(unpack_woff(bytes)?)? }
+    let t = directory(bytes, face_offset(bytes, index.to_u64())?)?
+    Font.build(Unpacked { data: bytes, t })?
+}
+
+/// Bytes with the places of their tables, whatever container they came from.
+struct Unpacked {
+    data: Vec<u8>
+    t: Tables
+}
+
+priv fn face_offset(d: [u8], index: u64) -> u64 fails { Error } {
+    if be32(d, 0) != tag("ttcf") {
+        if index > 0 { fail .Malformed }
+        return 0
+    }
+    if index >= be32(d, 8) { fail .Malformed }
+    be32(d, 12 + index * 4)
+}
+
+priv fn directory(d: [u8], at: u64) -> Tables fails { Error } {
+    let kind = be32(d, at)
+    if kind != 0x00010000 && kind != tag("OTTO") && kind != tag("true") { fail .Unsupported }
+    let t = Tables {}
+    for i in 0..fit(d, at + 12, be16(d, at + 4), 16) {
+        let row = at + 12 + i * 16
+        let from = be32(d, row + 8)
+        if from < d.len() {
+            let len = std.num.min(be32(d, row + 12), d.len() - from)
+            t.set(tag_name(be32(d, row)), Span { at: from, len })
+        }
+    }
+    t
+}
+
+fn Font.build(move u: Unpacked) -> Font fails { Error } {
+    let t = u.t
+    if !t.head.has() || !t.maxp.has() || !t.cmap.has() { fail .Malformed }
+    let d: [u8] = u.data
+    let units = be16(d, t.head.at + 18)
+    if units == 0 { fail .Malformed }
+    let glyphs = be16(d, t.maxp.at + 4)
+    let hmetrics = std.num.min(be16(d, t.hhea.at + 34), glyphs)
+    let long_loca = be16(d, t.head.at + 50) != 0
+    let cmap = Cmap.read(d, t.cmap)
+    let axes = read_axes(d, t.fvar)
+    let names = Names.read(d, t.name)
+    let classes = if t.gdef.has() { spread_classes(d, link16(d, t.gdef.at, t.gdef.at + 4), glyphs) } else { [] }
+    let subs = read_lookups(d, t.gsub, .Sub)
+    let places = read_lookups(d, t.gpos, .Pos)
+    Font { data: u.data, t, units: units.to_f32(), glyphs, hmetrics, long_loca, cmap, axes, names, classes, subs, places }
+}
+
+pub fn Font.info(f: Font) -> Info {
+    let d: [u8] = f.data
+    let os2 = f.t.os2
+    let style = be16(d, os2.at + 62)
+    let mac = be16(d, f.t.head.at + 44)
+    let italic = if os2.has() { style & 513 != 0 } else { mac & 2 != 0 }
+    let bold: u32 = if mac & 1 != 0 { 700 } else { 400 }
+    Info {
+        family: f.names.family.clone()
+        weight: if os2.has() { be16(d, os2.at + 4).to_u32() } else { bold }
+        italic
+        stretch: width_percent(if os2.has() { be16(d, os2.at + 6) } else { 5 })
+        mono: be32(d, f.t.post.at + 12) != 0
+        units: f.units
+        axes: f.axes.clone()
+    }
+}
+
+/// OS/2 `usWidthClass` as a CSS `font-stretch` percentage.
+priv fn width_percent(class: u64) -> f32 {
+    match class {
+        1 => 50.0
+        2 => 62.5
+        3 => 75.0
+        4 => 87.5
+        6 => 112.5
+        7 => 125.0
+        8 => 150.0
+        9 => 200.0
+        _ => 100.0
+    }
+}
+
+/// The names CSS and fontconfig match on.
+struct Names {
+    family: str
+    /// Every spelling of the family, the typographic one (id 16) included.
+    all: Vec<str>
+    full: str
+    postscript: str
+}
+
+fn Names.read(d: [u8], t: Span) -> Names {
+    let n = Names { family: "", all: [], full: "", postscript: "" }
+    let typographic = ""
+    let texts = t.at + be16(d, t.at + 4)
+    for i in 0..fit(d, t.at + 6, be16(d, t.at + 2), 12) {
+        let row = t.at + 6 + i * 12
+        let id = be16(d, row + 6)
+        if id != 1 && id != 4 && id != 6 && id != 16 { continue }
+        let text = name_text(d, row, texts)
+        if text.is_empty() { continue }
+        let english = be16(d, row) != 3 || be16(d, row + 4) == 0x409
+        match id {
+            4 => if english { n.full = text }
+            6 => if english { n.postscript = text }
+            _ => {
+                if english && id == 1 { n.family = text.clone() }
+                if english && id == 16 { typographic = text.clone() }
+                if !n.all.contains(text) { n.all.push(text) }
+            }
+        }
+    }
+    if !typographic.is_empty() { n.family = typographic }
+    n
+}
+
+priv fn name_text(d: [u8], row: u64, texts: u64) -> str {
+    let at = texts + be16(d, row + 10)
+    let len = fit(d, at, be16(d, row + 8), 1)
+    let out = std.bytes.Bytes.new()
+    let mac = be16(d, row) == 1
+    for i in 0..if mac { len } else { len / 2 } {
+        let unit = if mac { be8(d, at + i) } else { be16(d, at + i * 2) }
+        if unit < 0xD800 || unit > 0xDFFF { out.push_scalar(unit.to_u32()) }
+    }
+    out.to_str() ?? ""
+}
+
+/// The one character map a face uses, with its low range unrolled because nearly all text lies there.
+struct Cmap {
+    format: u64
+    at: u64
+    symbol: bool
+    low: Vec<u32>
+}
+priv const LOW: u32 = 0x250
+
+fn Cmap.read(d: [u8], t: Span) -> Cmap {
+    let best: u64 = 0
+    let c = Cmap { format: 0, at: 0, symbol: false, low: [] }
+    for i in 0..fit(d, t.at + 4, be16(d, t.at + 2), 8) {
+        let row = t.at + 4 + i * 8
+        let at = t.at + be32(d, row + 4)
+        let platform = be16(d, row)
+        let encoding = be16(d, row + 2)
+        let rank = cmap_rank(platform, encoding, be16(d, at))
+        if rank > best {
+            best = rank
+            c = Cmap { format: be16(d, at), at, symbol: platform == 3 && encoding == 0, low: [] }
+        }
+    }
+    for cp in 0..LOW { c.low.push(c.search(d, cp)) }
+    c
+}
+
+/// Full Unicode tables beat BMP ones, and those beat symbol and Mac tables.
+priv fn cmap_rank(platform: u64, encoding: u64, format: u64) -> u64 {
+    if format != 0 && format != 4 && format != 6 && format != 12 && format != 13 { return 0 }
+    if platform == 3 && encoding == 10 { return 6 }
+    if platform == 0 && encoding >= 4 && encoding != 5 { return 5 }
+    if platform == 3 && encoding == 1 { return 4 }
+    if platform == 0 && encoding != 5 { return 3 }
+    if platform == 3 && encoding == 0 { return 2 }
+    if platform == 1 && encoding == 0 { 1 } else { 0 }
+}
+
+fn Cmap.search(c: Cmap, d: [u8], cp: u32) -> u32 {
+    let g = c.raw(d, cp.to_u64())
+    // Symbol fonts keep their letters at U+F000.
+    if g == 0 && c.symbol && cp < 256 { c.raw(d, 0xF000 + cp.to_u64()).to_u32() } else { g.to_u32() }
+}
+
+fn Cmap.raw(c: Cmap, d: [u8], cp: u64) -> u64 {
+    match c.format {
+        4 => cmap4(d, c.at, cp)
+        6 => {
+            let first = be16(d, c.at + 6)
+            if cp < first || cp - first >= be16(d, c.at + 8) { 0 } else { be16(d, c.at + 10 + (cp - first) * 2) }
+        }
+        12 | 13 => cmap12(d, c.at, cp, c.format == 13)
+        _ => if c.at != 0 && cp < 256 { be8(d, c.at + 6 + cp) } else { 0 }
+    }
+}
+
+priv fn cmap4(d: [u8], at: u64, cp: u64) -> u64 {
+    if cp > 0xFFFF { return 0 }
+    let twice = be16(d, at + 6) & 0xFFFE
+    let ends = at + 14
+    let lo: u64 = 0
+    let hi: u64 = fit(d, ends, twice / 2, 8)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if be16(d, ends + mid * 2) < cp { lo = mid + 1 } else { hi = mid }
+    }
+    if lo * 2 >= twice { return 0 }
+    let start = be16(d, ends + twice + 2 + lo * 2)
+    if cp < start { return 0 }
+    let delta = be16(d, ends + twice * 2 + 2 + lo * 2)
+    let range = ends + twice * 3 + 2 + lo * 2
+    let offset = be16(d, range)
+    if offset == 0 { return (cp + delta) & 0xFFFF }
+    let g = be16(d, range + offset + (cp - start) * 2)
+    if g == 0 { 0 } else { (g + delta) & 0xFFFF }
+}
+
+priv fn cmap12(d: [u8], at: u64, cp: u64, same: bool) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = fit(d, at + 16, be32(d, at + 12), 12)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let row = at + 16 + mid * 12
+        if cp < be32(d, row) {
+            hi = mid
+        } else if cp > be32(d, row + 4) {
+            lo = mid + 1
+        } else {
+            return be32(d, row + 8) + if same { 0 } else { cp - be32(d, row) }
+        }
+    }
+    0
+}
+
+/// Whether the font paints glyphs in colours of its own.
+pub fn Font.has_color(f: Font) -> bool { f.t.cbdt.has() || f.t.colr.has() }
+
+/// The glyph for a character, 0 when the font has none.
+pub fn Font.glyph(f: Font, cp: u32) -> u32 {
+    let g = if cp < LOW { f.cmap.low[cp] } else { f.cmap.search(f.data, cp) }
+    if g < f.glyphs { g } else { 0 }
+}
+
+/// Metrics in ems. `descent` is positive below the baseline. The two `_pos` fields are the top edge of
+/// the line measured downward from the baseline, so `underline_pos` is positive and `strike_pos` negative.
+@derive(Copy)
+pub struct Metrics {
+    pub ascent: f32
+    pub descent: f32
+    pub line_gap: f32
+    pub x_height: f32
+    pub cap_height: f32
+    pub underline_pos: f32
+    pub underline_thick: f32
+    pub strike_pos: f32
+    pub strike_thick: f32
+    /// The part of the em above the baseline, from the typographic values. Canvas text hangs from it.
+    pub em_up: f32 = 0.8
+    /// The mean width of the letters, and the width of a box that holds any of them.
+    pub mean_width: f32 = 0.5
+    pub most_width: f32 = 0.0
+}
+
+/// The choice Skia makes: the typographic values when the font asks for them, else `hhea`, else whatever OS/2 has.
+pub fn Font.metrics(f: Font, i: Inst) -> Metrics {
+    let d: [u8] = f.data
+    let os2 = f.t.os2.at
+    let typo = f.t.os2.has() && be16(d, os2 + 62) & 128 != 0
+    let from = if typo { os2 + 68 } else { f.t.hhea.at + 4 }
+    let ascent = si16(d, from)
+    let descent = si16(d, from + 2)
+    let gap = si16(d, from + 4)
+    if ascent == 0 && descent == 0 && f.t.os2.has() {
+        ascent = si16(d, os2 + 68)
+        descent = si16(d, os2 + 70)
+        gap = si16(d, os2 + 72)
+        if ascent == 0 && descent == 0 {
+            ascent = si16(d, os2 + 74)
+            descent = 0 - si16(d, os2 + 76)
+        }
+    }
+    let modern = f.t.os2.has() && be16(d, os2) >= 2
+    let post = f.t.post.at
+    let m = Metrics {
+        ascent: f.ems(i, ascent, "hasc")
+        descent: 0.0 - f.ems(i, descent, "hdsc")
+        line_gap: f.ems(i, gap, "hlgp")
+        x_height: if modern { f.ems(i, si16(d, os2 + 86), "xhgt") } else { 0.0 }
+        cap_height: if modern { f.ems(i, si16(d, os2 + 88), "cpht") } else { 0.0 }
+        underline_pos: 0.0 - f.ems(i, si16(d, post + 8), "undo")
+        underline_thick: f.ems(i, si16(d, post + 10), "unds")
+        strike_pos: 0.0 - f.ems(i, si16(d, os2 + 28), "stro")
+        strike_thick: f.ems(i, si16(d, os2 + 26), "strs")
+    }
+    let high: i32 = if f.t.os2.has() { si16(d, os2 + 68) } else { 0 }
+    let low: i32 = if f.t.os2.has() { si16(d, os2 + 70) } else { 0 }
+    if high > 0 && low <= 0 { m.em_up = high.to_f32() / (high - low).to_f32() } else if m.ascent + m.descent > 0.0 { m.em_up = m.ascent / (m.ascent + m.descent) }
+    let em = std.f32.max(1.0, be16(d, f.t.head.at + 18).to_f32())
+    if f.t.os2.has() { m.mean_width = si16(d, os2 + 2).to_f32() / em }
+    m.most_width = (si16(d, f.t.head.at + 40) - si16(d, f.t.head.at + 36)).to_f32() / em
+    if m.x_height == 0.0 { m.x_height = f.letter_height(i, 'x', m.ascent) }
+    if m.cap_height == 0.0 { m.cap_height = f.letter_height(i, 'H', m.ascent) }
+    // Blink's guess for a font that says nothing and has no x.
+    if m.x_height == 0.0 { m.x_height = m.ascent * 0.56 }
+    m
+}
+
+/// The height of a letter in ems, for fonts that do not state it. Bitmap fonts answer their ascent.
+fn Font.letter_height(f: Font, i: Inst, letter: u32, ascent: f32) -> f32 {
+    if !f.t.glyf.has() && !f.t.cff.has() { return ascent }
+    let p = kilat.geom.Path.new()
+    f.draw(i.coords, f.glyph(letter), mut p)
+    let top: f32 = 0.0
+    for k in 0..p.pts.len() / 2 { top = std.f32.min(top, p.pts[k * 2 + 1]) }
+    (0.0 - top) / f.units
+}
+
+/// A font-wide value in ems with its variation, looked up in MVAR by `name`.
+fn Font.ems(f: Font, i: Inst, value: i32, name: str) -> f32 {
+    (value.to_f32() + f.metric_delta(i, name)) / f.units
+}

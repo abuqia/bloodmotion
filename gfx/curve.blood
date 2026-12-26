@@ -1,0 +1,246 @@
+/// Lines, quads, cubics and circle arcs as edges, cut the way Skia's analytic rasterizer cuts them.
+namespace kilat.gfx
+
+@derive(Copy, Eq)
+struct Dot { x: f32, y: f32 }
+@inline fn Dot.of(m: kilat.geom.Mat, x: f32, y: f32) -> Dot { Dot { x: m.a * x + m.c * y + m.e, y: m.b * x + m.d * y + m.f } }
+@inline fn Dot.mix(a: Dot, b: Dot, t: f32) -> Dot { Dot { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t } }
+
+/// Rows are met on quarters.
+@inline fn snap(y: f32) -> f32 { std.f32.floor(y * 4.0 + 0.5) * 0.25 }
+/// Points sit on 1/256 of a pixel.
+@inline fn Dot.cut(p: Dot) -> Dot { Dot { x: std.f32.trunc(p.x * 256.0) * 0.00390625, y: std.f32.trunc(p.y * 256.0) * 0.00390625 } }
+
+/// A line, quad or cubic (`n` 1, 2, 3) in pixels that never turns between down and up.
+@derive(Copy)
+struct Mono { n: u32, a: Dot, b: Dot, c: Dot, d: Dot }
+/// A line without length adds nothing, and where a path begins it would lie at the origin and stretch the area of the shape up to there.
+fn line(a: Dot, b: Dot, mut out: Vec<Mono>) { if a.x != b.x || a.y != b.y { out.push(Mono { n: 1, a, b, c: b, d: b }) } }
+fn slope_quad(a: Dot, b: Dot, c: Dot, mut out: Vec<Mono>) { out.push(Mono { n: 2, a, b, c, d: c }) }
+fn slope_cubic(a: Dot, b: Dot, c: Dot, d: Dot, mut out: Vec<Mono>) { out.push(Mono { n: 3, a, b, c, d }) }
+
+/// The straight lines of a shape, for exact areas.
+fn cut_lines(list: [Mono], mut out: Vec<Seg>) {
+    for m in list { if m.n == 1 { cut_line(m.a, m.b, mut out) } else if m.n == 2 { cut_quad(m.a, m.b, m.c, mut out) } else { cut_cubic(m.a, m.b, m.c, m.d, mut out) } }
+}
+fn cut_line(a: Dot, b: Dot, mut out: Vec<Seg>) {
+    let p = a.cut()
+    let q = b.cut()
+    let y0 = snap(p.y)
+    let y1 = snap(q.y)
+    if y0 != y1 { out.push(Seg { x0: p.x, y0, x1: q.x, y1 }) }
+}
+
+/// Log 2 of the number of lines for a curve that strays (dx, dy) from its chord, in 1/256 of a pixel.
+fn cuts(dx: i32, dy: i32) -> u64 {
+    let ax = size_of(dx)
+    let ay = size_of(dy)
+    let far = std.num.max(ax, ay) + std.num.min(ax, ay) / 2
+    (32 - ((far + 16) / 32).to_u32().leading_zeros().to_u64()) / 2
+}
+fn size_of(v: i32) -> i32 { if v < 0 { -v } else { v } }
+/// Quads: how far the middle strays on one axis.
+fn sway(bow: f32) -> i32 { (-bow * 256.0).to_i32() >> 2 }
+
+/// Emits a chain of lines that runs down. `up` when the path itself runs up.
+struct Chain { x: f32, y: f32, up: bool }
+@inline fn Chain.to(mut c: Chain, x: f32, y: f32, mut out: Vec<Seg>) {
+    if y <= c.y { return }
+    if c.up { out.push(Seg { x0: x, y0: y, x1: c.x, y1: c.y }) } else { out.push(Seg { x0: c.x, y0: c.y, x1: x, y1: y }) }
+    c.x = x
+    c.y = y
+}
+
+/// A quad, parted where it turns between down and up.
+fn quad(a: Dot, b: Dot, c: Dot, mut out: Vec<Mono>) {
+    if (a.y - b.y) * (b.y - c.y) >= 0.0 {
+        slope_quad(a, b, c, mut out)
+        return
+    }
+    let t = (a.y - b.y) / (a.y - b.y - b.y + c.y)
+    let p = Dot.mix(a, b, t)
+    let q = Dot.mix(b, c, t)
+    let m = Dot.mix(p, q, t)
+    slope_quad(a, Dot { x: p.x, y: m.y }, m, mut out)
+    slope_quad(m, Dot { x: q.x, y: m.y }, c, mut out)
+}
+fn cut_quad(from: Dot, mid: Dot, to: Dot, mut out: Vec<Seg>) {
+    let up = from.y > to.y
+    let a = (if up { to } else { from }).cut()
+    let b = mid.cut()
+    let c = (if up { from } else { to }).cut()
+    let top = snap(a.y)
+    let end = snap(c.y)
+    if top == end { return }
+    let ax = a.x - b.x - b.x + c.x
+    let ay = a.y - b.y - b.y + c.y
+    let n: u64 = 1 << std.num.max(1, std.num.min(6, cuts(sway(ax), sway(ay))))
+    let chain = Chain { x: a.x, y: top, up }
+    let px = a.x
+    let py = top
+    for i in 1..n {
+        let t = i.to_f32() / n.to_f32()
+        let x = a.x + t * (2.0 * (b.x - a.x) + t * ax)
+        let y = top + t * (2.0 * (b.y - a.y) + t * ay)
+        if y - py >= 2.0 && (y - py) * 64.0 > std.f32.abs(x - px) {
+            let row = std.f32.min(end, std.f32.floor(y + 0.5))
+            chain.to(x - (x - chain.x) / (y - chain.y) * (y - row), row, mut out)
+        } else { chain.to(x, std.f32.min(end, snap(y)), mut out) }
+        px = x
+        py = y
+    }
+    chain.to(c.x, end, mut out)
+}
+
+/// A cubic, parted where it turns between down and up.
+fn cubic(a: Dot, b: Dot, c: Dot, d: Dot, mut out: Vec<Mono>) {
+    // The slope in y, as k t^2 + 2 m t + n.
+    let k = d.y - a.y + 3.0 * (b.y - c.y)
+    let m = a.y - b.y - b.y + c.y
+    let n = b.y - a.y
+    let t0: f32 = 1.0
+    let t1: f32 = 1.0
+    let root = m * m - k * n
+    if root > 0.0 {
+        let q = -(m + (if m < 0.0 { -std.f32.sqrt(root) } else { std.f32.sqrt(root) }))
+        let u = inside(q, k)
+        let v = inside(n, q)
+        t0 = std.f32.min(u, v)
+        t1 = std.f32.max(u, v)
+    }
+    let rest: [Dot; 4] = [a, b, c, d]
+    if t0 < 1.0 {
+        rest = part_cubic(rest, t0, mut out)
+        if t1 < 1.0 && t1 > t0 { rest = part_cubic(rest, (t1 - t0) / (1.0 - t0), mut out) }
+    }
+    slope_cubic(rest[0], rest[1], rest[2], rest[3], mut out)
+}
+/// p / q when it lies between 0 and 1, or else 1.
+fn inside(p: f32, q: f32) -> f32 {
+    let t = p / q
+    if t > 0.0 && t < 1.0 { t } else { 1.0 }
+}
+/// Emits the part of a cubic before the turn at `t` and returns the rest. The handles next to the turn become level.
+fn part_cubic(p: [Dot; 4], t: f32, mut out: Vec<Mono>) -> [Dot; 4] {
+    let ab = Dot.mix(p[0], p[1], t)
+    let bc = Dot.mix(p[1], p[2], t)
+    let cd = Dot.mix(p[2], p[3], t)
+    let l = Dot.mix(ab, bc, t)
+    let r = Dot.mix(bc, cd, t)
+    let m = Dot.mix(l, r, t)
+    slope_cubic(p[0], ab, Dot { x: l.x, y: m.y }, m, mut out)
+    [m, Dot { x: r.x, y: m.y }, cd, p[3]]
+}
+/// How far the two handles pull a cubic off its chord, on one axis.
+fn pull(a: f32, b: f32, c: f32, d: f32) -> i32 {
+    let one = a * 8.0 - b * 15.0 + 6.0 * c + d
+    let two = a + 6.0 * b - c * 15.0 + d * 8.0
+    std.num.max(size_of((one * 256.0).to_i32() * 19 >> 9), size_of((two * 256.0).to_i32() * 19 >> 9))
+}
+fn cut_cubic(from: Dot, h0: Dot, h1: Dot, to: Dot, mut out: Vec<Seg>) {
+    let up = from.y > to.y
+    let a = (if up { to } else { from }).cut()
+    let b = (if up { h1 } else { h0 }).cut()
+    let c = (if up { h0 } else { h1 }).cut()
+    let d = (if up { from } else { to }).cut()
+    let top = snap(a.y)
+    let end = snap(d.y)
+    if top == end { return }
+    let n: u64 = 1 << std.num.min(6, cuts(pull(a.x, b.x, c.x, d.x), pull(a.y, b.y, c.y, d.y)) + 1)
+    let chain = Chain { x: a.x, y: top, up }
+    for i in 1..n {
+        let t = i.to_f32() / n.to_f32()
+        let x = a.x + t * (3.0 * (b.x - a.x) + t * (3.0 * (a.x - b.x - b.x + c.x) + t * (d.x + 3.0 * (b.x - c.x) - a.x)))
+        let y = top + t * (3.0 * (b.y - a.y) + t * (3.0 * (a.y - b.y - b.y + c.y) + t * (d.y + 3.0 * (b.y - c.y) - a.y)))
+        chain.to(x, std.f32.min(end, snap(y)), mut out)
+        chain.x = x
+    }
+    chain.to(d.x, end, mut out)
+}
+
+/// How often a conic of weight `w` is halved until quads stay within a quarter of a pixel.
+fn conic_depth(a: Dot, b: Dot, c: Dot, w: f32, scale: f32) -> u32 {
+    let error = std.f32.abs(w - 1.0) / (4.0 * (1.0 + w)) * hypot(a.x - b.x - b.x + c.x, a.y - b.y - b.y + c.y) * scale
+    let depth: u32 = 0
+    while depth < 5 && error > 0.25 {
+        error *= 0.25
+        depth += 1
+    }
+    depth
+}
+/// The inner handles of the two halves of a conic, and their weight. The halves meet between the handles.
+fn cut_conic(a: Dot, b: Dot, c: Dot, w: f32) -> (Dot, Dot, f32) {
+    let k = 1.0 / (1.0 + w)
+    (Dot { x: (a.x + w * b.x) * k, y: (a.y + w * b.y) * k }, Dot { x: (c.x + w * b.x) * k, y: (c.y + w * b.y) * k }, std.f32.sqrt(0.5 + w * 0.5))
+}
+/// A conic of weight `w` in pixels, as the quads Skia makes of it.
+fn arc(a: Dot, b: Dot, c: Dot, w: f32, mut out: Vec<Mono>) { arc_part(a, b, c, w, conic_depth(a, b, c, w, 1.0), mut out) }
+fn arc_part(a: Dot, b: Dot, c: Dot, w: f32, depth: u32, mut out: Vec<Mono>) {
+    if depth == 0 {
+        quad(a, b, c, mut out)
+        return
+    }
+    let (p, q, half) = cut_conic(a, b, c, w)
+    let m = Dot.mix(p, q, 0.5)
+    arc_part(a, p, m, half, depth - 1, mut out)
+    arc_part(m, q, c, half, depth - 1, mut out)
+}
+
+/// Appends the edges of a rounded box, clockwise in its own space, or the other way round when `back`.
+fn outline_box(raw: RRect, m: kilat.geom.Mat, back: bool, mut out: Vec<Mono>) {
+    let b = raw.fit()
+    let r = b.x + b.w
+    let d = b.y + b.h
+    // Each corner as arc start, corner and arc end.
+    let p: [Hom; 12] = [
+        Hom.of(m, b.x, b.y + b.tly), Hom.of(m, b.x, b.y), Hom.of(m, b.x + b.tlx, b.y)
+        Hom.of(m, r - b.trx, b.y), Hom.of(m, r, b.y), Hom.of(m, r, b.y + b.try_)
+        Hom.of(m, r, d - b.bry), Hom.of(m, r, d), Hom.of(m, r - b.brx, d)
+        Hom.of(m, b.x + b.blx, d), Hom.of(m, b.x, d), Hom.of(m, b.x, d - b.bly)
+    ]
+    for q in p {
+        if q.w < 0.05 {
+            let path = kilat.geom.Path.new()
+            trace_box(b, back, mut path)
+            flatten_deep(path, m, mut out)
+            return
+        }
+    }
+    for i in 0..4 {
+        let k = i * 3
+        let next = (k + 3) % 12
+        let w = kilat.geom.QUARTER * p[k + 1].w / std.f32.sqrt(p[k].w * p[k + 2].w)
+        if back {
+            arc(p[k + 2].screen(), p[k + 1].screen(), p[k].screen(), w, mut out)
+            line(p[next].screen(), p[k + 2].screen(), mut out)
+        } else {
+            arc(p[k].screen(), p[k + 1].screen(), p[k + 2].screen(), w, mut out)
+            line(p[k + 2].screen(), p[next].screen(), mut out)
+        }
+    }
+}
+
+test "a curve that turns is parted at the turn" {
+    let list: Vec<Mono> = []
+    quad(Dot { x: 0.0, y: 0.0 }, Dot { x: 10.0, y: 20.0 }, Dot { x: 20.0, y: 0.0 }, mut list)
+    let segs: Vec<Seg> = []
+    cut_lines(list, mut segs)
+    let low: f32 = 0.0
+    let sum: f32 = 0.0
+    for s in segs {
+        low = std.f32.max(low, std.f32.max(s.y0, s.y1))
+        sum += s.y1 - s.y0
+    }
+    assert low == 10.0 && sum == 0.0 && segs.len() >= 4
+}
+test "the edges of a rounded box close" {
+    for back in [false, true] {
+        let list: Vec<Mono> = []
+        outline_box(RRect { x: 3.3, y: 4.7, w: 40.0, h: 30.0, tlx: 9.0, tly: 9.0, brx: 20.0, bry: 12.0 }, kilat.geom.Mat { a: 0.9, b: 0.3, c: -0.2, d: 1.1 }, back, mut list)
+        let segs: Vec<Seg> = []
+        cut_lines(list, mut segs)
+        let sum: f32 = 0.0
+        for s in segs { sum += s.y1 - s.y0 }
+        assert sum == 0.0
+    }
+}

@@ -1,0 +1,248 @@
+namespace kilat.dom
+
+/// Form controls: the text in them, the size they ask for, and the look Chrome gives the ones a page has not dressed itself.
+/// `Style.theme` says which look that is.
+pub const FIELD: u8 = 1
+pub const FIELD_OFF: u8 = 2
+pub const PUSH: u8 = 3
+pub const PUSH_OFF: u8 = 4
+pub const CHECK: u8 = 5
+pub const CHECK_ON: u8 = 6
+pub const RADIO: u8 = 7
+pub const RADIO_ON: u8 = 8
+pub const PROGRESS: u8 = 9
+pub const METER: u8 = 10
+pub const SLIDER: u8 = 11
+
+pub fn is_control(tag: str) -> bool { tag == "input" || tag == "textarea" || tag == "select" || tag == "button" || tag == "progress" || tag == "meter" }
+/// Whether what an attribute says is shown by the control itself.
+pub fn shows_in_control(name: str) -> bool { name == "value" || name == "kilat-value" || name == "placeholder" || name == "type" || name == "checked" || name == "disabled" || name == "selected" || name == "size" || name == "cols" || name == "rows" || name == "min" || name == "max" || name == "multiple" }
+
+/// What kind of input this is, as far as looks go.
+priv fn input_kind(d: Doc, n: u32) -> str {
+    let t = lower(d.attr(n, "type"))
+    match t { "checkbox" | "radio" | "range" | "hidden" | "submit" | "reset" | "button" | "password" | "image" | "color" | "file" => t, _ => "text" }
+}
+/// What the control holds: what a script wrote, or else what the page says.
+priv fn held_text(d: Doc, n: u32) -> str { if d.has(n, "kilat-value") { d.attr(n, "kilat-value") } else { d.attr(n, "value") } }
+
+/// Sets what a style takes from the control it belongs to.
+pub fn Cascade.control(mut c: Cascade, d: Doc, n: u32, list: Vec<Decl>, mut st: Style) {
+    let tag = d.nodes[n.to_u64()].tag.clone()
+    let kind: str = if tag == "input" { input_kind(d, n) } else { tag.clone() }
+    let off = d.has(n, "disabled")
+    if tag == "button" || tag == "select" || tag == "input" { if st.align_content == .Normal { st.align_content = .Center } }
+    st.holds = tag != "button"
+    let g = Gauge {}
+    if (kind == "text" || kind == "password") && st.w.is_auto() || kind == "textarea" && (st.w.is_auto() || st.h.is_auto()) {
+        c.gauging = true
+        g = c.gauges.lookup(gauge_key(st.inh)) ?? Gauge {}
+        if g.up == 0.0 { c.asked.push(st.inh.clone()) }
+        let one = std.f32.round(g.mean * st.inh.size)
+        if tag == "input" {
+            // Twenty letters, and the room the widest one would need more than a mean one.
+            let count = number(d.attr(n, "size"))
+            st.asks = [one * (if count > 0.0 { count } else { 20.0 }) + most(0.0, std.f32.round(g.most * st.inh.size) - one), 0.0]
+        } else {
+            // Fifteen pixels are kept for a scroll bar.
+            let (cols, rows) = (number(d.attr(n, "cols")), number(d.attr(n, "rows")))
+            let line = if st.inh.line_kind == 0 { std.f32.round(g.up * st.inh.size) + std.f32.round(g.down * st.inh.size) + std.f32.round(g.gap * st.inh.size) } else { line_px(st.inh, 1.2) }
+            st.asks = [one * (if cols > 0.0 { cols } else { 20.0 }) + 15.0, line * (if rows > 0.0 { rows } else { 2.0 })]
+        }
+    }
+    // Looks of its own end where the page dresses the control.
+    let (native, dressed, own, sized) = (true, false, false, true)
+    for x in list {
+        if x.prop == "-bm-theme" { own = true; dressed = false; continue }
+        if !own { continue }
+        if x.prop == "appearance" || x.prop == "-webkit-appearance" { native = x.value != "none" }
+        if x.prop == "resize" { sized = x.value != "none" }
+        if x.prop.starts_with("border") || x.prop.starts_with("background") { dressed = true }
+    }
+    st.grip = kind == "textarea" && sized
+    if !native { return }
+    let v = held_text(d, n)
+    st.theme = match kind {
+        "text" | "password" | "textarea" | "select" => if dressed { 0 } else if off { FIELD_OFF } else { FIELD }
+        "submit" | "reset" | "button" => if dressed { 0 } else if off { PUSH_OFF } else { PUSH }
+        "checkbox" => if d.has(n, "checked") { CHECK_ON } else { CHECK }
+        "radio" => if d.has(n, "checked") { RADIO_ON } else { RADIO }
+        "range" => SLIDER
+        "progress" => PROGRESS
+        "meter" => METER
+        _ => 0
+    }
+    if st.theme >= PROGRESS {
+        let low = if d.has(n, "min") { number(d.attr(n, "min")) } else { 0.0f32 }
+        let high = if d.has(n, "max") { number(d.attr(n, "max")) } else if kind == "range" { 100.0f32 } else { 1.0f32 }
+        let at = if v == "" { if kind == "range" { (low + high) / 2.0 } else { low } } else { number(v) }
+        st.share = if high > low { most(0.0, least(1.0, (at - low) / (high - low))) } else { 0.0 }
+    }
+    st.arrow = kind == "select"
+}
+
+/// Fills the box of a control. Says no when its content is that of any other element.
+pub fn Layout.control(mut l: Layout, d: Doc, mut c: Cascade, n: u32, b: u32, sid: u32) -> bool {
+    let tag = d.nodes[n.to_u64()].tag.clone()
+    if tag == "progress" || tag == "meter" { return true }
+    if tag != "input" && tag != "textarea" && tag != "select" { return false }
+    let kind: str = if tag == "input" { input_kind(d, n) } else { tag.clone() }
+    let st = c.pool[sid.to_u64()].clone()
+    let (nat_w, nat_h) = (st.asks[0], st.asks[1])
+    l.boxes[b.to_u64()].nat_w = nat_w
+    l.boxes[b.to_u64()].nat_h = nat_h
+    let text = held_text(d, n)
+    match kind {
+        "submit" | "reset" | "button" => {
+            if !d.has(n, "value") && !d.has(n, "kilat-value") { text = match kind { "submit" => "Submit", "reset" => "Reset", _ => "" } }
+            if text != "" { let _ = l.add(b, Bx { node: n, style: sid, kind: .Text, text }) }
+            return true
+        }
+        "text" | "password" => {}
+        "textarea" => if !d.has(n, "kilat-value") {
+            text = d.text_of(n)
+            if text.starts_with("\n") { text = text[1..].clone() }
+        }
+        "select" => {
+            // Its width is whole pixels.
+            l.boxes[b.to_u64()].nat_w = -1.0
+            let inh = st.inh.clone()
+            inh.collapse = true
+            inh.wrap = false
+            let room: [Len; 4] = if st.arrow { [px(1.0), px(16.0), px(1.0), px(4.0)] } else { [Len {}; 4] }
+            let hid = inh.clone()
+            hid.visible = false
+            let shown = c.own(Style { inh, inline: false, inner: .Root, padding: room }, sid)
+            let flat = room
+            flat[0] = Len {}
+            flat[2] = Len {}
+            let hidden = c.own(Style { inh: hid, inline: false, inner: .Root, padding: flat, h: Len {}, clip_x: true, clip_y: true, border_box: true }, NONE)
+            let pick = NONE
+            let k = d.after(n, n, false)
+            while k != NONE {
+                if d.nodes[k.to_u64()].tag == "option" { if pick == NONE || d.has(k, "selected") { pick = k } }
+                k = d.after(n, k, false)
+            }
+            // As wide as its widest option.
+            k = d.after(n, n, false)
+            while k != NONE {
+                if d.nodes[k.to_u64()].tag == "option" && k != pick {
+                    let o = l.add(b, Bx { node: NONE, style: hidden, kind: .Block })
+                    let q = c.own(Style { inh: c.pool[hidden.to_u64()].inh.clone(), inline: false, inner: .Root, h: Len {}, place: .Static }, NONE)
+                    let _ = l.add(o, Bx { node: NONE, style: q, kind: .Text, text: d.text_of(k) })
+                }
+                k = d.after(n, k, false)
+            }
+            let o = l.add(b, Bx { node: NONE, style: shown, kind: .Block })
+            let _ = l.add(o, Bx { node: NONE, style: shown, kind: .Text, text: if pick == NONE { std.text.from_scalar(0x200b) } else { d.text_of(pick) } })
+            return true
+        }
+        _ => return true
+    }
+    let own = Style { inh: st.inh.clone(), inline: false, inner: .Root }
+    if tag == "input" {
+        own.inh.collapse = false
+        own.inh.wrap = false
+        own.inh.breaks = false
+        own.clip_x = true
+        own.clip_y = true
+    }
+    if kind == "password" { let dots: str = ""; let i: u64 = 0; while i < text.len() { let _ = next_char(text, mut i); dots.push("•") }; text = dots }
+    if text == "" {
+        text = d.attr(n, "placeholder")
+        own.inh.color = read_color("#757575") ?? own.inh.color
+        let k = c.own(own.clone(), sid)
+        if c.part_style(d, n, PLACEHOLDER, k) is .Some(p) { own.inh = p.inh.clone(); own.opacity = p.opacity }
+    }
+    if text == "" { text = std.text.from_scalar(0x200b) }
+    let k = c.own(own, sid)
+    let q = l.add(b, Bx { node: NONE, style: k, kind: .Block })
+    let _ = l.add(q, Bx { node: NONE, style: k, kind: .Text, text })
+    true
+}
+
+priv fn paint_of(s: str) -> kilat.gfx.Paint { .Solid { color: read_color(s) ?? kilat.gfx.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } } }
+priv fn round_box(x: f32, y: f32, w: f32, h: f32, r0: f32) -> kilat.gfx.RRect {
+    let r = least(r0, least(w, h) / 2.0)
+    kilat.gfx.RRect { x, y, w, h, tlx: r, tly: r, trx: r, try_: r, brx: r, bry: r, blx: r, bly: r }
+}
+/// Draws the look of a control where its background and borders would go.
+pub fn Painter.themed(mut o: Painter, st: Style, r: kilat.gfx.RRect, mat: kilat.geom.Mat) {
+    let accent: kilat.gfx.Paint = if st.inh.accent is .Some(c) { .Solid { color: c } } else { paint_of("#0075ff") }
+    let (x, y, w, h) = (r.x, r.y, r.w, r.h)
+    match st.theme {
+        FIELD | FIELD_OFF => {
+            let on = st.theme == FIELD
+            o.ops.push(.Box { rect: r, mat, paint: paint_of(if on { "#fff" } else { "rgba(239,239,239,.3)" }) })
+            // Four lines that leave out the corners.
+            let ink = if on { "#767676" } else { "rgba(118,118,118,.3)" }
+            o.ops.push(.Box { rect: kilat.gfx.RRect { x: x + 1.0, y, w: w - 2.0, h: 1.0 }, mat, paint: paint_of(ink) })
+            o.ops.push(.Box { rect: kilat.gfx.RRect { x: x + 1.0, y: y + h - 1.0, w: w - 2.0, h: 1.0 }, mat, paint: paint_of(ink) })
+            o.ops.push(.Box { rect: kilat.gfx.RRect { x, y: y + 1.0, w: 1.0, h: h - 2.0 }, mat, paint: paint_of(ink) })
+            o.ops.push(.Box { rect: kilat.gfx.RRect { x: x + w - 1.0, y: y + 1.0, w: 1.0, h: h - 2.0 }, mat, paint: paint_of(ink) })
+        }
+        PUSH | PUSH_OFF => {
+            let on = st.theme == PUSH
+            o.ops.push(.Box { rect: round_box(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 2.0), mat, paint: paint_of(if on { "#efefef" } else { "#eee" }) })
+            o.ops.push(.Ring { outer: round_box(x, y, w, h, 2.5), inner: round_box(x + 1.0, y + 1.0, w - 2.0, h - 2.0, 1.5), mat, paint: paint_of(if on { "#767676" } else { "#d0d0d0" }) })
+        }
+        CHECK => {
+            o.ops.push(.Box { rect: round_box(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 2.0), mat, paint: paint_of("#fff") })
+            o.ops.push(.Ring { outer: round_box(x, y, w, h, 2.5), inner: round_box(x + 1.0, y + 1.0, w - 2.0, h - 2.0, 1.5), mat, paint: paint_of("#767676") })
+        }
+        CHECK_ON => {
+            o.ops.push(.Box { rect: round_box(x, y, w, h, 2.0), mat, paint: accent })
+            let p = kilat.geom.Path.new()
+            p.move_to(x + w * 0.2, y + h / 2.0)
+            p.line_to(x + w * 0.4, y + h * 0.7)
+            p.line_to(x + w * 0.8, y + h * 0.2)
+            o.ops.push(.Line { path: p, stroke: kilat.gfx.Stroke { width: w * 0.16 }, mat, paint: paint_of("#fff"), blend: .Over })
+        }
+        RADIO | RADIO_ON => {
+            o.ops.push(.Box { rect: round_box(x + 0.5, y + 0.5, w - 1.0, h - 1.0, w), mat, paint: paint_of("#fff") })
+            o.ops.push(.Ring { outer: round_box(x, y, w, h, w), inner: round_box(x + 1.0, y + 1.0, w - 2.0, h - 2.0, w), mat, paint: if st.theme == RADIO { paint_of("#767676") } else { accent.clone() } })
+            if st.theme == RADIO_ON { let g = w * 0.2; o.ops.push(.Box { rect: round_box(x + g, y + g, w - g * 2.0, h - g * 2.0, w), mat, paint: accent }) }
+        }
+        PROGRESS | SLIDER => {
+            let slides = st.theme == SLIDER
+            let track = if slides { round_box(x + 1.0, y + h / 2.0 - 4.0, w - 2.0, 8.0, 4.0) } else { round_box(x, y + h / 4.0, w, h / 2.0, h) }
+            let knob = x + st.share * (w - h) + h / 2.0
+            let to = if slides { knob } else { x + w * st.share }
+            o.ops.push(.Box { rect: track, mat, paint: paint_of("#efefef") })
+            // The part that is done and the rim are cut to the track.
+            o.ops.push(.ClipBox { rect: track, mat })
+            if to > track.x { o.ops.push(.Box { rect: kilat.gfx.RRect { x: track.x, y: track.y, w: to - track.x, h: track.h }, mat, paint: accent.clone() }) }
+            o.ops.push(.Ring { outer: track, inner: shrink(track, 1.0, 1.0, 1.0, 1.0), mat, paint: paint_of("rgba(118,118,118,.5)") })
+            o.pop()
+            if slides { o.ops.push(.Box { rect: round_box(std.f32.round(knob - h / 2.0), y, h, h, h), mat, paint: accent }) }
+        }
+        METER => {
+            let bar = round_box(x, std.f32.floor(y + h / 4.0), w, std.f32.round(h / 2.0), 20.0)
+            let pad = shrink(bar, 1.0, 1.0, 1.0, 1.0)
+            o.ops.push(.Box { rect: bar, mat, paint: paint_of("#efefef") })
+            o.ops.push(.Ring { outer: bar, inner: pad, mat, paint: paint_of("rgba(118,118,118,.3)") })
+            o.ops.push(.ClipBox { rect: pad, mat })
+            o.ops.push(.Box { rect: kilat.gfx.RRect { x: pad.x, y: pad.y, w: std.f32.round(pad.w * st.share), h: pad.h }, mat, paint: paint_of("#107c10") })
+            o.pop()
+        }
+        _ => {}
+    }
+}
+/// The arrow of a list and the grip of a text area, which stay when a page dresses the rest.
+pub fn Painter.handles(mut o: Painter, st: Style, r: kilat.gfx.RRect, pad: kilat.gfx.RRect, mat: kilat.geom.Mat) {
+    if st.arrow {
+        let (x, y) = (r.x + r.w, std.f32.floor(r.y + r.h / 2.0) - 2.0)
+        let p = kilat.geom.Path.new()
+        p.move_to(x - 13.0, y)
+        p.line_to(x - 9.0, y + 4.0)
+        p.line_to(x - 5.0, y)
+        o.ops.push(.Line { path: p, stroke: kilat.gfx.Stroke { width: 2.0 }, mat, paint: .Solid { color: st.inh.color }, blend: .Over })
+    }
+    if st.grip {
+        let (x, y) = (pad.x + pad.w, pad.y + pad.h)
+        for k in 0..10u64 {
+            let i = if k < 7 { k.to_f32() } else { (k - 7).to_f32() }
+            o.ops.push(.Box { rect: kilat.gfx.RRect { x: x - 3.0 - i, y: y - (if k < 7 { 9.0 } else { 5.0 }) + i, w: 1.0, h: 1.0 }, mat, paint: paint_of("#666") })
+        }
+    }
+}

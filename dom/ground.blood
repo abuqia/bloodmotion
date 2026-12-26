@@ -1,0 +1,153 @@
+/// Where the tiles of a background picture go. Follows Blink's BackgroundImageGeometry for pictures that have a size of their own.
+/// Chrome keeps two versions of each box: the one laid out, in 64ths of a pixel, and the one painted, on whole pixels.
+namespace kilat.dom
+
+/// `at` is painted, and shows `rw` by `rh` of the tile from (`px`, `py`) on. Tiles are `tw` by `th` with a gap after them.
+@derive(Copy)
+pub struct Ground { pub at: kilat.gfx.RRect, pub rw: f32, pub rh: f32, pub px: f32, pub py: f32, pub tw: f32, pub th: f32, pub gx: f32, pub gy: f32 }
+
+/// One axis on its way: painted start and size, laid out start and size, and the phase.
+@derive(Copy)
+priv struct Axis { at: f32, size: f32, raw_at: f32, raw: f32, phase: f32, gap: f32, tile: f32 }
+
+priv fn phase_of(at: f32, step: f32) -> f32 { if step <= 0.0 { return 0.0 }; let m = std.f32.trunc(at / step); step - (at - m * step) }
+priv fn rest(v: f32, step: f32) -> f32 { if step > 0.0 { v - std.f32.trunc(v / step) * step } else { 0.0 } }
+priv fn floor64(v: f32) -> f32 { std.f32.floor(v * 64.0) / 64.0 }
+
+/// `from` and `size` are the laid out box, `hide` and `home` how far the painted area and the area for placing lie inside it at both ends.
+priv fn axis(from: f32, size: f32, hide: (f32, f32), home: (f32, f32), tile0: f32, rep: u8, at: Len) -> Axis {
+    let raw_at = from + hide.0
+    let raw = most(0.0, size - hide.0 - hide.1)
+    let s0 = round(raw_at)
+    let s1 = most(s0, round(raw_at + raw))
+    let raw_home = most(0.0, size - home.0 - home.1)
+    let snap_home = most(0.0, round(from + home.0 + raw_home) - round(from + home.0))
+    let shift = home.0 - hide.0
+    let a = Axis { at: s0, size: s1 - s0, raw_at, raw, phase: 0.0, gap: 0.0, tile: tile0 }
+    let how = rep
+    if how == 2 && snap_home > 0.0 && tile0 > 0.0 { a.tile = lu(snap_home / most(1.0, round(snap_home / tile0))); a.phase = phase_of(lu(at.of(snap_home - a.tile)) + shift, a.tile); return a }
+    if how == 3 && tile0 > 0.0 {
+        let n = std.f32.trunc(snap_home / tile0)
+        if n > 1.0 { a.gap = lu((snap_home - n * tile0) / (n - 1.0)); a.phase = phase_of(shift, tile0 + a.gap); return a }
+        how = 1
+    }
+    let off = shift + lu(at.of(raw_home - tile0))
+    if how != 1 { a.phase = phase_of(off, tile0); return a }
+    let snap_off = shift + lu(at.of(snap_home - tile0))
+    if off > 0.0 {
+        a.raw_at += off
+        a.at = round(a.raw_at)
+        a.raw = tile0
+        a.size = tile0
+    } else {
+        a.phase = -off
+        a.raw = tile0 + off
+        a.size = tile0 + snap_off
+    }
+    // Nothing goes past the box.
+    let end = from + size
+    let (r1, e1) = (least(a.raw_at + a.raw, end), least(a.at + a.size, end))
+    a.raw_at = most(a.raw_at, from)
+    a.raw = most(0.0, r1 - a.raw_at)
+    let s = most(a.at, from)
+    a.at = round(s)
+    a.size = most(0.0, round(e1) - a.at)
+    a
+}
+
+/// `hide` and `home` run top, right, bottom, left.
+pub fn ground(box: kilat.gfx.RRect, hide: [f32; 4], home: [f32; 4], size: Size, rep: (u8, u8), at: (Len, Len), nat_w: f32, nat_h: f32) -> Ground {
+    let (hw, hh) = (most(0.0, box.w - home[1] - home[3]), most(0.0, box.h - home[0] - home[2]))
+    let (ratio_w, ratio_h) = (floor64(nat_w), floor64(nat_h))
+    let (tw, th) = (ratio_w, ratio_h)
+    if size.fit > 0 {
+        let (_, _, sw, sh) = snap(box.x + home[3], box.y + home[0], hw, hh)
+        let wide = sw / ratio_w > sh / ratio_h
+        if wide != (size.fit == 1) { tw = lu(sh * ratio_w / ratio_h); th = sh } else { tw = sw; th = lu(sw * ratio_h / ratio_w) }
+        if size.fit == 2 { if tw != sw { tw = most(1.0, round(tw)) }; if th != sh { th = most(1.0, round(th)) } }
+        else { tw = most(1.0, tw); th = most(1.0, th) }
+    } else {
+        let (aw, ah) = (size.w.is_auto(), size.h.is_auto())
+        if !aw { tw = lu(size.w.of(hw)) }
+        if !ah { th = lu(size.h.of(hh)) }
+        if aw && !ah { tw = lu(th * ratio_w / ratio_h); if tw < 1.0 { tw = 1.0 } }
+        if ah && !aw { th = lu(tw * ratio_h / ratio_w); if th < 1.0 { th = 1.0 } }
+    }
+    let x = axis(box.x, box.w, (hide[3], hide[1]), (home[3], home[1]), most(0.0, tw), rep.0, at.0)
+    let y = axis(box.y, box.h, (hide[0], hide[2]), (home[0], home[2]), most(0.0, th), rep.1, at.1)
+    // A tile rounded along one axis keeps its shape.
+    if rep.0 == 2 && rep.1 != 2 && size.fit == 0 && size.h.is_auto() { y = axis(box.y, box.h, (hide[0], hide[2]), (home[0], home[2]), lu(x.tile * th / tw), rep.1, at.1) }
+    if rep.1 == 2 && rep.0 != 2 && size.fit == 0 && size.w.is_auto() { x = axis(box.x, box.w, (hide[3], hide[1]), (home[3], home[1]), lu(y.tile * tw / th), rep.0, at.0) }
+    Ground { at: kilat.gfx.RRect { x: x.at, y: y.at, w: x.size, h: y.size }, rw: x.raw, rh: y.raw, px: rest(x.phase, x.tile + x.gap), py: rest(y.phase, y.tile + y.gap), tw: x.tile, th: y.tile, gx: x.gap, gy: y.gap }
+}
+
+/// Whether one tile covers this much from its own (x, y) on.
+pub fn Ground.lone(g: Ground, x: f32, y: f32, w: f32, h: f32) -> bool { x >= 0.0 && y >= 0.0 && x + w <= g.tw && y + h <= g.th }
+
+/// A part of a picture in its own pixels, on whole ones if it is off by no more than a hair.
+pub fn cut_out(x: f32, y: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let r = kilat.gfx.RRect { x: round(x), y: round(y), w: round(x + w) - round(x), h: round(y + h) - round(y) }
+    let hair: f32 = 1.0 / 64.0
+    if std.f32.abs(r.x - x) <= hair && std.f32.abs(r.y - y) <= hair && std.f32.abs(r.x + r.w - x - w) <= hair && std.f32.abs(r.y + r.h - y - h) <= hair && r.w > 0.0 && r.h > 0.0 { return (r.x, r.y, r.w, r.h) }
+    (x, y, w, h)
+}
+
+/// A background picture inside a box that already cuts it. `fill` is the rounded box to fill with it instead.
+pub fn Painter.tiles_of(mut o: Painter, f: Fonts, g: Ground, id0: u32, nat_w: f32, nat_h: f32, mat: kilat.geom.Mat, hard: bool, fill: Option<kilat.gfx.RRect>) {
+    let file = o.images.vector_of(id0)
+    let a = g.at
+    if g.tw <= 0.0 || g.th <= 0.0 || a.w <= 0.0 || a.h <= 0.0 { return }
+    if fill is .Some(r) {
+        let (ox, oy) = (a.x - g.px, a.y - g.py)
+        if file != NONE {
+            let (id, w, h) = o.sharpen(f, id0, mat, g.tw, g.th, nat_w, nat_h)
+            o.ops.push(.Box { rect: r, mat, paint: .Pattern { image: id, repeat_x: false, repeat_y: false, smooth: !hard, alpha: 1.0, drawn: true, mat: kilat.geom.Mat { a: near_one(g.tw) * g.tw / w, d: near_one(g.th) * g.th / h, e: ox, f: oy } } })
+            return
+        }
+        let (sx, sy, sw, sh) = cut_out((r.x - ox) * nat_w / g.tw, (r.y - oy) * nat_h / g.th, r.w * nat_w / g.tw, r.h * nat_h / g.th)
+        o.ops.push(.Picture { image: id0, sx, sy, sw, sh, to: r, smooth: !hard, alpha: 1.0, mat, blend: .Over })
+        return
+    }
+    if g.lone(g.px, g.py, g.rw, g.rh) {
+        if file != NONE {
+            // The file is drawn step by step right where it is seen, and cut to whole pixels.
+            let (sx, sy, sw, sh) = cut_out(g.px, g.py, g.rw, g.rh)
+            let (kx, ky) = (a.w / (sw * near_one(g.tw)), a.h / (sh * near_one(g.th)))
+            o.ops.push(.Clip { path: rrect_path(a), even_odd: false, mat, crisp: true })
+            o.vector(f, file.to_u64(), g.tw, g.th, kilat.geom.Mat.mul(mat, kilat.geom.Mat { a: kx, d: ky, e: a.x - sx * kx, f: a.y - sy * ky }))
+            o.pop()
+            return
+        }
+        let (sx, sy, sw, sh) = cut_out(g.px * nat_w / g.tw, g.py * nat_h / g.th, g.rw * nat_w / g.tw, g.rh * nat_h / g.th)
+        o.ops.push(.Picture { image: id0, sx, sy, sw, sh, to: a, smooth: !hard, alpha: 1.0, mat, blend: .Over })
+        return
+    }
+    // A tile that nearly fills its axis is stretched to fill it.
+    let rw = if std.f32.abs(g.tw - a.w) <= 0.5 { a.w } else { g.tw }
+    let rh = if std.f32.abs(g.th - a.h) <= 0.5 { a.h } else { g.th }
+    let (id, w, h) = o.sharpen(f, id0, mat, g.tw, g.th, nat_w, nat_h)
+    if g.gx > 0.0 || g.gy > 0.0 {
+        o.ops.push(.Clip { path: rrect_path(a), even_odd: false, mat, crisp: true })
+        let y = a.y - g.py
+        let left: u32 = 4096
+        while y < a.y + a.h && left > 0 {
+            let x = a.x - g.px
+            while x < a.x + a.w && left > 0 {
+                left -= 1
+                if x + rw > a.x && y + rh > a.y { o.ops.push(.Picture { image: id, sx: 0.0, sy: 0.0, sw: w, sh: h, to: kilat.gfx.RRect { x, y, w: rw, h: rh }, smooth: !hard, alpha: 1.0, mat, blend: .Over }) }
+                x += rw + g.gx
+            }
+            y += rh + g.gy
+        }
+        o.pop()
+        return
+    }
+    o.ops.push(.Box { rect: a, mat, paint: .Pattern { image: id, repeat_x: true, repeat_y: true, smooth: !hard, alpha: 1.0, drawn: file != NONE, mat: kilat.geom.Mat { a: rw / w, d: rh / h, e: a.x - g.px, f: a.y - g.py } } })
+}
+/// An SVG file is laid out for a whole number of pixels and squeezed into its tile.
+priv fn near_one(v: f32) -> f32 { if v < 0.5 { 1.0 } else { round(v) / v } }
+
+test "a tile larger than its box shows from its start" {
+    let g = ground(kilat.gfx.RRect { x: 356.5, y: 1214.4, w: 226.953125, h: 124.390625 }, [0.0; 4], [0.0; 4], Size { fit: 0, w: auto(), h: auto() }, (0u8, 0u8), (Len {}, Len {}), 240.0, 240.0)
+    assert g.at.w == 226.0 && g.at.h == 125.0 && g.px == 0.0 && g.tw == 240.0
+}

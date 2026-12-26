@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+"""tools/alike [--every N] <other program> <production or page.html>...: do two programs draw the same pixels? Moves through every N-th frame (7) of each film
+with both, eight stretches side by side, and says which frames differ."""
+import os, re, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); APP = os.environ.get("APP", HERE + "/out/bloodmotion"); REF = os.environ.get("REF", "/opt/judge/refs")
+args = sys.argv[1:]; every = 7
+if args[0] == "--every": every = int(args[1]); args = args[2:]
+def run(app, page, fps, frames):
+    t = subprocess.run([app, page, "--sums", "--played", "--at", ",".join("%.9f" % (f / fps) for f in frames)], capture_output=True, text=True, env={**os.environ, "BLOOD_THREADS": "1", "BLOODMOTION_CACHE": "off"}).stderr
+    v = re.findall(r"draw (\d+) us, pixels (\w+)", t)
+    if len(v) != len(frames): print("only", len(v), "of", len(frames), "frames:", t[-400:])
+    return dict(zip(frames, v))
+for name in args[1:]:
+    page = name if name.endswith(".html") else next(l.split(None, 1)[1].strip() for l in open(REF + "/list.txt") if l.split()[0] == name)
+    said = subprocess.run([APP, page, "--dry", "--at", "0"], capture_output=True, text=True).stderr; sec = float(re.search(r"([\d.]+) s, \d+ style", said)[1]); fps = float(re.search(r"([\d.]+) fps", said)[1]) or 30
+    all = list(range(0, int(round(sec * fps)), every)); k = -(-len(all) // 8); jobs = [(a, all[i:i + k]) for i in range(0, len(all), k) for a in (args[0], APP)]
+    with ThreadPoolExecutor(os.cpu_count()) as pool: got = list(pool.map(lambda j: run(j[0], page, fps, j[1]), jobs))
+    old, new = ({f: v for g in got[i::2] for f, v in g.items()} for i in (0, 1)); bad = [f for f in all if f in old and f in new and old[f][1] != new[f][1]]; ms = lambda x: sum(int(v[0]) for v in x.values()) / max(1, len(x)) / 1000
+    print(f"{name}: {len(all)} frames, {len(bad)} differ {bad[:30]}; drawing {ms(old):.1f} and {ms(new):.1f} ms a frame", flush=True)

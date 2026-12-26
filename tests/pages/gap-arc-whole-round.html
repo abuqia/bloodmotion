@@ -1,0 +1,13 @@
+<!doctype html><!-- at 0 -->
+<!-- arc and ellipse from 0 to 2 pi against the clock, and from 2 pi to 0 with it, go a whole round -->
+<html><body style="margin:0"><div data-composition-id="main" data-width="640" data-height="360" data-duration="1" style="position:relative;width:640px;height:360px;background:#e8dfc8"><canvas id="c" width="640" height="360"></canvas></div>
+<script>
+const g = document.getElementById('c').getContext('2d'), T = Math.PI * 2;
+g.fillStyle = '#7a4a22'; g.strokeStyle = '#1d4e89'; g.lineWidth = 6;
+g.beginPath(); g.arc(110, 95, 75, 0, T); g.arc(110, 95, 50, 0, T, true); g.fill();
+g.beginPath(); g.rect(220, 20, 190, 150); g.ellipse(315, 95, 80, 55, 0, 0, T, true); g.fill('evenodd');
+g.beginPath(); g.arc(520, 95, 60, T, 0); g.stroke();
+g.beginPath(); g.arc(110, 265, 60, 1, 1 + T, true); g.stroke();
+g.beginPath(); g.arc(315, 265, 60, 0, 2 * T, true); g.stroke();
+g.beginPath(); g.arc(520, 265, 60, 0, 4, true); g.stroke();
+</script></body></html>

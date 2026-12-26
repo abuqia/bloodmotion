@@ -1,0 +1,8 @@
+#!/bin/bash
+# open.sh <film>...: processor time of opening a page, of its first frame, of a jump, and of all frames in one process
+TIMEFORMAT="%U %S %R"
+for n in "$@"; do P=$(awk -v n=$n '$1==n{print $2}' $REF/list.txt); S=$($APP $P --dry --at 0 2>&1 | grep -o '[0-9.]* s, [0-9]* style' | cut -d' ' -f1)
+  all=$(awk -v s=$S 'BEGIN{for(i=0;i<s*30;i++) printf "%s%.6f", i?",":"", i/30}'); part=$(awk -v s=$S 'BEGIN{for(i=0;i<s*30;i++) if (int(i/15)%8==3) printf "%s%.6f", k++?",":"", i/30}')
+  for how in "0" "0,$(awk -v s=$S 'BEGIN{print s-0.1}')" "$part" "$all"; do for k in 1 2; do t=$( { time BLOOD_THREADS=1 $APP $P --dry --played --at $how > /tmp/say 2>&1; } 2>&1 ); done
+    echo "$n $(echo $how | tr ',' '\n' | wc -l) frames: user, sys, wall $t; $(head -1 /tmp/say | cut -d, -f1); pages $(grep -o 'page [0-9]* us' /tmp/say | awk '{s+=$2} END {printf "%.2f s", s/1e6}')"; done; done
+nproc

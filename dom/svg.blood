@@ -1,0 +1,1400 @@
+namespace kilat.dom
+
+/// The size percentages refer to, and the map of the outermost <svg> for strokes that do not scale.
+@derive(Copy)
+pub struct View { pub w: f32, pub h: f32, pub base: kilat.geom.Mat }
+
+/// One stretch of SVG text in a single style, placed.
+pub struct Run {
+    pub style: u32, pub list: Vec<G>, pub faces: u32, pub x: f32, pub y: f32, pub w: f32
+    /// Letters are squeezed by this much, from the start of the run (`textLength`).
+    pub squeeze: f32
+    /// For text on a path: the path element, and the distance of the run's start along it. NONE when straight.
+    pub path: u32
+    /// The element whose style this is.
+    pub node: u32
+    /// Degrees each letter is turned around its own start (`rotate`).
+    pub turn: f32
+    /// Ascent and descent of the font, in whole pixels like Chrome's.
+    pub up: f32, pub down: f32
+}
+
+/// The paints of the shape a marker stands on, with the box and the space they were made for.
+pub struct Lent { pub fill: Ink, pub stroke: Ink, pub color: kilat.gfx.Color, pub b: Area, pub m: kilat.geom.Mat, pub v: View }
+
+// Reading attributes
+
+/// A length attribute. In box units a plain number is a share of `basis`.
+pub fn Doc.coord(d: Doc, n: u32, name: str, other: str, basis: f32, box_units: bool, em: f32) -> f32 {
+    let v = d.attr(n, name).trim()
+    let s = if v == "" { other.clone() } else { v }
+    if s.ends_with("%") { return number(s[0..s.len() - 1].clone()) * basis / 100.0 }
+    let l = len_or(s, Units { em, rem: 16.0 }, Len {})
+    if box_units { l.px * basis } else { l.px }
+}
+pub fn numbers(s: str) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == ',' || b == '\n' || b == '\t' || b == '\r' { i += 1; continue }
+        if read_drawn(s, mut i) is .Some(v) { out.push(v) } else { break }
+        while i < s.len() && s.byte(i) != ' ' && s.byte(i) != ',' && s.byte(i) != '-' && !(s.byte(i) >= '0' && s.byte(i) <= '9') && s.byte(i) != '.' { i += 1 }
+    }
+    out
+}
+/// The element a `url(#id)` or `#id` names, or NONE.
+pub fn Painter.find(mut o: Painter, d: Doc, u: str) -> u32 {
+    let at = std.text.rfind(u, "#") ?? u.len()
+    if at >= u.len() { return NONE }
+    let id = u[at + 1..].trim()
+    if o.ids.len() == 0 {
+        for n in 0..d.nodes.len() {
+            if d.nodes[n].kind != .Element { continue }
+            for a in d.nodes[n].attrs { if a.name == "id" || a.name == "data-kilat-id" { if !o.ids.contains(a.value) && (d.nodes[n].parent != NONE) { o.ids.insert(a.value.clone(), n.to_u32()) } } }
+        }
+    }
+    o.ids.lookup(id) ?? NONE
+}
+priv fn Doc.link(d: Doc, n: u32) -> str { let h = d.attr(n, "href"); if h != "" { h } else { d.attr(n, "xlink:href") } }
+
+/// The map from a viewBox to a viewport, by `preserveAspectRatio`.
+pub fn view_map(d: Doc, n: u32, x: f32, y: f32, w: f32, h: f32) -> (kilat.geom.Mat, f32, f32) {
+    let b = numbers(d.attr(n, "viewbox"))
+    if b.len() < 4 { b = numbers(d.attr(n, "viewBox")) }
+    if b.len() < 4 || b[2] <= 0.0 || b[3] <= 0.0 { return (kilat.geom.Mat.shift(x, y), w, h) }
+    let (sx, sy, dx, dy) = keep_ratio(aspect_attr(d, n), b[2], b[3], w, h)
+    (kilat.geom.Mat { a: sx, d: sy, e: x + dx - b[0] * sx, f: y + dy - b[1] * sy }, b[2], b[3])
+}
+priv fn aspect_attr(d: Doc, n: u32) -> str { let a = d.attr(n, "preserveAspectRatio"); if a != "" { a } else { d.attr(n, "preserveaspectratio") } }
+priv fn keep_ratio(p: str, iw: f32, ih: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let (sx, sy) = (w / iw, h / ih)
+    if p.starts_with("none") { return (sx, sy, 0.0, 0.0) }
+    let k = if p.contains("slice") { most(sx, sy) } else { least(sx, sy) }
+    let fx: f32 = if p.contains("xMin") { 0.0 } else if p.contains("xMax") { 1.0 } else { 0.5 }
+    let fy: f32 = if p.contains("YMin") { 0.0 } else if p.contains("YMax") { 1.0 } else { 0.5 }
+    (k, k, (w - iw * k) * fx, (h - ih * k) * fy)
+}
+
+// Shapes
+
+/// The outline of a shape element in its own space, or none for other elements.
+pub fn shape_path(d: Doc, c: Cascade, n: u32, v: View) -> Option<kilat.geom.Path> {
+    let sid = c.of[n.to_u64()]
+    if sid == NONE { return .None }
+    let st = c.pool[sid.to_u64()]
+    let diag = std.f32.sqrt((v.w * v.w + v.h * v.h) / 2.0)
+    let em = st.inh.size
+    match d.nodes[n.to_u64()].tag {
+        "path" => {
+            if st.d != "" { return .Some(parse_path(st.d)) }
+            .Some(parse_path(d.attr(n, "d")))
+        }
+        "rect" => {
+            let (w, h) = (if st.w.is_auto() { 0.0 } else { st.w.of(v.w) }, if st.h.is_auto() { 0.0 } else { st.h.of(v.h) })
+            if w <= 0.0 || h <= 0.0 { return .Some(kilat.geom.Path.new()) }
+            let rx = if st.rx.is_auto() { -1.0 } else { st.rx.of(v.w) }
+            let ry = if st.ry.is_auto() { -1.0 } else { st.ry.of(v.h) }
+            if rx < 0.0 { rx = ry }
+            if ry < 0.0 { ry = rx }
+            rx = std.f32.clamp(rx, 0.0, w / 2.0)
+            ry = std.f32.clamp(ry, 0.0, h / 2.0)
+            if rx == 0.0 || ry == 0.0 { rx = 0.0; ry = 0.0 }
+            .Some(rrect_path(kilat.gfx.RRect { x: st.x.of(v.w), y: st.y.of(v.h), w, h, tlx: rx, tly: ry, trx: rx, try_: ry, brx: rx, bry: ry, blx: rx, bly: ry }))
+        }
+        "circle" => {
+            let r = st.r.of(diag)
+            if r <= 0.0 { return .Some(kilat.geom.Path.new()) }
+            .Some(ellipse_path(st.cx.of(v.w), st.cy.of(v.h), r, r))
+        }
+        "ellipse" => {
+            let rx = if st.rx.is_auto() { -1.0 } else { st.rx.of(v.w) }
+            let ry = if st.ry.is_auto() { -1.0 } else { st.ry.of(v.h) }
+            if rx < 0.0 { rx = ry }
+            if ry < 0.0 { ry = rx }
+            if rx <= 0.0 || ry <= 0.0 { return .Some(kilat.geom.Path.new()) }
+            .Some(ellipse_path(st.cx.of(v.w), st.cy.of(v.h), rx, ry))
+        }
+        "line" => {
+            let p = kilat.geom.Path.new()
+            p.move_to(d.coord(n, "x1", "0", v.w, false, em), d.coord(n, "y1", "0", v.h, false, em))
+            p.line_to(d.coord(n, "x2", "0", v.w, false, em), d.coord(n, "y2", "0", v.h, false, em))
+            .Some(p)
+        }
+        "polygon" | "polyline" => {
+            let q = numbers(d.attr(n, "points"))
+            let p = kilat.geom.Path.new()
+            let i: u64 = 0
+            while i + 1 < q.len() { if i == 0 { p.move_to(q[0], q[1]) } else { p.line_to(q[i], q[i + 1]) }; i += 2 }
+            if d.nodes[n.to_u64()].tag == "polygon" && q.len() > 1 { p.close() }
+            .Some(p)
+        }
+        _ => .None
+    }
+}
+
+pub fn is_hidden_tag(t: str) -> bool {
+    match t { "defs" | "symbol" | "clipPath" | "clippath" | "mask" | "linearGradient" | "lineargradient" | "radialGradient" | "radialgradient" | "pattern" | "filter" | "marker" | "title" | "desc" | "metadata" | "style" | "script" | "stop" => true, _ => false }
+}
+
+/// Bounds of an element's shapes in its own space, without strokes.
+pub fn Painter.area(mut o: Painter, d: Doc, c: Cascade, n: u32, v: View) -> Area {
+    let a = Area {}
+    let sid = c.of[n.to_u64()]
+    if sid == NONE || !c.pool[sid.to_u64()].shown { return a }
+    if shape_path(d, c, n, v) is .Some(p) { return path_area(p) }
+    let tag = d.nodes[n.to_u64()].tag.clone()
+    let st = c.pool[sid.to_u64()]
+    if tag == "text" {
+        let key = o.text_key(n)
+        if o.runs.contains(key) {
+            for r in (o.runs.lookup(key) ?? []) { let up = r.y - r.up; let down = r.y + r.down; a.add(r.x, up); a.add(r.x + r.w, down) }
+        }
+        return a
+    }
+    if tag == "image" || tag == "foreignObject" {
+        let (x, y) = (st.x.of(v.w), st.y.of(v.h))
+        a.add(x, y)
+        a.add(x + (if st.w.is_auto() { 0.0 } else { st.w.of(v.w) }), y + (if st.h.is_auto() { 0.0 } else { st.h.of(v.h) }))
+        return a
+    }
+    if tag == "use" {
+        let t = o.find(d, d.link(n))
+        if t != NONE && o.depth < 32 { o.depth += 1; let q = o.area(d, c, t, v); o.depth -= 1; a.join(q, kilat.geom.Mat.mul(kilat.geom.Mat.shift(st.x.of(v.w), st.y.of(v.h)), o.inner_map(d, c, t, n, v))) }
+        return a
+    }
+    let k = d.nodes[n.to_u64()].first
+    while k != NONE {
+        if d.nodes[k.to_u64()].kind == .Element && !is_hidden_tag(d.nodes[k.to_u64()].tag) && c.of[k.to_u64()] != NONE {
+            let q = o.area(d, c, k, v)
+            let m = o.local(d, c, k, v)
+            if lower(d.nodes[k.to_u64()].tag) == "svg" { m = kilat.geom.Mat.mul(m, o.inner_map(d, c, k, k, v)) }
+            a.join(q, m)
+        }
+        k = d.nodes[k.to_u64()].next
+    }
+    a
+}
+
+/// How the shapes of an inner `<svg>` or `<symbol>` lie in what is around it. `by` is the `<use>` that may give its size.
+priv fn Painter.inner_map(o: Painter, d: Doc, c: Cascade, t: u32, by: u32, v: View) -> kilat.geom.Mat {
+    let tag = d.nodes[t.to_u64()].tag.clone()
+    if (tag != "symbol" && tag != "svg") || c.of[t.to_u64()] == NONE { return kilat.geom.Mat.id() }
+    let (x, y, w, h) = inner_room(d, t, c.pool[c.of[t.to_u64()].to_u64()], v)
+    if by != t {
+        let size = c.pool[c.of[t.to_u64()].to_u64()].inh.size
+        if d.has(by, "width") { w = d.coord(by, "width", "100%", v.w, false, size) }
+        if d.has(by, "height") { h = d.coord(by, "height", "100%", v.h, false, size) }
+    }
+    view_map(d, t, x, y, w, h).0
+}
+/// The element's own `transform`: the CSS one, or else the attribute.
+pub fn Painter.local(mut o: Painter, d: Doc, c: Cascade, n: u32, v: View) -> kilat.geom.Mat {
+    let st = c.pool[c.of[n.to_u64()].to_u64()]
+    let raw = d.attr(n, "transform")
+    if !has_transform(st) && raw == "" { return kilat.geom.Mat.id() }
+    let own = st.clone()
+    if st.tf.len() == 0 && raw != "" { own.tf = read_transform(svg_turns(raw), Units {}) }
+    let b = Area { l: 0.0, t: 0.0, r: v.w, b: v.h }
+    if st.fill_box { b = o.area(d, c, n, v); if b.empty() { b = Area { l: 0.0, t: 0.0, r: 0.0, b: 0.0 } }
+        // The place a <use> gives its copy is not part of its own box here.
+        else if d.nodes[n.to_u64()].tag == "use" { let (x, y) = (st.x.of(v.w), st.y.of(v.h)); b = Area { l: b.l - x, t: b.t - y, r: b.r - x, b: b.b - y } } }
+    if !st.origin_set { own.origin_x = Len {}; own.origin_y = Len {}; return m4_flat(if st.tf.len() == 0 && raw != "" { own_transform(own, 0.0, 0.0, 0.0, 0.0) } else { own_transform(own, b.l, b.t, b.w(), b.h()) }) }
+    m4_flat(own_transform(own, b.l, b.t, b.w(), b.h()))
+}
+/// SVG's `rotate(a cx cy)` and blank-separated numbers, written the CSS way.
+pub fn svg_turns(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let a = std.text.find_from(s, "(", i) ?? s.len()
+        if a >= s.len() { break }
+        let z = std.text.find_from(s, ")", a) ?? s.len()
+        let head = s[i..a].clone().replace(",", " ")
+        let name = head.trim().clone()
+        let v = numbers(s[a + 1..z].clone())
+        i = z + 1
+        let x = if v.len() > 0 { v[0] } else { 0.0 }
+        let y = if v.len() > 1 { v[1] } else { 0.0 }
+        match name {
+            "rotate" => if v.len() > 2 { out.push("translate(${v[1]}px,${v[2]}px) rotate(${x}deg) translate(${-v[1]}px,${-v[2]}px) ") } else { out.push("rotate(${x}deg) ") }
+            "translate" => out.push("translate(${x}px,${y}px) ")
+            "scale" => out.push(if v.len() > 1 { "scale($x,$y) " } else { "scale($x) " })
+            "skewX" => out.push("skewX(${x}deg) ")
+            "skewY" => out.push("skewY(${x}deg) ")
+            "matrix" => if v.len() >= 6 { out.push("matrix(${v[0]},${v[1]},${v[2]},${v[3]},${v[4]},${v[5]}) ") }
+            _ => {}
+        }
+    }
+    out
+}
+
+// Painting
+
+fn lin_of(m: kilat.geom.Mat) -> [f64; 4] { [m.a.to_f64(), m.b.to_f64(), m.c.to_f64(), m.d.to_f64()] }
+/// Paints an <svg> element whose content box is `r` on whole pixels. The drawing starts at its corner and keeps the size `(rw, rh)` the box has between them.
+pub fn Painter.svg_root(mut o: Painter, d: Doc, c: Cascade, l: Layout, f: Fonts, n: u32, st: Style, r: kilat.gfx.RRect, rw: f32, rh: f32, mat: kilat.geom.Mat) {
+    if st.clip_x || st.clip_y { o.ops.push(.ClipBox { rect: r, mat }); o.note_last(.Real { direct: false }) }
+    let (vm, w, h) = view_map(d, n, r.x, r.y, rw, rh)
+    let z = st.inh.zoom
+    // Without a view box the drawing itself grows by the `zoom`.
+    if z != 1.0 && vm.a == 1.0 && vm.d == 1.0 && !d.has(n, "viewBox") { vm = kilat.geom.Mat { a: z, d: z, ..vm }; w /= z; h /= z }
+    let v = View { w, h, base: mat }
+    let m = kilat.geom.Mat.mul(mat, vm)
+    let came = if vm == kilat.geom.Mat.id() { o.notes.room } else { o.enter(m, lin_of(vm), false, false) }
+    o.svg_kids(d, c, l, f, n, m, v)
+    o.back_to(came)
+    if st.clip_x || st.clip_y { o.pop() }
+}
+pub fn Painter.svg_kids(mut o: Painter, d: Doc, c: Cascade, l: Layout, f: Fonts, n: u32, m: kilat.geom.Mat, v: View) {
+    let k = d.nodes[n.to_u64()].first
+    while k != NONE {
+        if d.nodes[k.to_u64()].kind == .Element { o.svg_node(d, c, l, f, k, m, v) }
+        k = d.nodes[k.to_u64()].next
+    }
+}
+
+/// The style an element is drawn with here.
+pub fn Painter.sid(o: Painter, c: Cascade, n: u32) -> u32 {
+    if o.chain != "" { if c.uses.get_view(o.chain) is .Some(m) { if m.lookup(n) is .Some(k) { return k } } }
+    c.of[n.to_u64()]
+}
+pub fn Painter.svg_node(mut o: Painter, d: Doc, c: Cascade, l: Layout, f: Fonts, n: u32, up: kilat.geom.Mat, v: View) {
+    let sid = o.sid(c, n)
+    if sid == NONE { return }
+    let st = c.pool[sid.to_u64()]
+    let tag = d.nodes[n.to_u64()].tag.clone()
+    if !st.shown || st.inh.off || is_hidden_tag(tag) || (st.opacity <= 0.0 && o.notes.quiet > 0) { return }
+    if !st.inh.visible && st.filter.len() == 0 && (d.nodes[n.to_u64()].first == NONE || tag == "image" || tag == "text") { return }
+    let own = o.local(d, c, n, v)
+    let m = kilat.geom.Mat.mul(up, own)
+    if std.f32.abs(m.det()) < 1e-12 { if st.lively { o.trace_of(up) }; return }
+    let came = o.notes.room
+    if own != kilat.geom.Mat.id() || st.will_move || st.lively { let _ = o.enter(m, if has_transform(st) { own_lin(st) } else { read_lin(d.attr(n, "transform"), true) }, st.will_move || st.lively || (has_transform(st) && st.solid), st.will_move) }
+    if o.notes.room != came && (st.lively || has_transform(st) || d.attr(n, "transform") != "") { o.loosen() }
+    if o.notes.room != came && st.lively { o.roam() }
+    let simple = st.filter.len() == 0 && st.blend == .Over && st.mask.images.len() == 0 && st.clip == .None
+    // One paint needs no layer of its own to be see-through.
+    let marked = st.inh.marks.len() > 0 && (tag == "path" || tag == "line" || tag == "polyline" || tag == "polygon")
+    let inks = (if st.inh.fill == .None { 0u32 } else { 1 }) + (if st.inh.stroke == .None { 0u32 } else { 1 }) + (if marked { 2u32 } else { 0 })
+    let shape = shape_path(d, c, n, v)
+    let fade = if simple && inks <= 1 && st.opacity > 0.0 && !st.will_fade && shape is .Some(_) { st.opacity } else { 1.0 }
+    let ups: u64 = 0
+    if st.clip != .None {
+        let b = if st.clip is .Url(_) { Area { l: 0.0, t: 0.0, r: 0.0, b: 0.0 } } else { o.area(d, c, n, v) }
+        if st.clip is .Url(u) { let more = o.clip_path_of(d, c, n, u, m, v, 0); if more > 0 { o.note_last(.Real { direct: false }) }; ups += more }
+        else if o.clip_shape(d, c, st.clip, b.l, b.t, b.w(), b.h(), m) { o.note_last(.Real { direct: false }); ups += 1 }
+    }
+    let mask: str = ""
+    if st.mask.images.len() > 0 { if st.mask.images[0] is .Url(u) { if o.leads(d, u, "mask") { mask = u.clone() } } }
+    let cut = if st.clip is .Url(u) { o.cuts_apart(d, c, u) } else { false }
+    if (st.opacity < 1.0 && fade == 1.0) || st.filter.len() > 0 || st.blend != .Over || mask != "" || cut || st.isolate || st.will_fade || o.stirred.contains(n) {
+        let b = if st.filter.len() > 0 { o.area(d, c, n, v) } else { Area {} }
+        o.filter_mat = m
+        let filter = if st.filter.len() > 0 { o.effects(d, c, l, f, st.filter, st.inh.color, b.l, b.t, b.w(), b.h()) } else { [] }
+        ups += o.group(kilat.gfx.Layer { opacity: st.opacity, blend: st.blend, filter, mat: m }, st.filter.len() > 0, mask != "" || cut, st.will_fade || st.will_move || (has_transform(st) && st.solid))
+        for x in st.filter { if x is .Url(_) { o.note_last(.Films); break } }
+    }
+    if fade < 1.0 { o.note(.Cut) }
+    if shape is .Some(p) {
+        if st.inh.seen() {
+            if marked && st.inh.marks_at < 2 {
+                // Markers under a stroke or a fill: each paint goes on its own.
+                let (fill, line) = (st.clone(), st.clone())
+                fill.inh.stroke = .None
+                line.inh.fill = .None
+                if st.inh.marks_at == 0 { o.markers(d, c, l, f, n, st, p, m, v) }
+                o.shape(d, c, l, f, n, if st.inh.stroke_first { line } else { fill }, p, m, v, fade)
+                if st.inh.marks_at == 1 { o.markers(d, c, l, f, n, st, p, m, v) }
+                o.shape(d, c, l, f, n, if st.inh.stroke_first { fill } else { line }, p, m, v, fade)
+            } else {
+                o.shape(d, c, l, f, n, st, p, m, v, fade)
+                if marked { o.markers(d, c, l, f, n, st, p, m, v) }
+            }
+        }
+    }
+    else {
+        match tag {
+            "g" | "a" => o.svg_kids(d, c, l, f, n, m, v)
+            "switch" => {
+                // The first child without conditions. Chrome knows no language when it renders without a window.
+                let k = d.nodes[n.to_u64()].first
+                while k != NONE && (d.nodes[k.to_u64()].kind != .Element || d.has(k, "systemLanguage") || d.has(k, "requiredExtensions")) { k = d.nodes[k.to_u64()].next }
+                if k != NONE { o.svg_node(d, c, l, f, k, m, v) }
+            }
+            "svg" => {
+                let (x, y, w, h) = inner_room(d, n, st, v)
+                let clips = st.clip_x || st.clip_y
+                let (vm, vw, vh) = view_map(d, n, x, y, w, h)
+                let inside = kilat.geom.Mat.mul(m, vm)
+                // Chrome keeps the clip in the space of what it cuts.
+                if vm != kilat.geom.Mat.id() { let _ = o.enter(inside, lin_of(vm), false, false) }
+                if clips { o.ops.push(.ClipBox { rect: kilat.gfx.RRect { x, y, w, h }, mat: m }); o.note_last(.Real { direct: false }) }
+                o.svg_kids(d, c, l, f, n, inside, View { w: vw, h: vh, ..v })
+                if clips { o.pop() }
+            }
+            "foreignObject" => o.foreign(d, c, l, f, n, st, m, v)
+            "use" => o.use_node(d, c, l, f, n, st, m, v)
+            "image" => if st.inh.seen() { o.image_node(f, d, st, n, m, v) }
+            "text" => o.text_node(d, c, l, f, n, m, v)
+            _ => {}
+        }
+    }
+    // The mask cuts what comes out of the filter.
+    if (mask != "" || cut) && st.filter.len() > 0 { o.pop(); ups -= 1 }
+    if cut {
+        if st.clip is .Url(u) {
+            o.ops.push(.Push(kilat.gfx.Layer { blend: .DstIn, mat: m }))
+            o.note_last(.Real { direct: false })
+            o.clip_inks(d, c, n, u, m, v)
+            o.pop()
+        }
+    }
+    if mask != "" {
+        let b = o.area(d, c, n, v)
+        let how = o.find(d, mask)
+        let by_alpha = how != NONE && c.of[how.to_u64()] != NONE && c.pool[c.of[how.to_u64()].to_u64()].mask_alpha
+        o.ops.push(.Push(kilat.gfx.Layer { blend: .DstIn, luma: !by_alpha, mat: m }))
+        o.note_last(.Real { direct: false })
+        o.mask_url(d, c, l, f, mask, b.l, b.t, b.w(), b.h(), m, v)
+        o.pop()
+    }
+    for k in 0..ups { o.pop() }
+    if fade < 1.0 { o.note(.Cut) }
+    o.back_to(came)
+}
+
+/// The place and size of an <svg> inside another one. Only its attributes count there, not its CSS.
+pub fn inner_room(d: Doc, n: u32, st: Style, v: View) -> (f32, f32, f32, f32) {
+    let em = st.inh.size
+    (d.coord(n, "x", "0", v.w, false, em), d.coord(n, "y", "0", v.h, false, em), d.coord(n, "width", "100%", v.w, false, em), d.coord(n, "height", "100%", v.h, false, em))
+}
+/// Whether a link leads to an element of this kind. Links that do not are ignored.
+priv fn Painter.leads(mut o: Painter, d: Doc, u: str, kind: str) -> bool {
+    let t = o.find(d, u)
+    t != NONE && d.nodes[t.to_u64()].svg && lower(d.nodes[t.to_u64()].tag) == kind
+}
+
+/// Page content inside a drawing.
+priv fn Painter.foreign(mut o: Painter, d: Doc, c: Cascade, l: Layout, f: Fonts, n: u32, st: Style, m: kilat.geom.Mat, v: View) {
+    let b = if n.to_u64() < l.of.len() { l.of[n.to_u64()] } else { NONE }
+    if b == NONE { return }
+    let bx = l.boxes[b.to_u64()]
+    let (x, y) = (st.x.of(v.w), st.y.of(v.h))
+    let clips = st.clip_x || st.clip_y
+    if clips { o.ops.push(.ClipBox { rect: kilat.gfx.RRect { x, y, w: bx.w, h: bx.h }, mat: m }); o.note_last(.Real { direct: false }) }
+    o.context(d, c, l, f, b, x, y, Space { m: m4_lift(m), deep: false }, true)
+    if clips { o.pop() }
+}
+
+priv fn Painter.use_node(mut o: Painter, d: Doc, c: Cascade, l: Layout, f: Fonts, n: u32, st: Style, m: kilat.geom.Mat, v: View) {
+    let t = o.find(d, d.link(n))
+    if t == NONE || o.depth > 32 { return }
+    o.depth += 1
+    let above = o.chain.clone()
+    let here = "$above$n/"
+    o.chain = if c.uses.contains(here) { here } else { "" }
+    let q = kilat.geom.Mat.mul(m, kilat.geom.Mat.shift(st.x.of(v.w), st.y.of(v.h)))
+    let tag = d.nodes[t.to_u64()].tag.clone()
+    if (tag == "symbol" || tag == "svg") && c.of[t.to_u64()] != NONE {
+        let own = c.pool[o.sid(c, t).to_u64()]
+        // A size on the <use> goes before the one of what it shows.
+        let (x, y, w, h) = inner_room(d, t, own, v)
+        if d.has(n, "width") { w = d.coord(n, "width", "100%", v.w, false, st.inh.size) }
+        if d.has(n, "height") { h = d.coord(n, "height", "100%", v.h, false, st.inh.size) }
+        let clips = own.clip_x || own.clip_y
+        let (vm, vw, vh) = view_map(d, t, x, y, w, h)
+        let inside = kilat.geom.Mat.mul(q, vm)
+        let came = if inside == m { o.notes.room } else { o.enter(inside, lin_of(vm), false, false) }
+        if clips { o.ops.push(.ClipBox { rect: kilat.gfx.RRect { x, y, w, h }, mat: q }); o.note_last(.Real { direct: false }) }
+        o.svg_kids(d, c, l, f, t, inside, View { w: vw, h: vh, ..v })
+        if clips { o.pop() }
+        o.back_to(came)
+    } else {
+        let came = if q == m { o.notes.room } else { o.enter(q, lin_of(kilat.geom.Mat {}), false, false) }
+        o.svg_node(d, c, l, f, t, q, v)
+        o.back_to(came)
+    }
+    o.chain = above
+    o.depth -= 1
+}
+
+priv fn Painter.image_node(mut o: Painter, f: Fonts, d: Doc, st: Style, n: u32, m: kilat.geom.Mat, v: View) {
+    let .Some(p) = o.images.by_url.lookup(d.link(n)) else { return }
+    if p.id == NONE || !st.inh.seen() { return }
+    let (x, y) = (st.x.of(v.w), st.y.of(v.h))
+    let (w, h) = (if st.w.is_auto() { p.w } else { st.w.of(v.w) }, if st.h.is_auto() { p.h } else { st.h.of(v.h) })
+    if w <= 0.0 || h <= 0.0 { return }
+    let (sx, sy, dx, dy) = keep_ratio(aspect_attr(d, n), p.w, p.h, w, h)
+    let _ = o.one_picture(f, p.id, m, kilat.gfx.RRect { x, y, w, h }, x + dx, y + dy, p.w * sx, p.h * sy, p.w, p.h, dx <= 0.001 && dy <= 0.001, st.inh.pixelated)
+}
+
+/// Fills and strokes one shape.
+pub fn Painter.shape(mut o: Painter, d: Doc, c: Cascade, l: Layout, f: Fonts, n: u32, st: Style, p: kilat.geom.Path, m: kilat.geom.Mat, v: View, fade: f32) {
+    if p.verbs.len() == 0 { return }
+    let t = st.inh
+    // It catches the pointer even without a paint, and so it counts for its layer.
+    let clear = match t.fill { .None => true, .Color(k) => k.a * t.fill_opacity <= 0.0, _ => t.fill_opacity <= 0.0 }
+    if clear && o.notes.quiet == 0 { let h = path_area(p); o.note(.Hit { rect: kilat.gfx.RRect { x: h.l, y: h.t, w: h.w(), h: h.h() }, mat: m }) }
+    let b = if t.fill is .Url(_, _) || t.stroke is .Url(_, _) { path_area(p) } else { Area {} }
+    if t.stroke_first { o.shape_line(d, c, l, f, n, st, p, m, v, fade, b) }
+    if o.ink(d, c, l, f, t.fill, t.color, t.fill_opacity * fade, b, m, v) is .Some(paint) { o.ops.push(.Fill { path: p.clone(), even_odd: t.fill_odd, mat: m, paint, blend: .Over }) }
+    if !t.stroke_first { o.shape_line(d, c, l, f, n, st, p, m, v, fade, b) }
+}
+priv fn Painter.shape_line(mut o: Painter, d: Doc, c: Cascade, l: Layout, f: Fonts, n: u32, st: Style, p: kilat.geom.Path, m: kilat.geom.Mat, v: View, fade: f32, b: Area) {
+    let t = st.inh
+    let diag = std.f32.sqrt((v.w * v.w + v.h * v.h) / 2.0)
+    let width = t.stroke_width.of(diag)
+    if width <= 0.0 || t.stroke == .None { return }
+    // Chrome takes the worst case for the corners of a path, whatever its corners are.
+    let far = width / 2.0
+    let tag = d.nodes[n.to_u64()].tag
+    // A path of a single straight piece has no corners.
+    if (tag == "path" || tag == "polygon" || tag == "polyline") && p.pts.len() != 4 {
+        if t.join == .Miter { far *= if t.miter < 1.4142135 && t.cap == .Square { 1.4142135 } else { most(t.miter, 1.0) } } else if t.cap == .Square { far *= 1.4142135 }
+    } else if (p.pts.len() == 4 || tag == "line") && t.cap == .Square { far *= 1.4142135 }
+    let .Some(paint) = o.ink(d, c, l, f, t.stroke, t.color, t.stroke_opacity * fade, b, m, v) else { return }
+    let k: f32 = 1.0
+    let told = d.attr(n, "pathLength")
+    if told == "" { told = d.attr(n, "pathlength") }
+    if told != "" && t.dash.len() > 0 { let want = number(told); if want > 0.0 { k = measure(p).total() / want } }
+    let line = pen(t, width, diag, k)
+    if !st.fixed_stroke { o.note(.Reach { pad: far }) }
+    if st.fixed_stroke {
+        if v.base.invert() is .Some(back) {
+            let rel = kilat.geom.Mat.mul(back, m)
+            o.ops.push(.Line { path: map_path(p, rel), stroke: line, mat: v.base, paint: move_paint(paint, rel), blend: .Over })
+            return
+        }
+    }
+    o.ops.push(.Line { path: p.clone(), stroke: line, mat: m, paint, blend: .Over })
+}
+fn pen(t: Inh, width: f32, diag: f32, k: f32) -> kilat.gfx.Stroke {
+    let dash: Vec<f32> = []
+    let sum: f32 = 0.0
+    for x in t.dash { let q = x.of(diag) * k; if q < 0.0 { dash = []; sum = 0.0; break }; dash.push(q); sum += q }
+    if sum <= 0.0 { dash = [] }
+    if dash.len() % 2 == 1 { for x in dash.clone() { dash.push(x) } }
+    kilat.gfx.Stroke { width, cap: t.cap, join: t.join, miter: t.miter, dash, dash_offset: t.dash_offset.of(diag) * k }
+}
+pub fn move_paint(p: kilat.gfx.Paint, m: kilat.geom.Mat) -> kilat.gfx.Paint {
+    match p {
+        .Solid(q) => .Solid(q)
+        .Linear { x0, y0, x1, y1, stops, spread, premul, mat } => .Linear { x0, y0, x1, y1, stops: stops.clone(), spread, premul, mat: kilat.geom.Mat.mul(m, mat) }
+        .Radial { fx, fy, fr, cx, cy, r, stops, spread, premul, mat } => .Radial { fx, fy, fr, cx, cy, r, stops: stops.clone(), spread, premul, mat: kilat.geom.Mat.mul(m, mat) }
+        .Conic { cx, cy, from, stops, spread, premul, mat } => .Conic { cx, cy, from, stops: stops.clone(), spread, premul, mat: kilat.geom.Mat.mul(m, mat) }
+        .Pattern { image, repeat_x, repeat_y, smooth, alpha, mat, drawn } => .Pattern { image, repeat_x, repeat_y, smooth, alpha, mat: kilat.geom.Mat.mul(m, mat), drawn }
+    }
+}
+
+/// The corners of a path that carry markers: place and direction in degrees.
+priv fn marker_spots(p: kilat.geom.Path, inner: Vec<u64>) -> Vec<(f32, f32, f32)> {
+    let out: Vec<(f32, f32, f32)> = []
+    // A move alone draws nothing, and neither do its markers.
+    if p.verbs.len() < 2 { return out }
+    // Inside an arc, whose first piece already told where it goes.
+    let within = false
+    let (x, y, sx, sy) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let came: (f32, f32) = (0.0, 0.0)
+    let at: u64 = 0
+    let last: u8 = 255
+    // Where the open part began, whose direction changes once more when it closes.
+    let begun: u64 = 0
+    let first: (f32, f32) = (0.0, 0.0)
+    for i in 0..p.verbs.len() + 1 {
+        let k = if i < p.verbs.len() { p.verbs[i] } else { 255 }
+        let n: u64 = match k { kilat.geom.MOVE | kilat.geom.LINE => 2, kilat.geom.QUAD | kilat.geom.CONIC => 4, kilat.geom.CUBIC => 6, _ => 0 }
+        let (ex, ey) = if n > 0 { (p.pts[at + n - 2], p.pts[at + n - 1]) } else { (sx, sy) }
+        let (a, z) = ((ex - x, ey - y), (ex - x, ey - y))
+        if n > 2 {
+            a = (p.pts[at] - x, p.pts[at + 1] - y)
+            z = (ex - p.pts[at + n - 4], ey - p.pts[at + n - 3])
+            // A handle on its own end point gives no direction.
+            if n == 6 {
+                if a == (0.0, 0.0) { a = (p.pts[at + 2] - x, p.pts[at + 3] - y) }
+                if z == (0.0, 0.0) { z = (ex - p.pts[at], ey - p.pts[at + 1]) }
+            }
+            if a == (0.0, 0.0) { a = (ex - x, ey - y) }
+            if z == (0.0, 0.0) { z = (ex - x, ey - y) }
+        }
+        at += n
+        let hidden = inner.contains(i)
+        if hidden && k == kilat.geom.MOVE { x = ex; y = ey; sx = ex; sy = ey; continue }
+        if out.len() > 0 && !within {
+            let j = out.len() - 1
+            let turn = if last == kilat.geom.MOVE { angle(a) } else if k == 255 || k == kilat.geom.MOVE { if last == kilat.geom.CLOSE { half(came, first) } else { angle(came) } } else { half(came, a) }
+            out[j].2 = turn
+            if last == kilat.geom.MOVE { first = a }
+        }
+        if k == 255 { break }
+        if k == kilat.geom.MOVE { sx = ex; sy = ey; begun = out.len() }
+        if k == kilat.geom.CLOSE { out[begun].2 = half(z, first) }
+        came = z
+        x = ex
+        y = ey
+        last = k
+        within = hidden
+        if !hidden { out.push((x, y, 0.0)) }
+    }
+    out
+}
+priv fn angle(v: (f32, f32)) -> f32 { std.f32.atan2(v.1, v.0) * 57.29578 }
+/// The direction between two, on the side of the smaller turn.
+priv fn half(a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (p, q) = (angle(a), angle(b))
+    if std.f32.abs(p - q) > 180.0 { p += 360.0 }
+    (p + q) / 2.0
+}
+
+/// The markers on the corners of a shape.
+priv fn Painter.markers(mut o: Painter, d: Doc, c: Cascade, l: Layout, f: Fonts, n: u32, st: Style, p: kilat.geom.Path, m: kilat.geom.Mat, v: View) {
+    if o.depth > 16 { return }
+    let t = st.inh
+    let inner: Vec<u64> = []
+    if d.nodes[n.to_u64()].tag == "path" { let _ = read_path(if st.d != "" { st.d } else { d.attr(n, "d") }, mut inner) }
+    let spots = marker_spots(p, inner)
+    let thick = t.stroke_width.of(std.f32.sqrt((v.w * v.w + v.h * v.h) / 2.0))
+    let had = std.mem.replace(mut o.lent, .None)
+    for i in 0..spots.len() {
+        for k in 0..3u64 {
+            if t.marks[k] == "" || (k == 0 && i != 0) || (k == 2 && i + 1 != spots.len()) || (k == 1 && (i == 0 || i + 1 == spots.len())) { continue }
+            let g = o.find(d, t.marks[k])
+            if g == NONE || lower(d.nodes[g.to_u64()].tag) != "marker" || c.of[g.to_u64()] == NONE { continue }
+            let gs = c.pool[c.of[g.to_u64()].to_u64()]
+            let em = gs.inh.size
+            let (w, h) = (d.coord(g, "markerWidth", "3", v.w, false, em), d.coord(g, "markerHeight", "3", v.h, false, em))
+            if w <= 0.0 || h <= 0.0 { continue }
+            let (vm, vw, vh) = view_map(d, g, 0.0, 0.0, w, h)
+            let (rx, ry) = (d.coord(g, "refX", "0", vw, false, em), d.coord(g, "refY", "0", vh, false, em))
+            let turn = d.attr(g, "orient").trim()
+            let deg = if turn == "auto" { spots[i].2 } else if turn == "auto-start-reverse" { spots[i].2 + (if i == 0 && k == 0 { 180.0 } else { 0.0 }) } else { read_angle(turn) }
+            let (sn, cs) = (std.f32.sin(deg * 0.017453292), std.f32.cos(deg * 0.017453292))
+            let grow = if d.attr(g, "markerUnits") == "userSpaceOnUse" { 1.0 } else { thick }
+            if grow <= 0.0 { continue }
+            let own = kilat.geom.Mat.mul(kilat.geom.Mat { a: cs * grow, b: sn * grow, c: -sn * grow, d: cs * grow, e: spots[i].0, f: spots[i].1 }, kilat.geom.Mat.shift(-(vm.a * rx + vm.e), -(vm.d * ry + vm.f)))
+            let here = kilat.geom.Mat.mul(m, own)
+            let inside = kilat.geom.Mat.mul(here, vm)
+            o.lent = .Some(Lent { fill: t.fill.clone(), stroke: t.stroke.clone(), color: t.color, b: path_area(p), m, v })
+            o.depth += 1
+            if gs.clip_x || gs.clip_y { o.ops.push(.ClipBox { rect: kilat.gfx.RRect { x: 0.0, y: 0.0, w, h }, mat: here }); o.note_last(.Real { direct: false }) }
+            let came = o.enter(inside, lin_of(kilat.geom.Mat.mul(own, vm)), false, false)
+            o.svg_kids(d, c, l, f, g, inside, View { w: vw, h: vh, ..v })
+            o.back_to(came)
+            if gs.clip_x || gs.clip_y { o.pop() }
+            o.depth -= 1
+        }
+    }
+    o.lent = had
+}
+/// An angle with a unit, or a plain number of degrees.
+priv fn read_angle(s: str) -> f32 {
+    let v = numbers(s)
+    if v.len() == 0 { return 0.0 }
+    if s.ends_with("grad") { v[0] * 0.9 } else if s.ends_with("rad") { v[0] * 57.29578 } else if s.ends_with("turn") { v[0] * 360.0 } else { v[0] }
+}
+
+/// Turns `fill` or `stroke` into a paint. None paints nothing.
+pub fn Painter.ink(mut o: Painter, d: Doc, c: Cascade, l: Layout, f: Fonts, ink: Ink, now: kilat.gfx.Color, alpha: f32, b: Area, m: kilat.geom.Mat, v: View) -> Option<kilat.gfx.Paint> {
+    if alpha <= 0.0 { return .None }
+    match ink {
+        .None => .None
+        .Context { stroke } => {
+            let .Some(q) = o.lent.clone() else { return .None }
+            o.lent = .None
+            let r = o.ink(d, c, l, f, if stroke { q.stroke.clone() } else { q.fill.clone() }, q.color, alpha, q.b, q.m, q.v)
+            o.lent = .Some(q.clone())
+            let .Some(paint) = r else { return .None }
+            let .Some(back) = m.invert() else { return .None }
+            .Some(move_paint(paint, kilat.geom.Mat.mul(back, q.m)))
+        }
+        .Color(q) => { let s = solid(q, now); if s.a <= 0.0 { .None } else { .Some(.Solid(rgba(s.r, s.g, s.b, s.a * alpha))) } }
+        .Url(u, other) => {
+            let t = o.find(d, u)
+            // A link to nothing takes the colour after it.
+            match if t == NONE { "" } else { d.nodes[t.to_u64()].tag.clone() } {
+                "linearGradient" | "radialGradient" | "lineargradient" | "radialgradient" => o.gradient(d, c, t, alpha, b, v)
+                "pattern" => o.pattern(d, c, l, f, t, alpha, b, m, v)
+                _ => { let .Some(q) = other else { return .None }; let s = solid(q, now); if s.a <= 0.0 { .None } else { .Some(.Solid(rgba(s.r, s.g, s.b, s.a * alpha))) } }
+            }
+        }
+    }
+}
+
+/// An attribute of a gradient or pattern, or of the ones it links to.
+priv fn Painter.passed(mut o: Painter, d: Doc, n: u32, name: str) -> str {
+    let at = n
+    for k in 0..16u64 {
+        if d.has(at, name) { return d.attr(at, name) }
+        let l = d.link(at)
+        if l == "" { return "" }
+        at = o.find(d, l)
+        if at == NONE { return "" }
+    }
+    ""
+}
+priv fn share(s: str, other: str, basis: f32, box_units: bool) -> f32 {
+    let q = if s == "" { other.clone() } else { s.clone() }
+    if q.ends_with("%") { return number(q[0..q.len() - 1].clone()) / 100.0 * (if box_units { 1.0 } else { basis }) }
+    len_or(q, Units {}, Len {}).px
+}
+
+priv fn Painter.gradient(mut o: Painter, d: Doc, c: Cascade, n: u32, alpha: f32, b: Area, v: View) -> Option<kilat.gfx.Paint> {
+    // Stops come from the first gradient in the chain that has any.
+    let from = n
+    let stops: Vec<kilat.gfx.Stop> = []
+    for hop in 0..16u64 {
+        let k = d.nodes[from.to_u64()].first
+        let top: f32 = 0.0
+        while k != NONE {
+            if d.nodes[k.to_u64()].tag == "stop" && c.of[k.to_u64()] != NONE {
+                let st = c.pool[c.of[k.to_u64()].to_u64()]
+                let raw = d.attr(k, "offset").trim()
+                let at = if raw.ends_with("%") { number(raw[0..raw.len() - 1].clone()) / 100.0 } else { number(raw) }
+                top = most(top, std.f32.clamp(at, 0.0, 1.0))
+                let q = solid(st.stop_c, st.inh.color)
+                stops.push(kilat.gfx.Stop { at: top, color: rgba(q.r, q.g, q.b, q.a * st.stop_a * alpha) })
+            }
+            k = d.nodes[k.to_u64()].next
+        }
+        if stops.len() > 0 { break }
+        let l = d.link(from)
+        if l == "" { break }
+        from = o.find(d, l)
+        if from == NONE { break }
+    }
+    if stops.len() == 0 { return .None }
+    if stops.len() == 1 { return .Some(.Solid(stops[0].color)) }
+    let box_units = o.passed(d, n, "gradientUnits") != "userSpaceOnUse"
+    let mat = kilat.geom.Mat.id()
+    if box_units {
+        if b.empty() || b.w() <= 0.0 || b.h() <= 0.0 { return .None }
+        mat = kilat.geom.Mat { a: b.w(), d: b.h(), e: b.l, f: b.t }
+    }
+    let tf = o.passed(d, n, "gradientTransform")
+    if tf != "" { mat = kilat.geom.Mat.mul(mat, attr_mat(tf)) }
+    let spread: kilat.gfx.Spread = match o.passed(d, n, "spreadMethod") { "repeat" => .Repeat, "reflect" => .Reflect, _ => .Pad }
+    let diag = std.f32.sqrt((v.w * v.w + v.h * v.h) / 2.0)
+    let tag = lower(d.nodes[n.to_u64()].tag)
+    if tag == "lineargradient" {
+        let x0 = share(o.passed(d, n, "x1"), "0%", v.w, box_units)
+        let y0 = share(o.passed(d, n, "y1"), "0%", v.h, box_units)
+        let x1 = share(o.passed(d, n, "x2"), "100%", v.w, box_units)
+        let y1 = share(o.passed(d, n, "y2"), "0%", v.h, box_units)
+        if x0 == x1 && y0 == y1 { return .Some(.Solid(stops[stops.len() - 1].color)) }
+        return .Some(.Linear { x0, y0, x1, y1, stops, spread, premul: false, mat })
+    }
+    let cx = share(o.passed(d, n, "cx"), "50%", v.w, box_units)
+    let cy = share(o.passed(d, n, "cy"), "50%", v.h, box_units)
+    let r = share(o.passed(d, n, "r"), "50%", diag, box_units)
+    if r <= 0.0 { return .Some(.Solid(stops[stops.len() - 1].color)) }
+    let (sx, sy) = (o.passed(d, n, "fx"), o.passed(d, n, "fy"))
+    let fx = if sx == "" { cx } else { share(sx, "50%", v.w, box_units) }
+    let fy = if sy == "" { cy } else { share(sy, "50%", v.h, box_units) }
+    let fr = share(o.passed(d, n, "fr"), "0%", diag, box_units)
+    .Some(.Radial { fx, fy, fr, cx, cy, r, stops, spread, premul: false, mat })
+}
+pub fn attr_mat(s: str) -> kilat.geom.Mat { m4_flat(own_transform(Style { tf: read_transform(svg_turns(s), Units {}), origin_x: Len {}, origin_y: Len {} }, 0.0, 0.0, 0.0, 0.0)) }
+
+/// Draws one tile of a pattern into a picture. The picture is drawn again only when its content changes.
+priv fn Painter.pattern(mut o: Painter, d: Doc, c: Cascade, l: Layout, f: Fonts, n: u32, alpha: f32, b: Area, m: kilat.geom.Mat, v: View) -> Option<kilat.gfx.Paint> {
+    if o.depth > 16 { return .None }
+    let box_units = o.passed(d, n, "patternUnits") != "userSpaceOnUse"
+    let kid_box = o.passed(d, n, "patternContentUnits") == "objectBoundingBox"
+    let (bw, bh) = (b.w(), b.h())
+    let x = share(o.passed(d, n, "x"), "0", v.w, box_units)
+    let y = share(o.passed(d, n, "y"), "0", v.h, box_units)
+    // The content starts at the corner of the tile, wherever that is.
+    let w = share(o.passed(d, n, "width"), "0", v.w, box_units)
+    let h = share(o.passed(d, n, "height"), "0", v.h, box_units)
+    if box_units { x = b.l + x * bw; y = b.t + y * bh; w *= bw; h *= bh }
+    if w <= 0.0 || h <= 0.0 { return .None }
+    let turn = kilat.geom.Mat.id()
+    let tf = o.passed(d, n, "patternTransform")
+    if tf != "" { turn = attr_mat(tf) }
+    let full = kilat.geom.Mat.mul(m, turn)
+    let (kx, ky) = (std.f32.hypot(full.a, full.b), std.f32.hypot(full.c, full.d))
+    let iw = std.f32.clamp(std.f32.ceil(w * kx - 0.01), 1.0, 4096.0)
+    let ih = std.f32.clamp(std.f32.ceil(h * ky - 0.01), 1.0, 4096.0)
+    let small = kilat.geom.Mat.scale(iw / w, ih / h)
+    let inner = small
+    let view = v
+    let from = n
+    for hop in 0..16u64 { if d.nodes[from.to_u64()].first != NONE { break }; let l = d.link(from); if l == "" { break }; let q = o.find(d, l); if q == NONE { break }; from = q }
+    if d.attr(n, "viewBox") != "" || d.attr(n, "viewbox") != "" { let (vm, vw, vh) = view_map(d, n, 0.0, 0.0, w, h); inner = kilat.geom.Mat.mul(small, vm); view.w = vw; view.h = vh }
+    else if kid_box { inner = kilat.geom.Mat.mul(small, kilat.geom.Mat { a: bw, d: bh }) }
+    let hold = std.mem.replace(mut o.ops, [])
+    o.notes.quiet += 1
+    o.depth += 1
+    o.svg_kids(d, c, l, f, from, inner, View { base: small, ..view })
+    o.depth -= 1
+    let ops = std.mem.replace(mut o.ops, move hold)
+    o.notes.quiet -= 1
+    let id = o.fresh_tile("p$n $iw $ih", move ops, iw.to_u32(), ih.to_u32())
+    .Some(.Pattern { image: id, repeat_x: true, repeat_y: true, smooth: true, alpha, mat: kilat.geom.Mat.mul(turn, kilat.geom.Mat { a: w / iw, d: h / ih, e: x, f: y }), drawn: true })
+}
+/// A picture kept under `key` and drawn anew when the steps differ from last time.
+pub fn Painter.fresh_tile(mut o: Painter, key: str, move ops: Vec<kilat.gfx.Op>, w: u32, h: u32) -> u32 {
+    let had = o.images.tiles.lookup(key) ?? NONE
+    if had != NONE { if o.drawn.get_view(had) is .Some(old) { if old == ops { return had } } }
+    let id = had
+    if had == NONE { id = o.raster.add_blank(w, h); o.images.tiles.insert(key.clone(), id) } else { o.raster.set_blank(had, w, h) }
+    o.owe(kilat.gfx.Scene { ops: ops.clone() }, id)
+    o.drawn.insert(id, move ops)
+    id
+}
+
+// Clip paths and masks
+
+/// Clips an SVG element by a <clipPath>. False when it does not exist.
+priv fn Painter.clip_path_of(mut o: Painter, d: Doc, c: Cascade, n: u32, u: str, m: kilat.geom.Mat, v: View, deep: u32) -> u64 {
+    let t = o.find(d, u)
+    if t == NONE || c.of[t.to_u64()] == NONE || deep > 8 || !o.leads(d, u, "clippath") { return 0 }
+    let ups: u64 = 1
+    // A clip path that is clipped itself cuts twice. So does one with a single clipped shape in it.
+    if c.pool[c.of[t.to_u64()].to_u64()].clip is .Url(w) { ups += o.clip_path_of(d, c, n, w, m, v, deep + 1) }
+    let only = d.nodes[t.to_u64()].first
+    while only != NONE && d.nodes[only.to_u64()].kind != .Element { only = d.nodes[only.to_u64()].next }
+    if only != NONE && c.of[only.to_u64()] != NONE {
+        let rest = d.nodes[only.to_u64()].next
+        while rest != NONE && d.nodes[rest.to_u64()].kind != .Element { rest = d.nodes[rest.to_u64()].next }
+        if rest != NONE && deep == 0 && o.cuts_apart(d, c, u) { return ups - 1 }
+        if rest == NONE { if c.pool[c.of[only.to_u64()].to_u64()].clip is .Url(w) { ups += o.clip_path_of(d, c, only, w, kilat.geom.Mat.mul(m, o.local(d, c, t, v)), v, deep + 1) } }
+    }
+    let q = m
+    if lower_units(d, t, "clipPathUnits") { let b = o.area(d, c, n, v); q = kilat.geom.Mat.mul(m, kilat.geom.Mat { a: b.w(), d: b.h(), e: b.l, f: b.t }) }
+    o.clip_kids(d, c, t, q, v)
+    ups
+}
+/// Whether a <clipPath> holds several shapes of which one is clipped itself. No single path can stand for that.
+priv fn Painter.cuts_apart(mut o: Painter, d: Doc, c: Cascade, u: str) -> bool {
+    let t = o.find(d, u)
+    if t == NONE || c.of[t.to_u64()] == NONE || !o.leads(d, u, "clippath") { return false }
+    let (count, clipped) = (0u32, false)
+    let k = d.nodes[t.to_u64()].first
+    while k != NONE {
+        if d.nodes[k.to_u64()].kind == .Element && c.of[k.to_u64()] != NONE { count += 1; if c.pool[c.of[k.to_u64()].to_u64()].clip is .Url(w) { if o.leads(d, w, "clippath") { clipped = true } } }
+        k = d.nodes[k.to_u64()].next
+    }
+    count > 1 && clipped
+}
+/// Paints the shapes of such a <clipPath> one by one, each inside its own clip, to cut element `n` by what comes out.
+priv fn Painter.clip_inks(mut o: Painter, d: Doc, c: Cascade, n: u32, u: str, m0: kilat.geom.Mat, v: View) {
+    let t = o.find(d, u)
+    let m = m0
+    if lower_units(d, t, "clipPathUnits") { let b = o.area(d, c, n, v); m = kilat.geom.Mat.mul(m, kilat.geom.Mat { a: b.w(), d: b.h(), e: b.l, f: b.t }) }
+    m = kilat.geom.Mat.mul(m, o.local(d, c, t, v))
+    let k = d.nodes[t.to_u64()].first
+    while k != NONE {
+        let id = k
+        k = d.nodes[id.to_u64()].next
+        if d.nodes[id.to_u64()].kind != .Element || c.of[id.to_u64()] == NONE { continue }
+        let st = c.pool[c.of[id.to_u64()].to_u64()]
+        if !st.shown || !st.inh.seen() { continue }
+        if o.clip_shape_of(d, c, id, v) is .Some(p) {
+            let ups: u64 = 0
+            if st.clip is .Url(w) { ups = o.clip_path_of(d, c, id, w, kilat.geom.Mat.mul(m, o.local(d, c, id, v)), v, 1) }
+            o.ops.push(.Fill { path: p, even_odd: st.inh.clip_odd, mat: m, paint: .Solid(rgba(1.0, 1.0, 1.0, 1.0)), blend: .Over })
+            for q in 0..ups { o.pop() }
+        }
+    }
+}
+/// The outline of one child of a <clipPath>, in the space of the <clipPath>.
+priv fn Painter.clip_shape_of(mut o: Painter, d: Doc, c: Cascade, id: u32, v: View) -> Option<kilat.geom.Path> {
+    let st = c.pool[c.of[id.to_u64()].to_u64()]
+    let src = id
+    let own = o.local(d, c, id, v)
+    if d.nodes[id.to_u64()].tag == "use" { src = o.find(d, d.link(id)); if src == NONE { return .None }; own = kilat.geom.Mat.mul(own, kilat.geom.Mat.mul(kilat.geom.Mat.shift(st.x.of(v.w), st.y.of(v.h)), o.local(d, c, src, v))) }
+    if shape_path(d, c, src, v) is .Some(p) { return .Some(map_path(p, own)) }
+    if d.nodes[src.to_u64()].tag == "text" { return .Some(map_path(o.text_path(c, src), own)) }
+    .None
+}
+priv fn lower_units(d: Doc, n: u32, name: str) -> bool { d.attr(n, name) == "objectBoundingBox" || d.attr(n, lower(name)) == "objectBoundingBox" }
+
+priv fn Painter.clip_kids(mut o: Painter, d: Doc, c: Cascade, t: u32, m0: kilat.geom.Mat, v: View) {
+    let m = kilat.geom.Mat.mul(m0, o.local(d, c, t, v))
+    let parts: Vec<kilat.geom.Path> = []
+    let odd = false
+    let k = d.nodes[t.to_u64()].first
+    while k != NONE {
+        let id = k
+        k = d.nodes[id.to_u64()].next
+        if d.nodes[id.to_u64()].kind != .Element || c.of[id.to_u64()] == NONE { continue }
+        let st = c.pool[c.of[id.to_u64()].to_u64()]
+        if !st.shown || !st.inh.seen() { continue }
+        if o.clip_shape_of(d, c, id, v) is .Some(p) { parts.push(p); odd = st.inh.clip_odd }
+    }
+    if parts.len() == 1 { o.ops.push(.Clip { path: parts[0].clone(), even_odd: odd, mat: m }); return }
+    let all = kilat.geom.Path.new()
+    for p in parts { join_path(mut all, p) }
+    o.ops.push(.Clip { path: all, even_odd: false, mat: m })
+}
+
+/// `clip-path: url(#id)` on an HTML box.
+pub fn Painter.clip_url(mut o: Painter, d: Doc, c: Cascade, u: str, x: f32, y: f32, w: f32, h: f32, mat: kilat.geom.Mat) -> bool {
+    let t = o.find(d, u)
+    if t == NONE || c.of[t.to_u64()] == NONE || !o.leads(d, u, "clippath") { return false }
+    let m = kilat.geom.Mat.mul(mat, if lower_units(d, t, "clipPathUnits") { kilat.geom.Mat { a: w, d: h, e: x, f: y } } else { kilat.geom.Mat.shift(x, y) })
+    o.clip_kids(d, c, t, m, View { w, h, base: mat })
+    true
+}
+
+/// Paints the content of a <mask> for the box (x, y, w, h).
+pub fn Painter.mask_url(mut o: Painter, d: Doc, c: Cascade, l: Layout, f: Fonts, u: str, x: f32, y: f32, w: f32, h: f32, mat: kilat.geom.Mat, v: View) {
+    let t = o.find(d, u)
+    if t == NONE || c.of[t.to_u64()] == NONE || o.depth > 16 { return }
+    let user = d.attr(t, "maskUnits") == "userSpaceOnUse"
+    let r = if user { kilat.gfx.RRect { x: d.coord(t, "x", "-10%", v.w, false, 16.0), y: d.coord(t, "y", "-10%", v.h, false, 16.0), w: d.coord(t, "width", "120%", v.w, false, 16.0), h: d.coord(t, "height", "120%", v.h, false, 16.0) } }
+        else { kilat.gfx.RRect { x: x + d.coord(t, "x", "-10%", w, true, 16.0), y: y + d.coord(t, "y", "-10%", h, true, 16.0), w: d.coord(t, "width", "120%", w, true, 16.0), h: d.coord(t, "height", "120%", h, true, 16.0) } }
+    o.ops.push(.ClipBox { rect: r, mat })
+    let m = if lower_units(d, t, "maskContentUnits") { kilat.geom.Mat.mul(mat, kilat.geom.Mat { a: w, d: h, e: x, f: y }) } else { mat }
+    o.depth += 1
+    o.svg_kids(d, c, l, f, t, m, v)
+    o.depth -= 1
+    o.pop()
+}
+
+// Filters
+
+/// Adds the steps of a <filter> for the box (x, y, w, h). `a` is what the filter starts from.
+pub fn Painter.svg_filter(mut o: Painter, d: Doc, c: Cascade, l: Layout, f: Fonts, u: str, x: f32, y: f32, w: f32, h: f32, a: i32, mut out: Vec<kilat.gfx.FilterNode>) {
+    let t = o.find(d, u)
+    if !o.leads(d, u, "filter") { return }
+    let above = o.chain.clone()
+    o.chain = ""
+    // Steps that show a picture of the page. A map made of one moves nothing.
+    let shown: Vec<i32> = []
+    let user = d.attr(t, "filterUnits") == "userSpaceOnUse"
+    let kid_box = d.attr(t, "primitiveUnits") == "objectBoundingBox"
+    let area: [f32; 4] = if user { [d.coord(t, "x", "-10%", w, false, 16.0), d.coord(t, "y", "-10%", h, false, 16.0), d.coord(t, "width", "120%", w, false, 16.0), d.coord(t, "height", "120%", h, false, 16.0)] }
+        else { [x + d.coord(t, "x", "-10%", w, true, 16.0), y + d.coord(t, "y", "-10%", h, true, 16.0), d.coord(t, "width", "120%", w, true, 16.0), d.coord(t, "height", "120%", h, true, 16.0)] }
+    let names: Map<str, i32> = Map.new()
+    let prev = a
+    let k = d.nodes[t.to_u64()].first
+    while k != NONE {
+        let n = k
+        k = d.nodes[n.to_u64()].next
+        if d.nodes[n.to_u64()].kind != .Element { continue }
+        let tag = lower(d.nodes[n.to_u64()].tag)
+        // Inside a hidden element the steps work without styles, but for those that need a color.
+        let sid = c.of[n.to_u64()]
+        if sid == NONE && (tag == "feflood" || tag == "fedropshadow" || tag == "fediffuselighting" || tag == "fespecularlighting") { continue }
+        let st = if sid == NONE { Style {} } else { c.pool[sid.to_u64()].clone() }
+        let linear = !st.inh.filter_srgb
+        let in1 = input(d, n, "in", names, prev, a, mut out)
+        let crop: Vec<f32> = [area[0], area[1], area[2], area[3]]
+        if d.has(n, "x") || d.has(n, "y") || d.has(n, "width") || d.has(n, "height") {
+            let (rx, ry) = (if user { 0.0 } else { x }, if user { 0.0 } else { y })
+            if d.has(n, "x") { crop[0] = if kid_box { rx + d.coord(n, "x", "0", w, true, 16.0) } else { d.coord(n, "x", "0", w, false, 16.0) } }
+            if d.has(n, "y") { crop[1] = if kid_box { ry + d.coord(n, "y", "0", h, true, 16.0) } else { d.coord(n, "y", "0", h, false, 16.0) } }
+            if d.has(n, "width") { crop[2] = d.coord(n, "width", "0", w, kid_box, 16.0) }
+            if d.has(n, "height") { crop[3] = d.coord(n, "height", "0", h, kid_box, 16.0) }
+        }
+        let (ux, uy) = if kid_box { (w, h) } else { (1.0f32, 1.0f32) }
+        let node = kilat.gfx.FilterNode { op: .Offset { dx: 0.0, dy: 0.0 }, a: in1, linear, crop }
+        let flood = rgba(solid(st.flood_c, st.inh.color).r, solid(st.flood_c, st.inh.color).g, solid(st.flood_c, st.inh.color).b, solid(st.flood_c, st.inh.color).a * st.flood_a)
+        match tag {
+            "fegaussianblur" => { let (sx, sy) = two_attr(d, n, "stdDeviation", 0.0); node.op = .Blur { sx: sx * ux, sy: sy * uy } }
+            "feoffset" => { node.op = .Offset { dx: num_attr(d, n, "dx", 0.0) * ux, dy: num_attr(d, n, "dy", 0.0) * uy } }
+            "feflood" => { node.op = .Flood(flood) }
+            "fedropshadow" => { let (sx, sy) = two_attr(d, n, "stdDeviation", 2.0); node.op = .DropShadow { dx: num_attr(d, n, "dx", 2.0) * ux, dy: num_attr(d, n, "dy", 2.0) * uy, sx: sx * ux, sy: sy * uy, color: flood } }
+            "fecolormatrix" => {
+                let v = numbers(d.attr(n, "values"))
+                let one = if v.len() > 0 { v[0] } else { 1.0 }
+                let m: Vec<f32> = match d.attr(n, "type") {
+                    "saturate" => saturate(one)
+                    "hueRotate" => hue_turn(if v.len() > 0 { v[0] } else { 0.0 })
+                    "luminanceToAlpha" => [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2125, 0.7154, 0.0721, 0.0, 0.0]
+                    _ => if v.len() == 20 { v.clone() } else { [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0] }
+                }
+                node.op = .Matrix(m)
+            }
+            "fecomposite" => {
+                node.b = input(d, n, "in2", names, prev, a, mut out)
+                node.op = match d.attr(n, "operator") {
+                    "in" => .Mix(.SrcIn)
+                    "out" => .Mix(.SrcOut)
+                    "atop" => .Mix(.SrcAtop)
+                    "xor" => .Mix(.Xor)
+                    "lighter" => .Mix(.Plus)
+                    "arithmetic" => .Arithmetic { k1: num_attr(d, n, "k1", 0.0), k2: num_attr(d, n, "k2", 0.0), k3: num_attr(d, n, "k3", 0.0), k4: num_attr(d, n, "k4", 0.0) }
+                    _ => .Mix(.Over)
+                }
+            }
+            "feblend" => { node.b = input(d, n, "in2", names, prev, a, mut out); node.op = .Mix(read_blend(d.attr(n, "mode"))) }
+            "femerge" => {
+                let list: Vec<i32> = []
+                let q = d.nodes[n.to_u64()].first
+                while q != NONE { if d.nodes[q.to_u64()].kind == .Element { list.push(input(d, q, "in", names, prev, a, mut out)) }; q = d.nodes[q.to_u64()].next }
+                if list.len() == 0 { node.op = .Flood(rgba(0.0, 0.0, 0.0, 0.0)) }
+                else { node.a = list[0]; node.b = if list.len() > 1 { list[1] } else { list[0] }; let more: Vec<i32> = []; for i in 2..std.num.max(2u64, list.len()) { more.push(list[i]) }; if list.len() == 1 { node.op = .Offset { dx: 0.0, dy: 0.0 } } else { node.op = .Merge(more) } }
+            }
+            "feturbulence" => {
+                let (fx, fy) = two_attr(d, n, "baseFrequency", 0.0)
+                node.op = .Turbulence { fx, fy, octaves: most(0.0, num_attr(d, n, "numOctaves", 1.0)).to_u32(), seed: num_attr(d, n, "seed", 0.0), fractal: d.attr(n, "type") == "fractalNoise", stitch: d.attr(n, "stitchTiles") == "stitch" }
+            }
+            "fedisplacementmap" => {
+                node.b = input(d, n, "in2", names, prev, a, mut out)
+                if shown.contains(node.b) { out.push(node); prev = (out.len() - 1).to_i32(); continue }
+                node.op = .Displace { scale: num_attr(d, n, "scale", 0.0) * ux, x: channel(d.attr(n, "xChannelSelector")), y: channel(d.attr(n, "yChannelSelector")) }
+            }
+            "femorphology" => { let (rx, ry) = two_attr(d, n, "radius", 0.0); node.op = .Morph { rx: rx * ux, ry: ry * uy, dilate: d.attr(n, "operator") == "dilate" } }
+            "fecomponenttransfer" => { node.op = .Table(tables(d, n)) }
+            "feconvolvematrix" => {
+                let (ow, oh) = two_attr(d, n, "order", 3.0)
+                let (kw, kh) = (std.f32.clamp(ow, 0.0, 64.0).to_u64(), std.f32.clamp(oh, 0.0, 64.0).to_u64())
+                let k = numbers(d.attr(n, "kernelMatrix"))
+                let (tx, ty) = (num_attr(d, n, "targetX", (kw / 2).to_f32()), num_attr(d, n, "targetY", (kh / 2).to_f32()))
+                if kw == 0 || kh == 0 || k.len() != kw * kh || tx < 0.0 || ty < 0.0 || tx >= kw.to_f32() || ty >= kh.to_f32() { node.op = .Flood(rgba(0.0, 0.0, 0.0, 0.0)) }
+                else {
+                    let by = num_attr(d, n, "divisor", 0.0)
+                    if by == 0.0 { for q in k { by += q }; if by == 0.0 { by = 1.0 } }
+                    let turned: Vec<f32> = []
+                    for i in 0..k.len() { turned.push(k[k.len() - 1 - i] / by) }
+                    node.op = .Convolve { w: kw.to_u32(), h: kh.to_u32(), k: turned, bias: num_attr(d, n, "bias", 0.0), tx: tx.to_i32(), ty: ty.to_i32(), edge: match d.attr(n, "edgeMode") { "wrap" => 1, "none" => 2, _ => 0 }, keep: d.attr(n, "preserveAlpha") == "true" }
+                }
+            }
+            "fetile" => { let r = if in1 >= 0 { out[in1.to_u64()].crop.clone() } else { crop_of(area) }; if r.len() == 4 { node.op = .Tile { x: r[0], y: r[1], w: r[2], h: r[3] } } }
+            "feimage" => {
+                if o.images.by_url.lookup(d.link(n)) is .Some(p) {
+                    if p.id != NONE && node.crop.len() == 4 {
+                        let q = node.crop.clone()
+                        let (sx, sy, dx, dy) = keep_ratio(aspect_attr(d, n), p.w, p.h, q[2], q[3])
+                        let space = o.filter_mat
+                        let pic = o.sharpen(f, p.id, space, p.w * sx, p.h * sy, p.w, p.h).0
+                        node.op = .Image { image: pic, x: q[0] + dx, y: q[1] + dy, w: p.w * sx, h: p.h * sy }
+                    }
+                } else if o.find(d, d.link(n)) != NONE && o.depth < 16 && node.crop.len() == 4 && node.crop[2] > 0.0 && node.crop[3] > 0.0 {
+                    // An element of the page, drawn from the corner of the step's own area.
+                    let q = node.crop.clone()
+                    let (kx, ky) = (std.f32.hypot(o.filter_mat.a, o.filter_mat.b), std.f32.hypot(o.filter_mat.c, o.filter_mat.d))
+                    let iw = std.f32.clamp(std.f32.ceil(q[2] * kx - 0.01), 1.0, 4096.0)
+                    let ih = std.f32.clamp(std.f32.ceil(q[3] * ky - 0.01), 1.0, 4096.0)
+                    let small = kilat.geom.Mat.scale(kx, ky)
+                    let hold = std.mem.replace(mut o.ops, [])
+                    let was = o.chain.clone()
+                    o.chain = ""
+                    o.notes.quiet += 1
+                    o.depth += 1
+                    o.svg_node(d, c, l, f, o.find(d, d.link(n)), small, View { w, h, base: small })
+                    o.depth -= 1
+                    o.notes.quiet -= 1
+                    o.chain = was
+                    let ops = std.mem.replace(mut o.ops, move hold)
+                    let id = o.fresh_tile("i$n $iw $ih", move ops, iw.to_u32(), ih.to_u32())
+                    node.op = .Image { image: id, x: q[0], y: q[1], w: iw / kx, h: ih / ky }
+                } else { node.op = .Flood(rgba(0.0, 0.0, 0.0, 0.0)) }
+            }
+            "fediffuselighting" | "fespecularlighting" => {
+                let lit = solid(st.light_c, st.inh.color)
+                let of = most(0.0, num_attr(d, n, "specularConstant", 1.0))
+                // Without any mirror light Chrome falls back to the matt kind, which has no light here either.
+                let mirror = tag == "fespecularlighting" && of > 0.0
+                let k = if tag == "fespecularlighting" { of } else { most(0.0, num_attr(d, n, "diffuseConstant", 1.0)) }
+                let shine: kilat.gfx.Shine = if mirror { .Specular { power: std.f32.clamp(num_attr(d, n, "specularExponent", 1.0), 1.0, 128.0) } } else { .Diffuse }
+                let q = d.nodes[n.to_u64()].first
+                while q != NONE && !is_lamp(lower(d.nodes[q.to_u64()].tag)) { q = d.nodes[q.to_u64()].next }
+                if q == NONE { node.op = .Flood(rgba(0.0, 0.0, 0.0, 0.0)) }
+                else {
+                    let box4: [f32; 4] = if kid_box { [x, y, w, h] } else { [0.0f32, 0.0, 0.0, 0.0] }
+                    let from: kilat.gfx.LightFrom = match lower(d.nodes[q.to_u64()].tag) {
+                        "fedistantlight" => {
+                            let (a, e) = (num_attr(d, q, "azimuth", 0.0) * 0.017453292, num_attr(d, q, "elevation", 0.0) * 0.017453292)
+                            .Far { x: std.f32.cos(a) * std.f32.cos(e), y: std.f32.sin(a) * std.f32.cos(e), z: std.f32.sin(e) }
+                        }
+                        "fepointlight" => { let (px, py, pz) = lamp_at(d, q, "x", "y", "z", kid_box, box4); .Point { x: px, y: py, z: pz } }
+                        _ => {
+                            let (px, py, pz) = lamp_at(d, q, "x", "y", "z", kid_box, box4)
+                            let (tx, ty, tz) = lamp_at(d, q, "pointsAtX", "pointsAtY", "pointsAtZ", kid_box, box4)
+                            let wide = num_attr(d, q, "limitingConeAngle", 0.0)
+                            if wide == 0.0 || wide > 90.0 || wide < -90.0 { wide = 90.0 }
+                            .Spot { x: px, y: py, z: pz, dx: tx - px, dy: ty - py, dz: tz - pz, fall: num_attr(d, q, "specularExponent", 1.0), cone: std.f32.cos(wide * 0.017453292) }
+                        }
+                    }
+                    node.op = .Light { from, shine, depth: num_attr(d, n, "surfaceScale", 1.0), k, color: lit }
+                }
+            }
+            _ => continue
+        }
+        let spoiled = tag == "feimage" || shown.contains(node.a) || shown.contains(node.b)
+        out.push(node)
+        prev = (out.len() - 1).to_i32()
+        if spoiled { shown.push(prev) }
+        let result = d.attr(n, "result")
+        if result != "" { names.insert(result, prev) }
+    }
+    o.chain = above
+}
+priv fn num_attr(d: Doc, n: u32, name: str, other: f32) -> f32 { let v = numbers(d.attr(n, name)); if v.len() == 0 { other } else { v[0] } }
+priv fn two_attr(d: Doc, n: u32, name: str, other: f32) -> (f32, f32) { let v = numbers(d.attr(n, name)); if v.len() == 0 { (other, other) } else if v.len() == 1 { (v[0], v[0]) } else { (v[0], v[1]) } }
+/// A place in space. With `boxed` it is given in parts of the box `r`.
+priv fn lamp_at(d: Doc, n: u32, a: str, b: str, c: str, boxed: bool, r: [f32; 4]) -> (f32, f32, f32) {
+    let (x, y, z) = (num_attr(d, n, a, 0.0), num_attr(d, n, b, 0.0), num_attr(d, n, c, 0.0))
+    if boxed { (r[0] + x * r[2], r[1] + y * r[3], z * std.f32.sqrt((r[2] * r[2] + r[3] * r[3]) / 2.0)) } else { (x, y, z) }
+}
+priv fn is_lamp(s: str) -> bool { s == "fedistantlight" || s == "fepointlight" || s == "fespotlight" }
+priv fn crop_of(a: [f32; 4]) -> Vec<f32> { [a[0], a[1], a[2], a[3]] }
+priv fn channel(s: str) -> u32 { match s { "R" => 0, "G" => 1, "B" => 2, _ => 3 } }
+/// A named input. `SourceAlpha` of a later filter in a chain is made from what the chain has so far.
+priv fn input(d: Doc, n: u32, name: str, names: Map<str, i32>, prev: i32, start: i32, mut out: Vec<kilat.gfx.FilterNode>) -> i32 {
+    let s = d.attr(n, name)
+    if s == "" { return prev }
+    if s == "SourceGraphic" { return start }
+    if s == "SourceAlpha" {
+        if start == kilat.gfx.SOURCE { return kilat.gfx.SOURCE_ALPHA }
+        out.push(kilat.gfx.FilterNode { op: .Matrix([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]), a: start })
+        return (out.len() - 1).to_i32()
+    }
+    names.lookup(s) ?? prev
+}
+/// `feComponentTransfer` as four tables of 256 levels.
+priv fn tables(d: Doc, n: u32) -> Vec<u8> {
+    let lut: Vec<u8> = Vec.with_capacity<u8>(1024)
+    for ch in 0..4u64 { for i in 0..256u64 { lut.push(i.to_u8()) } }
+    let k = d.nodes[n.to_u64()].first
+    while k != NONE {
+        let ch: u64 = match lower(d.nodes[k.to_u64()].tag) { "fefuncr" => 0, "fefuncg" => 1, "fefuncb" => 2, "fefunca" => 3, _ => 9 }
+        if ch < 4 {
+            let v = numbers(d.attr(k, "tableValues"))
+            let kind = d.attr(k, "type")
+            for i in 0..256u64 {
+                let q = i.to_f32() / 255.0
+                let r = match kind {
+                    "table" => if v.len() == 0 { q } else if v.len() == 1 { v[0] } else { let m = (v.len() - 1).to_f32(); let at = std.num.min((q * m).to_u64(), v.len() - 2); v[at] + (q * m - at.to_f32()) * (v[at + 1] - v[at]) }
+                    "discrete" => if v.len() == 0 { q } else { v[std.num.min((q * v.len().to_f32()).to_u64(), v.len() - 1)] }
+                    "linear" => num_attr(d, k, "slope", 1.0) * q + num_attr(d, k, "intercept", 0.0)
+                    "gamma" => num_attr(d, k, "amplitude", 1.0) * std.f32.pow(q, num_attr(d, k, "exponent", 1.0)) + num_attr(d, k, "offset", 0.0)
+                    _ => q
+                }
+                lut[ch * 256 + i] = (std.f32.clamp(r, 0.0, 1.0) * 255.0).to_u8()
+            }
+        }
+        k = d.nodes[k.to_u64()].next
+    }
+    lut
+}
+
+// Text
+
+/// Shapes and places the text of every <text> element, with `shown` also as each <use> shows it. Runs once per frame, before painting.
+pub fn Painter.place_text(mut o: Painter, d: Doc, c: Cascade, mut f: Fonts, files: Files, shown: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    o.runs.clear()
+    let above = o.chain.clone()
+    o.chain = ""
+    for n in 0..d.nodes.len() {
+        if !d.nodes[n].svg || d.nodes[n].tag != "text" || c.of[n] == NONE { continue }
+        if !c.pool[c.of[n].to_u64()].shown { continue }
+        o.place_one(d, c, mut f, files, n.to_u32())
+    }
+    // Under a <use> the letters may have another font or size.
+    if shown {
+        for key in c.uses.keys() {
+            let .Some(all) = c.uses.get_view(key) else { continue }
+            for n in all.keys() {
+                if d.nodes[n.to_u64()].tag != "text" { continue }
+                o.chain = key.clone()
+                if !c.pool[o.sid(c, n).to_u64()].shown { continue }
+                o.place_one(d, c, mut f, files, n)
+            }
+        }
+    }
+    o.chain = above
+}
+/// Places the letters of these <text> elements only.
+pub fn Painter.place_some(mut o: Painter, d: Doc, c: Cascade, mut f: Fonts, files: Files, list: Vec<u32>, fresh: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    if fresh { o.runs.clear() }
+    let above = o.chain.clone()
+    o.chain = ""
+    for n in list { if c.of[n.to_u64()] != NONE { if c.pool[c.of[n.to_u64()].to_u64()].shown { o.place_one(d, c, mut f, files, n) } } }
+    o.chain = above
+}
+/// The name the letters of a <text> are kept under.
+priv fn Painter.text_key(o: Painter, n: u32) -> str { "${o.chain}$n" }
+priv fn Painter.place_one(mut o: Painter, d: Doc, c: Cascade, mut f: Fonts, files: Files, n: u32) needs { std.sys.Fs, std.sys.Stdio } {
+    let w = Placer { runs: [], x: 0.0, y: 0.0, chunk: 0, blank: true, xs: [], ys: [], dxs: [], dys: [], at: 0, path: NONE, turns: [], letter: 0, lift: 0.0, keep: false, view: o.room_of(d, c, n) }
+    o.place(d, c, mut f, files, n, mut w)
+    // A blank at the very end does not count.
+    w.finish(c, f)
+    o.runs.insert(o.text_key(n), w.runs.clone())
+}
+pub struct Placer { pub runs: Vec<Run>, pub x: f32, pub y: f32, pub chunk: u64, pub blank: bool, pub xs: Vec<f32>, pub ys: Vec<f32>, pub dxs: Vec<f32>, pub dys: Vec<f32>, pub at: u64, pub path: u32, pub turns: Vec<f32>, pub letter: u64, pub lift: f32, pub keep: bool, pub view: (f32, f32) }
+
+/// Moves the runs since the last absolute position by `text-anchor`.
+pub fn Placer.anchor(mut w: Placer, c: Cascade) {
+    if w.chunk >= w.runs.len() { return }
+    let first = w.runs[w.chunk]
+    let how = c.pool[first.style.to_u64()].inh.anchor
+    if how > 0 {
+        let end = w.runs[w.runs.len() - 1].x + w.runs[w.runs.len() - 1].w
+        let by = (end - first.x) * (if how == 1 { 0.5 } else { 1.0 })
+        for k in w.chunk..w.runs.len() { w.runs[k].x -= by }
+    }
+    w.chunk = w.runs.len()
+}
+pub fn Placer.finish(mut w: Placer, c: Cascade, f: Fonts) {
+    let n = w.runs.len()
+    if n > 0 && w.blank && w.chunk < n {
+        let l = w.runs[n - 1].list.len()
+        if l > 0 && w.runs[n - 1].list[l - 1].ink == NONE && w.runs[n - 1].list[l - 1].pic == NONE { w.runs[n - 1].w -= w.runs[n - 1].list[l - 1].adv; w.runs[n - 1].list.truncate(l - 1) }
+    }
+    w.anchor(c)
+}
+
+priv fn Painter.place(mut o: Painter, d: Doc, c: Cascade, mut f: Fonts, files: Files, n: u32, mut w: Placer) needs { std.sys.Fs, std.sys.Stdio } {
+    if c.of[n.to_u64()] == NONE { return }
+    let sid = o.sid(c, n)
+    let st = c.pool[sid.to_u64()]
+    if !st.shown { return }
+    let t = st.inh
+    let tag = d.nodes[n.to_u64()].tag.clone()
+    let keep = (std.mem.replace(mut w.xs, []), std.mem.replace(mut w.ys, []), std.mem.replace(mut w.dxs, []), std.mem.replace(mut w.dys, []), w.at, w.path)
+    let (lift, keep_blanks) = (w.lift, w.keep)
+    if tag != "text" { w.lift += lifted(d, n, t.size, if d.nodes[n.to_u64()].parent == NONE || c.of[d.nodes[n.to_u64()].parent.to_u64()] == NONE { t.size } else { c.pool[c.of[d.nodes[n.to_u64()].parent.to_u64()].to_u64()].inh.size }) }
+    else { let up = d.nodes[n.to_u64()].parent; while up != NONE && d.nodes[up.to_u64()].svg { if d.has(up, "xml:space") { w.keep = d.attr(up, "xml:space") == "preserve"; break }; up = d.nodes[up.to_u64()].parent } }
+    if d.has(n, "xml:space") { w.keep = d.attr(n, "xml:space") == "preserve" }
+    let spins = d.has(n, "rotate")
+    let turned = (w.turns.clone(), w.letter)
+    if spins { w.turns = numbers(d.attr(n, "rotate")); w.letter = 0 }
+    let own = d.has(n, "x") || d.has(n, "y") || d.has(n, "dx") || d.has(n, "dy")
+    let em = t.size
+    if own || tag == "text" {
+        w.xs = coords(d.attr(n, "x"), em, w.view.0)
+        w.ys = coords(d.attr(n, "y"), em, w.view.1)
+        w.dxs = coords(d.attr(n, "dx"), em, w.view.0)
+        w.dys = coords(d.attr(n, "dy"), em, w.view.1)
+        if tag == "text" { if w.xs.len() == 0 { w.xs.push(0.0) }; if w.ys.len() == 0 { w.ys.push(0.0) } }
+        w.at = 0
+    } else { w.xs = keep.0.clone(); w.ys = keep.1.clone(); w.dxs = keep.2.clone(); w.dys = keep.3.clone() }
+    if tag == "textPath" || tag == "textpath" {
+        w.anchor(c)
+        w.path = o.find(d, d.link(n))
+        w.xs = []; w.ys = []
+        w.x = 0.0
+        w.y = 0.0
+        if w.path != NONE {
+            let raw = d.attr(n, "startOffset").trim()
+            if raw.ends_with("%") { if shape_path(d, c, w.path, View { w: 0.0, h: 0.0, base: kilat.geom.Mat.id() }) is .Some(p) { w.x = measure(p).total() * number(raw[0..raw.len() - 1].clone()) / 100.0 } }
+            else if raw != "" { w.x = number(raw) }
+        }
+    }
+    let first = w.runs.len()
+    let k = d.nodes[n.to_u64()].first
+    while k != NONE {
+        let id = k
+        k = d.nodes[id.to_u64()].next
+        if d.nodes[id.to_u64()].kind == .Element { o.place(d, c, mut f, files, id, mut w); continue }
+        if d.nodes[id.to_u64()].kind != .Text { continue }
+        let text: str = ""
+        let raw = d.nodes[id.to_u64()].text
+        let part: u64 = 0
+        for j in 0..raw.len() {
+            let b = raw.byte(j)
+            let blank = b == ' ' || b == '\n' || b == '\t' || b == '\r'
+            if blank && t.collapse && !w.keep { text.push(raw[part..j]); part = j + 1; if !w.blank { text.push(" ") }; w.blank = true } else if blank { text.push(raw[part..j]); part = j + 1; text.push(" "); w.blank = false } else { w.blank = false }
+        }
+        text.push(raw[part..])
+        if text.len() == 0 { continue }
+        text = change_case(text, t.case)
+        let i: u64 = 0
+        while i < text.len() {
+            if w.at < w.xs.len() || w.at < w.ys.len() { w.anchor(c) }
+            if w.at < w.xs.len() { w.x = w.xs[w.at] }
+            if w.at < w.ys.len() { w.y = w.ys[w.at] }
+            if w.at < w.dxs.len() { w.x += w.dxs[w.at] }
+            if w.at < w.dys.len() { w.y += w.dys[w.at] }
+            let turn: f32 = if w.turns.len() == 0 { 0.0 } else { w.turns[std.num.min(w.letter, w.turns.len() - 1)] }
+            let more = w.letter + 1 < w.turns.len() || w.at + 1 < w.xs.len() || w.at + 1 < w.ys.len() || w.at + 1 < w.dxs.len() || w.at + 1 < w.dys.len()
+            let from = i
+            if more { let _ = next_char(text, mut i); w.at += 1; w.letter += 1 } else { i = text.len(); w.at += 1000000; w.letter += 1000000 }
+            let list = f.pick(files, c.sheet, t)
+            let s = f.shape(files, list, t, text[from..i].clone())
+            let q = f.shaped[s.to_u64()]
+            let rise = f.height(list, t.size)
+            w.runs.push(Run { style: sid, list: q.list.clone(), faces: list, x: w.x, y: w.y + base_shift(f, list, t) + w.lift, w: q.width, squeeze: 1.0, path: w.path, node: n, turn, up: rise.0, down: rise.1 })
+            w.x += q.width
+        }
+    }
+    let told = d.attr(n, "textLength")
+    if told != "" && w.runs.len() > first { fit_length(mut w, first, number(told), d.attr(n, "lengthAdjust") == "spacingAndGlyphs") }
+    if tag == "textPath" || tag == "textpath" { w.anchor(c) }
+    if own || tag == "text" { w.xs = keep.0; w.ys = keep.1; w.dxs = keep.2; w.dys = keep.3; w.at = keep.4 + (if w.at > 0 { 1000000u64 } else { 0 }) }
+    if spins { w.turns = turned.0; w.letter = turned.1 + w.letter }
+    w.lift = lift
+    w.keep = keep_blanks
+    w.path = keep.5
+}
+priv fn coords(s: str, em: f32, whole: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for p in words(s.replace(",", " ")) { out.push(len_or(p, Units { em, rem: 16.0 }, Len {}).of(whole)) }
+    out
+}
+/// How far `baseline-shift` moves the letters down.
+priv fn lifted(d: Doc, n: u32, size: f32, above: f32) -> f32 {
+    let s = d.attr(n, "baseline-shift")
+    for x in d.nodes[n.to_u64()].inline { if x.prop == "baseline-shift" { s = x.value.clone() } }
+    match s { "" | "baseline" => 0.0, "sub" => above / 5.0 + 1.0, "super" => -(above / 3.0 + 1.0), _ => -len_or(s, Units { em: size, rem: 16.0 }, Len {}).of(size) }
+}
+/// The size percentages refer to, for text that is placed before it is painted.
+priv fn Painter.room_of(o: Painter, d: Doc, c: Cascade, n: u32) -> (f32, f32) {
+    let at = d.nodes[n.to_u64()].parent
+    while at != NONE && d.nodes[at.to_u64()].tag != "svg" { at = d.nodes[at.to_u64()].parent }
+    if at == NONE { return (0.0, 0.0) }
+    let b = numbers(d.attr(at, "viewBox"))
+    if b.len() == 4 { return (b[2], b[3]) }
+    if o.rooms.lookup(at) is .Some(r) { return r }
+    if c.of[at.to_u64()] == NONE { return (300.0, 150.0) }
+    let st = c.pool[c.of[at.to_u64()].to_u64()]
+    (if st.w.is_auto() { 300.0 } else { st.w.of(300.0) }, if st.h.is_auto() { 150.0 } else { st.h.of(150.0) })
+}
+priv fn base_shift(f: Fonts, list: u32, t: Inh) -> f32 {
+    if t.baseline == 0 { return 0.0 }
+    let l = f.lists[list.to_u64()]
+    if l.len() == 0 { return 0.0 }
+    let m = f.faces[l[0].to_u64()].metrics
+    match t.baseline { 1 => m.x_height * t.size / 2.0, 2 => (m.ascent - m.descent) * t.size / 2.0, 3 => m.ascent * t.size * 0.8, _ => -m.descent * t.size }
+}
+priv fn fit_length(mut w: Placer, first: u64, want: f32, squeeze: bool) {
+    let n = w.runs.len()
+    let start = w.runs[first].x
+    let have = w.runs[n - 1].x + w.runs[n - 1].w - start
+    let count: f32 = 0.0
+    for k in first..n { count += w.runs[k].list.len().to_f32() }
+    if have <= 0.0 || count < 1.0 { return }
+    if squeeze {
+        let q = want / have
+        for k in first..n { w.runs[k].x = start + (w.runs[k].x - start) * q; w.runs[k].squeeze = q; w.runs[k].w *= q }
+        w.x = start + want
+        return
+    }
+    if count < 2.0 { return }
+    let gap = (want - have) / (count - 1.0)
+    let moved: f32 = 0.0
+    for k in first..n {
+        w.runs[k].x += moved
+        for g in 0..w.runs[k].list.len() { w.runs[k].list[g].adv += gap; w.runs[k].w += gap; moved += gap }
+    }
+    w.runs[n - 1].w -= gap
+    w.x = start + want
+}
+
+priv fn Painter.text_node(mut o: Painter, d: Doc, c: Cascade, l: Layout, f: Fonts, n: u32, m: kilat.geom.Mat, v: View) {
+    let list = (o.runs.lookup(o.text_key(n)) ?? []).clone()
+    if list.len() == 0 { return }
+    let b = Area {}
+    for r in list { if c.pool[r.style.to_u64()].inh.fill is .Url(_, _) || c.pool[r.style.to_u64()].inh.stroke is .Url(_, _) { b = o.area(d, c, n, v); break } }
+    for r in list {
+        let sid = if o.chain == "" { r.style } else { o.sid(c, r.node) }
+        let st = c.pool[sid.to_u64()]
+        let t = st.inh
+        if !t.seen() { continue }
+        let q = if r.squeeze == 1.0 { m } else { kilat.geom.Mat.mul(m, kilat.geom.Mat { a: r.squeeze, e: r.x * (1.0 - r.squeeze) }) }
+        let fade = if r.node == n { 1.0 } else { st.opacity }
+        let diag = std.f32.sqrt((v.w * v.w + v.h * v.h) / 2.0)
+        let width = t.stroke_width.of(diag)
+        let boxed = r.turn == 0.0 && r.path == NONE
+        if boxed {
+            let h = o.run_box(f, r, t).grow(if t.stroke == .None { 0.0 } else { width }, if t.stroke == .None { 0.0 } else { width })
+            let all = h
+            for v in t.shadows { let far = v.blur * 1.5; all = all.join(h.grow(far, far).slide(v.x, v.y)) }
+            o.note(.Words { rect: kilat.gfx.RRect { x: all.x0, y: all.y0, w: all.x1 - all.x0, h: all.y1 - all.y0 }, mat: q })
+        }
+        if boxed && t.shadows.len() > 0 {
+            let k = t.shadows.len()
+            while k > 0 {
+                k -= 1
+                let v = t.shadows[k]
+                let color = solid(v.color, t.color)
+                if color.a <= 0.0 { continue }
+                if v.blur > 0.0 { o.ops.push(.Push(kilat.gfx.Layer { filter: [kilat.gfx.FilterNode { op: .Blur { sx: v.blur / 2.0, sy: v.blur / 2.0 } }], mat: q })) }
+                o.shaped(f, r.list, 0, r.list.len(), t, r.x + v.x, r.y + v.y, 0.0, "", q, .Solid(color))
+                if v.blur > 0.0 { o.pop() }
+            }
+        }
+        for pass in 0..2u64 {
+            let line = (pass == 0) == t.stroke_first
+            let ink = if line { t.stroke.clone() } else { t.fill.clone() }
+            if line && width <= 0.0 { continue }
+            let .Some(paint) = o.ink(d, c, l, f, ink, t.color, (if line { t.stroke_opacity } else { t.fill_opacity }) * fade, b, m, v) else { continue }
+            if r.turn != 0.0 && r.path == NONE {
+                let pen = r.x
+                let (sn, cs) = (std.f32.sin(r.turn * 0.017453292), std.f32.cos(r.turn * 0.017453292))
+                for k in 0..r.list.len() {
+                    let at = kilat.geom.Mat.mul(q, kilat.geom.Mat { a: cs, b: sn, c: -sn, d: cs, e: pen, f: r.y })
+                    if line { o.stroke_shaped(f, r.list, k, k + 1, t, 0.0, 0.0, 0.0, "", at, width, t.join, paint) } else { o.shaped(f, r.list, k, k + 1, t, 0.0, 0.0, 0.0, "", at, paint) }
+                    pen += r.list[k].adv
+                }
+            }
+            else if r.path != NONE { o.run_on_path(d, c, l, f, r, t, m, v, paint, if line { width } else { 0.0 }) }
+            else if line { o.stroke_shaped(f, r.list, 0, r.list.len(), t, r.x, r.y, 0.0, "", q, width, t.join, paint) }
+            else { o.shaped(f, r.list, 0, r.list.len(), t, r.x, r.y, 0.0, "", q, paint) }
+        }
+        if boxed { o.note(.Spoken) }
+        if st.deco != 0 && r.path == NONE {
+            let (asc, _, _) = f.height(r.faces, t.size)
+            if o.ink(d, c, l, f, t.fill, t.color, t.fill_opacity * fade, b, m, v) is .Some(paint) {
+                let thick = most(1.0, t.size / 10.0)
+                if st.deco & 1 != 0 { o.ops.push(.Box { rect: kilat.gfx.RRect { x: r.x, y: r.y + std.f32.ceil(thick / 2.0), w: r.w, h: thick }, mat: m, paint: paint.clone() }) }
+                if st.deco & 4 != 0 { o.ops.push(.Box { rect: kilat.gfx.RRect { x: r.x, y: r.y - asc / 3.0 - thick / 2.0, w: r.w, h: thick }, mat: m, paint: paint.clone() }) }
+            }
+        }
+    }
+}
+/// The box Chrome gives a piece of straight text in a drawing: its font's height along its line, and whatever ink stands out of that.
+priv fn Painter.run_box(o: Painter, f: Fonts, r: Run, t: Inh) -> Hull {
+    let h = Hull { x0: r.x, y0: r.y - r.up, x1: r.x + r.w, y1: r.y + r.down }
+    let pen = r.x
+    for g in r.list {
+        if g.ink != NONE {
+            let k = set_size(t.size * g.part) / f.faces[g.face.to_u64()].units
+            let q = o.ink_boxes[g.ink.to_u64()]
+            if !q.empty() { h = h.join(Hull { x0: q.x0 * k, y0: q.y0 * k, x1: q.x1 * k, y1: q.y1 * k }.slide(pen + g.dx, r.y + g.dy)) }
+        }
+        pen += g.adv
+    }
+    h
+}
+priv fn Painter.run_on_path(mut o: Painter, d: Doc, c: Cascade, l: Layout, f: Fonts, r: Run, t: Inh, m: kilat.geom.Mat, v: View, paint: kilat.gfx.Paint, width: f32) {
+    let .Some(p) = shape_path(d, c, r.path, v) else { return }
+    let ruler = measure(map_path(p, o.local(d, c, r.path, v)))
+    let total = ruler.total()
+    let pen = r.x
+    for k in 0..r.list.len() {
+        let g = r.list[k]
+        let mid = pen + g.adv / 2.0
+        pen += g.adv
+        if mid < 0.0 || mid > total { continue }
+        let (x, y, a) = ruler.point(mid)
+        let (sn, cs) = (std.f32.sin(a), std.f32.cos(a))
+        let q = kilat.geom.Mat.mul(m, kilat.geom.Mat { a: cs, b: sn, c: -sn, d: cs, e: x, f: y })
+        if width > 0.0 { o.stroke_shaped(f, r.list, k, k + 1, t, -g.adv / 2.0, r.y, 0.0, "", q, width, t.join, paint) } else { o.shaped(f, r.list, k, k + 1, t, -g.adv / 2.0, r.y, 0.0, "", q, paint) }
+    }
+}
+/// For each letter of a <text> or of a part of it: the pen's place, how far it goes, the height over and under it, and its turn in degrees.
+pub fn Painter.letters(mut o: Painter, d: Doc, c: Cascade, n: u32) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let top = n
+    while top != NONE && d.nodes[top.to_u64()].tag != "text" { top = d.nodes[top.to_u64()].parent }
+    if top == NONE { return out }
+    for r in (o.runs.lookup(o.text_key(top)) ?? []) {
+        if !d.inside(n, r.node) { continue }
+        let pen = r.x
+        for g in r.list {
+            for v in [pen, r.y, g.adv * r.squeeze, r.up, r.down, r.turn] { out.push(v.to_f64()) }
+            pen += g.adv * r.squeeze
+        }
+    }
+    out
+}
+/// The letters of a <text> as one path, for clipping.
+priv fn Painter.text_path(mut o: Painter, c: Cascade, n: u32) -> kilat.geom.Path {
+    let all = kilat.geom.Path.new()
+    let list = (o.runs.lookup(o.text_key(n)) ?? []).clone()
+    for r in list {
+        let pen = r.x
+        let size = c.pool[r.style.to_u64()].inh.size
+        for g in r.list {
+            if g.ink != NONE { let k = size / o.units[g.face.to_u64()]; join_path(mut all, map_path(o.shapes[g.ink.to_u64()], kilat.geom.Mat { a: k, d: k, e: pen + g.dx, f: r.y + g.dy })) }
+            pen += g.adv
+        }
+    }
+    all
+}

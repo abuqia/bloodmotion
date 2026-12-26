@@ -1,0 +1,58 @@
+/// What Chrome shows for a picture it cannot get: a small sign, the words of `alt`, or a thin frame of the size the page gave.
+namespace kilat.dom
+
+/// The sign, 16 by 16 pixels, premultiplied.
+const SIGN: str = "a3a3a3ffa3a3a3ffa3a3a3ffa3a3a3ffa3a3a3ffa3a3a3ffa3a3a3ffa3a3a3ffa3a3a3ffa3a3a3ffa3a3a3ff5151518400000006000000000000000000000000a2a2a3ffdee1e7fff1f6fefff1f6fefff1f6fefff1f6fefff1f6fefff1f6fefff1f6fefff1f6fdffb8babcff9c9c9cff656565a3000000070000000000000000a1a1a2ffd3dae6ffdde8fbffdae6fbffdae6fbffdae6fbffdae6fbffdae6fbffdae6fbffdee9faffb1b5bbffcacacaffdbdbdcff787879c10000000800000000a0a0a0ffcdd6e5ffd3e2faffcedef9ffe0eafbfffffffffff8fafeffcedef9ffcedef9ffd5e1f8ffaeb2baffcacacaffffffffffe7e7e7ff8c8c8ce00000000a9e9e9fffcbd5e5ffd2e1f9ffe6eefbffffffffffffffffffffffffffffffffffd3e1f8ffd4e1f8ffabafb7ff919191ff919191ff919191ff929292ff9e9e9fff9d9d9effcbd5e5fff1f6feffffffffffffffffffffffffffffffffffffffffffd1dff8ffcddbf4ffdce6f8ffe9f0fbffeef3fcffeff4fcffe8ebf2ff9d9d9eff9b9b9cffcbd4e4ffcfdef8ffc9daf5ffc9daf5ffc9daf5ffc9daf5ffc9daf5ffc9daf5ffcbdbf5ffcfdef6ffd3e1f7ffd5e2f7ffd8e4f8ffdae1f0ff9b9b9cff9a9a9bffc9d3e3ffcdddf7ffc6d8f4ffc6d8f4ffc6d8f4ffc6d8f4ffc6d8f4ffc6d8f4ffc6d8f4ffc6d8f4ffc6d8f4ffc6d8f4ffcadbf6ffd1dcefff9a9a9bff989899ffc8d2e3ffccdcf6ffc5d6f3ffc5d6f3ffc5d6f3ffc5d6f3ffc5d6f3ffc5d6f3ffc5d6f3ffc5d6f3ffc5d6f3ffc5d6f3ffc9daf5ffbdc9dcdf00000000969697ffc7d1e2ffcadaf6ffc3d4f3ffc3d4f3ffc2d4f2ffbfd3edffb1ced4ffb3ced8ffbfd2ecffc3d4f3ffc3d4f3ffc3d4f3ff929fb6bf0000000000000000959596ffc6d1e2ffc8d8f4ffc0d1f0ffb3ccdaff8cbe97ff56a938ff58ae39ff58ae39ff67b155ff98c2aaffb9cee4ff7882969f000000000000000000000000939394ffc5cfe2ffc7d7f4ffa7c8c8ff7bb979ff58ae39ff58ae39ff58ae39ff58ae39ff58ae39ff5bae3eff2e57217f00000000000000001212121f939394ff929293ffc5cfe1ffb2d0cfff7ab977ff58ae39ff58ae39ff58ae39ff58ae39ff58ae39ff58ae39ff2141155f000000000000000035393f3fcdd9eeff929293ff909092ffb9c9d1ff86c082ff5baf3fff58ae39ff58ae39ff58ae39ff58ae39ff58ae39ff162b0e3f00000000000000002943255f87bf88ffcbd8edff909092ff8f8f90ff81b279ff65b44eff58ae39ff58ae39ff58ae39ff58ae39ff58ae39ff0b15071f00000000000000002c571c7f58ae39ff65b34dff8dbe8cff8d908eff868687ff838384ff838384ff838384ff838384ff838384ff727273df0000000000000000000000005151529f838384ff838384ff838384ff838484ff8a8b8bff"
+/// Marks the box of the sign.
+pub const TORN: u8 = 9
+
+pub fn torn_picture() -> kilat.gfx.Image {
+    let px: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < SIGN.len() { px.push((hex_digit(SIGN.byte(i)) * 16 + hex_digit(SIGN.byte(i + 1))).to_u8()); i += 2 }
+    kilat.gfx.Image { w: 16, h: 16, px }
+}
+/// Is this an <img> whose picture is not there? One from the net counts as there, because only this engine stays offline.
+pub fn is_torn(d: Doc, nat: Natural, n: u32) -> bool {
+    if d.nodes[n.to_u64()].tag != "img" || nat.map.contains(n) { return false }
+    let src = d.attr(n, "src")
+    !(src.starts_with("http:") || src.starts_with("https:") || src.starts_with("//") || src.starts_with("blob:"))
+}
+/// A missing picture with words in its place, or without a size, is no longer a picture: it is a box with the sign and the words. None when it stays one.
+pub fn Layout.build_torn(mut l: Layout, d: Doc, mut c: Cascade, n: u32, parent: u32, sid: u32) -> Option<u32> {
+    let words = d.attr(n, "alt")
+    let st = c.pool[sid.to_u64()].clone()
+    if words == "" && !st.w.is_auto() && !st.h.is_auto() { return .None }
+    let out = st.place == .Absolute || st.place == .Fixed
+    let up = if parent == NONE { Inner.Flow } else { c.pool[l.boxes[parent.to_u64()].style.to_u64()].inner }
+    let in_text = st.inline && !out && st.float == 0 && up != .Flex && up != .Grid
+    if in_text { st.w = auto(); st.h = auto(); st.min_w = auto(); st.min_h = auto(); st.max_w = Len { kind: 2 }; st.max_h = Len { kind: 2 } } else { st.clip_x = true; st.clip_y = true }
+    st.inner = .Root
+    st.aspect = 0.0
+    let inh = st.inh.clone()
+    let own = c.own_whole(st, sid)
+    let b = l.add(parent, Bx { node: n, style: own, kind: .Block, out })
+    let nothing = words == "" && (d.has(n, "alt") || d.attr(n, "src") == "")
+    if nothing { return .Some(b) }
+    let mark = c.own(Style { inh, float: 1, inline: false }, sid)
+    let _ = l.add(b, Bx { node: n, which: TORN, style: mark, kind: .Picture, nat_w: 16.0, nat_h: 16.0, ratio: 1.0 })
+    // In a picture too small for the sign the words go below it, out of sight.
+    let tiny = !in_text && !c.pool[sid.to_u64()].w.is_auto() && c.pool[sid.to_u64()].w.pct == 0.0 && c.pool[sid.to_u64()].w.px < 16.0
+    if words != "" && !tiny { let _ = l.add(b, Bx { node: n, style: own, kind: .Text, text: words }) }
+    .Some(b)
+}
+/// The frame of a missing picture that keeps its size, and the sign in it.
+pub fn Painter.torn(mut o: Painter, d: Doc, bx: Bx, r: kilat.gfx.RRect, mat: kilat.geom.Mat) {
+    let sign = o.images.sign
+    if sign == NONE { return }
+    if bx.which != TORN {
+        let gray = rgba(192.0 / 255.0, 192.0 / 255.0, 192.0 / 255.0, 1.0)
+        o.borders([1; 4], [gray; 4], [1.0; 4], r, shrink(r, 1.0, 1.0, 1.0, 1.0), mat)
+        if d.attr(bx.node, "src") == "" || r.w < 20.0 || r.h < 20.0 { return }
+    }
+    let (x, y) = if bx.which == TORN { (r.x, r.y) } else { (r.x + 2.0, r.y + 2.0) }
+    let round = r.tlx + r.trx + r.brx + r.blx > 0.0
+    if round { o.ops.push(.ClipBox { rect: r, mat }) }
+    o.ops.push(.Picture { image: sign, sx: 0.0, sy: 0.0, sw: 16.0, sh: 16.0, to: kilat.gfx.RRect { x, y, w: 16.0, h: 16.0 }, smooth: true, alpha: 1.0, mat, blend: .Over })
+    if round { o.pop() }
+}

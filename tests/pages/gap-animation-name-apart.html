@@ -1,0 +1,11 @@
+<!doctype html><html><!-- at 0.5 --><head><meta charset="utf-8"><title>An animation shorthand without a name, and the name in a rule of its own</title><style>
+body{margin:0;background:#fff}#r{position:relative;width:480px;height:240px}
+i{position:absolute;left:20px;width:40px;height:24px;background:#06c}
+.a{animation:2s linear infinite}.a.go{animation-name:go}
+.b{animation-duration:2s;animation-timing-function:linear;animation-iteration-count:infinite}.b.go{animation-name:go}
+.c{animation:go 2s linear infinite}.c.two{animation-name:go,dim}
+.d{animation:go 2s linear infinite,dim 1s linear}.d.one{animation-name:go}
+.e{animation:none}.e.go{animation:2s linear infinite go}
+@keyframes go{from{transform:translateX(0)}to{transform:translateX(400px)}}@keyframes dim{from{opacity:1}to{opacity:.2}}
+</style></head><body><div id="r" data-composition-id="main" data-width="480" data-height="240" data-duration="2">
+<i class="a go" style="top:10px"></i><i class="b go" style="top:50px"></i><i class="c two" style="top:90px"></i><i class="d one" style="top:130px"></i><i class="e go" style="top:170px"></i></div></body></html>
